@@ -18,7 +18,7 @@ Review relevant owners before editing and update all coupled targets in the same
 | Security, filesystem, network | [`docs/security_and_filtering.md`](docs/security_and_filtering.md) (§ 5–6) |
 | Domain terms & invariants (`I-xx`) | [`context.md`](context.md) |
 | Rust rules & `core`/`shell` boundary | [`docs/coding_convention.md`](docs/coding_convention.md) |
-| CLI flags, exit codes, output | `src/core/cli.rs`, `src/shell/cli.rs` (`run_cli`), `src/core/render/`, `tests/cli.rs` ↔ [`README.md`](README.md) |
+| CLI flags, exit codes, output | `src/core/cli.rs`, `src/shell/cli.rs` (`run_cli`), `src/core/render.rs`, `tests/cli.rs` ↔ [`README.md`](README.md) |
 | Contribution & PR checklist | [`CONTRIBUTING.md`](CONTRIBUTING.md) ↔ `.github/PULL_REQUEST_TEMPLATE.md` (if checklist changes) |
 | Vulnerability reporting | [`SECURITY.md`](SECURITY.md) |
 | Observable behavior change | [`CHANGELOG.md`](CHANGELOG.md) (`## [Unreleased]`) |

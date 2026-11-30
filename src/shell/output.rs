@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::error::DomainError;
-use crate::core::model::OutputTarget;
-use crate::shell::error::{IngestError, io_error_at, sanitized_io_error};
+use crate::core::source::OutputTarget;
+use crate::shell::{IngestError, io_error_at, sanitized_io_error};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 

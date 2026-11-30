@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::io::{self, Write};
 
 use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
-use crate::core::model::OutputTarget;
+use crate::core::source::OutputTarget;
 use crate::shell::{ingest, write_stderr_line};
 
 /// Executes the command-line interface entry point.

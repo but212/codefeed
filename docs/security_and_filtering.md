@@ -172,7 +172,7 @@ By **S4** (single pass per context):
 
 ## 8. Limit Values
 
-Sole documentation mirror for numerical limits (authoritative definitions reside in `src/core/policy/limits.rs`). Outcomes at each limit are in [`README.md`](../README.md#limits).
+Sole documentation mirror for numerical limits (authoritative definitions reside in `src/core/policy/mod.rs`). Outcomes at each limit are in [`README.md`](../README.md#limits).
 
 | Constant | Value | Enforced By |
 | :--- | :--- | :--- |

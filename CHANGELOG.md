@@ -8,6 +8,14 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 
 ---
 
+## [Unreleased]
+
+### Contributors
+
+- **Internal module consolidation**: Consolidated `core/render/{mod,formats,tree}.rs` into `core/render.rs` (eliminating the `formats ↔ tree` cycle and internal `pub(super)` exposure), merged `core/storage.rs` and `CollectionResult` into `core/selector.rs` (making `FileStorage` private and restoring `shell/github/archive.rs` fan-out to `6`), merged `core/model.rs` into `core/source.rs`, merged `core/policy/{exclusions,limits}.rs` into `core/policy/mod.rs`, merged `shell/local/pipeline.rs` into `shell/local/mod.rs`, and merged `shell/error.rs` into `shell/mod.rs` (public `src/lib.rs` exports unchanged); codified boundary-driven modularization rules in [`docs/coding_convention.md`](docs/coding_convention.md#34-cohesion-and-coupling).
+
+---
+
 ## [0.10.0]
 
 ### Library consumers and CLI users

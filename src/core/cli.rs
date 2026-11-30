@@ -3,9 +3,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::model::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 use crate::core::policy::ExcludePatterns;
-use crate::core::source::Source;
+use crate::core::source::{DigestFormat, IngestReport, OutputTarget, RunConfig, Source};
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...";
 

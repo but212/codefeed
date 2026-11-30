@@ -26,13 +26,13 @@ Converts a local directory or public GitHub repository into a single text digest
 - `NormalizedPath`: Non-empty, slash-separated UTF-8 relative path without empty or `.` segments, within `MAX_PATH_BYTES` (I-10).
 - `Selector`: Linear state managing `FileStorage`, candidate budget (`count` and per-directory tallies), and `seen_paths` (`HashSet<Vec<u8>>`, unified raw-byte identity set). `admit_unstorable` and `admit_file` charge and check paths; `finish` derives the skipped tally as candidate count minus stored file count.
 - `PendingFile`: A storable path that passed `Selector::admit_file`. Owns the selector until `settle` records the body outcome.
-- `CollectionResult`: `label`, optional `revision`, `files: SortedFiles`, and `skipped` (`model.rs`).
+- `CollectionResult`: `label`, optional `revision`, `files: SortedFiles`, and `skipped` (`selector.rs`).
 
 ### Storage
 
-- `FileStorage`: Append-only `path_arena` and `content_arena` indexed by `spans` vector. Read via `iter` yielding `FileRecord`.
+- `FileStorage`: Private arena in `selector.rs` (`path_arena` and `content_arena` indexed by `spans` vector). Read via `SortedFiles::iter` yielding `FileRecord`.
 - `FileRecord<'a>`: Borrowed `path` and `content` view.
-- `SortedFiles`: `FileStorage` sorted by `cmp_path` where no stored path is a directory prefix of another (I-01). Uniqueness enforced upstream at selector admission. Implements `Deref<Target = FileStorage>`.
+- `SortedFiles`: Sorted by `cmp_path` where no stored path is a directory prefix of another (I-01). Uniqueness enforced upstream at selector admission.
 
 ### Rendering and Results
 
@@ -79,14 +79,14 @@ All domain invariants derive from five overarching laws (extending [AGENTS.md §
 
 - **Input & Exclusions:** `--ref` is rejected for local sources; `-x`/`--exclude` patterns accumulate in argument order and compile once via `ExcludePatterns::new` (invalid patterns cause usage errors). GitHub URL grammar: [README Sources](README.md#sources).
 - **Classification & Path Mechanics:** Evaluation order: [security § 2](docs/security_and_filtering.md#2-evaluation-order). `Ignored` entries consume no slots and are omitted from skipped counts. Tar streams classify via `normalize_tar_entry_path`; local walks use `admit_dir` and `classify_leaf`. `admit_dir` enforces `MAX_PATH_DEPTH` uniformly on directory admission after exclusions, so `AdmittedDir` guarantees valid depth and `classify_leaf` is total. `DirPrefix::Unstorable` retains raw bytes after the first invalid or overlong (`> MAX_PATH_BYTES`) segment; budget keys derive from the first valid segment (`"a/"`) or `"./"`.
-- **Storage, Ordering & Diagnostics:** `FileStorage::push` rejects before allocation if raw arena bytes exceed `MAX_OUTPUT_SIZE`. `SortedFiles::new` sorts component-wise (`cmp_path`). Arena `u32` bounds (`MAX_OUTPUT_SIZE + MAX_FILE_SIZE + MAX_PATH_BYTES <= u32::MAX`) are verified by `const` assertions in `policy/limits.rs`. Overflow diagnostics generate only on error paths ([README Limits](README.md#limits)): `MAX_OUTPUT_SIZE` lists `OVERFLOW_LARGEST_FILES` (size desc, then path); `MAX_FILE_COUNT` lists `OVERFLOW_LARGEST_DIRECTORIES` (count desc, then name), sorted on raw names before `ErrorDetail` sanitization.
-- **Rendering & Delivery:** Escaping: [security § 7](docs/security_and_filtering.md#7-output-sanitization). One-pass tree (`tree.rs`) relies on `NormalizedPath` non-empty segments without trailing `/`; local root uses `root`. `resolve_output_target` resolves destination once at startup and excludes it from traversal; `CollectionResult::render` buffers in `BoundedBuffer` and `deliver` emits only on success ([security § 5](docs/security_and_filtering.md#5-local-filesystem-safety), [README Output](README.md#output)).
+- **Storage, Ordering & Diagnostics:** `FileStorage::push` rejects before allocation if raw arena bytes exceed `MAX_OUTPUT_SIZE`. `SortedFiles::new` sorts component-wise (`cmp_path`). Arena `u32` bounds (`MAX_OUTPUT_SIZE + MAX_FILE_SIZE + MAX_PATH_BYTES <= u32::MAX`) are verified by `const` assertions in `policy/mod.rs`. Overflow diagnostics generate only on error paths ([README Limits](README.md#limits)): `MAX_OUTPUT_SIZE` lists `OVERFLOW_LARGEST_FILES` (size desc, then path); `MAX_FILE_COUNT` lists `OVERFLOW_LARGEST_DIRECTORIES` (count desc, then name), sorted on raw names before `ErrorDetail` sanitization.
+- **Rendering & Delivery:** Escaping: [security § 7](docs/security_and_filtering.md#7-output-sanitization). One-pass tree (`render.rs`) relies on `NormalizedPath` non-empty segments without trailing `/`; local root uses `root`. `resolve_output_target` resolves destination once at startup and excludes it from traversal; `CollectionResult::render` buffers in `BoundedBuffer` and `deliver` emits only on success ([security § 5](docs/security_and_filtering.md#5-local-filesystem-safety), [README Output](README.md#output)).
 - **Local Traversal Pipeline:** (1) `Walk` (`walk.rs`) traverses depth-first in file-name order without following symlinks, yielding paths only for storable candidates; excluded dirs are pruned before reading `.gitignore` (read once per dir; failures: [security § 3.5](docs/security_and_filtering.md#35-ignore-files-local-only)). (2) Up to `MAX_LOCAL_WORKERS` workers inspect metadata and read bounded bodies on `LOCAL_CHANNEL_CAPACITY` channels (skipping reads when declared size `> MAX_FILE_SIZE`). (3) Main thread settles slots in walk order via `Selector::admit_unstorable` and `Selector::admit_file`/`PendingFile::settle`, signaling walker/workers and disconnecting the slot receiver on error.
 - **Network & Archive Mechanics:** Parameters, retry classes, stream integrity (**S5**), server-wait resolution (**S6**), and timeouts: [security § 6](docs/security_and_filtering.md#6-github-network-safety). Archives admit paths before reading candidate bodies ([security § 2](docs/security_and_filtering.md#2-evaluation-order)), then settle the body through `PendingFile` without disk writes. Revision SHA extracts from the first `ARCHIVE_PAX_GLOBAL_BYTES` of the PAX header, falling back to the requested ref. `shell/github/archive.rs::collect` drains the metered multi-member decoder after tar termination before `Selector::finish`; `shell/github/client.rs::read_rate_limit_headers` forwards raw header bytes to `RateLimitHeaders::parse` in `src/core/github.rs`.
 
 ## 4. Limits and Tunables
 
-Authority and mirror rules: [security header](docs/security_and_filtering.md). Limit relations verified by compile-time assertions in `policy/limits.rs` and `github.rs` ([coding convention § 3.3](docs/coding_convention.md#33-type-invariants)).
+Authority and mirror rules: [security header](docs/security_and_filtering.md). Limit relations verified by compile-time assertions in `policy/mod.rs` and `github.rs` ([coding convention § 3.3](docs/coding_convention.md#33-type-invariants)).
 
 ## 5. Functional Core and Imperative Shell
 
@@ -97,20 +97,17 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 - `cli.rs`: CLI argument parsing, help, and version text.
 - `path.rs`: Path types, classification, and tar entry path normalization.
 - `policy/`: Limits, exclusions, user exclude patterns, `.gitignore` compilation, `TOKEN_ENV_VARS`.
-- `source.rs`: `Source`, `GithubName`, `GitRef`, and GitHub URL parsing.
-- `model.rs`: Configuration and report types.
-- `selector.rs`: Candidate settlement and budget accounting.
-- `storage.rs`: Arena storage and path ordering.
+- `source.rs`: `Source`, `GithubName`, `GitRef`, GitHub URL parsing, configuration (`RunConfig`, `OutputTarget`, `DigestFormat`), and `IngestReport`.
+- `selector.rs`: Candidate settlement, budget accounting, `CollectionResult`, `SortedFiles`, and private arena storage (`FileStorage`).
 - `error.rs`: Domain errors and `ErrorDetail`.
 - `github.rs`: API/tarball URL helpers, PAX revision parsing, retry policy, API error types.
-- `render/`: Text/XML formatting, escaping, tree rendering, output budget, token estimation.
+- `render.rs`: Text/XML formatting, escaping, tree rendering, output budget, and token estimation.
 
 ### Shell (`src/shell/`)
 
-- `mod.rs`: `ingest` pipeline.
+- `mod.rs`: `ingest` pipeline, `IngestError`, and I/O error sanitization.
 - `cli.rs`: CLI orchestration, stream selection, exit codes.
-- `error.rs`: `IngestError` and I/O error sanitization.
-- `local/`: Local walk, `.gitignore` loading, producer/worker reads.
+- `local/`: Local walk (`walk.rs`), `.gitignore` loading, and ordered producer/worker pipeline (`mod.rs`).
 - `github/`: Collection orchestration in `mod.rs`; HTTP configuration, credentials, request execution, retries, and response errors in `client.rs`; metered tarball ingestion in `archive.rs`.
 - `output.rs`: Destination resolution, atomic file writes, and delivery.
 - `testing.rs`, `testing/temp_dir.rs`: Test helpers and shared `TempDirGuard`.

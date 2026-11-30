@@ -34,9 +34,10 @@ pub(crate) mod shell;
 
 pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::github::GithubApiError;
-pub use core::model::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 pub use core::policy::ExcludePatterns;
-pub use core::source::{GitRef, GithubName, Source};
+pub use core::source::{
+    DigestFormat, GitRef, GithubName, IngestReport, OutputTarget, RunConfig, Source,
+};
 pub use shell::{IngestError, ingest};
 
 #[doc(hidden)]

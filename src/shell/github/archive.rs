@@ -8,14 +8,13 @@ use tar::{Archive, EntryType};
 
 use crate::core::error::{DomainError, ErrorDetail};
 use crate::core::github::parse_pax_comment;
-use crate::core::model::CollectionResult;
 use crate::core::path::{Candidate, normalize_tar_entry_path};
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
     ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, MAX_FILE_SIZE,
 };
-use crate::core::selector::Selector;
-use crate::shell::error::IngestError;
+use crate::core::selector::{CollectionResult, Selector};
+use crate::shell::IngestError;
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
 ///

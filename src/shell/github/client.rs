@@ -17,7 +17,7 @@ use crate::core::github::{
 use crate::core::policy::{
     ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
 };
-use crate::shell::error::IngestError;
+use crate::shell::IngestError;
 use crate::shell::write_stderr_line;
 
 const GITHUB_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
