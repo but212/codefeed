@@ -166,7 +166,7 @@ impl StreamMeter {
         overrun
     }
 
-    fn active_total(&self) -> Result<u64, Overrun> {
+    const fn active_total(&self) -> Result<u64, Overrun> {
         match self.state.get() {
             MeterState::Active { total, .. } => Ok(total),
             MeterState::Overrun(overrun) => Err(overrun),
