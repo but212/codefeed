@@ -14,7 +14,7 @@ use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
     ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, MAX_FILE_SIZE,
 };
-use crate::core::selector::{Body, Selector};
+use crate::core::selector::Selector;
 use crate::shell::error::IngestError;
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
@@ -59,16 +59,16 @@ pub(in crate::shell) fn collect<R: Read>(
                     Some(Candidate::Unstorable(path)) => selector.admit_unstorable(path)?,
                     Some(Candidate::Valid(path, ())) => {
                         let pending = selector.admit_file(path)?;
-                        let body = if entry.size() > MAX_FILE_SIZE {
-                            Body::OverLimit
+                        let bytes = if entry.size() > MAX_FILE_SIZE {
+                            None
                         } else {
                             (&mut entry)
                                 .take(MAX_FILE_SIZE + 1)
                                 .read_to_end(&mut content_scratch)
                                 .map_err(|err: io::Error| meter.stream_error(&err))?;
-                            Body::Bytes(content_scratch.as_slice())
+                            Some(content_scratch.as_slice())
                         };
-                        pending.settle(body)?
+                        pending.settle(bytes)?
                     }
                     None => selector,
                 };

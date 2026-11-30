@@ -11,7 +11,6 @@ use crate::core::model::CollectionResult;
 use crate::core::policy::ExcludePatterns;
 use crate::core::source::GithubName;
 use crate::shell::error::IngestError;
-use client::GithubClient;
 
 /// Collects files from a remote GitHub repository via streaming tarball download.
 /// `api_base` is the API origin, `GITHUB_API_BASE_URL` in production.
@@ -22,9 +21,8 @@ pub(super) fn collect(
     reference: Option<&str>,
     exclude: &ExcludePatterns,
 ) -> Result<CollectionResult, IngestError> {
-    let client = GithubClient::new();
     let url = tarball_url(api_base, owner, repo, reference);
-    let reader = client.stream_url(&url)?;
+    let reader = client::stream_url(&url)?;
     let label = repository_url(owner, repo);
     archive::collect(reader, label, reference, exclude)
 }

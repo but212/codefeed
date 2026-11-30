@@ -189,7 +189,6 @@ Sole documentation mirror for numerical limits (authoritative definitions reside
 | `GITHUB_ERROR_BODY_BYTES` | 4 KiB | GitHub API error body read (rest of body left out of the message) |
 | `LOCAL_CHANNEL_CAPACITY` | 64 messages | Channel bounds (blocks sender) |
 | `MAX_LOCAL_WORKERS` | 12 threads | Thread pool sizing |
-| `LOCAL_BUFFER_RETAIN_BYTES` | 128 KiB | Local read buffer pool retention cap |
 | `ARCHIVE_MAX_SECS` | 300 s | Archive stream timer |
 | `GITHUB_TIMEOUT_SECS` | 30 s | Resolve, connect, header timeouts |
 | `MAX_ATTEMPTS` | 3 attempts | Retry loop |

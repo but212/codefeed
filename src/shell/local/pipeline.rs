@@ -18,80 +18,33 @@ use std::sync::{Mutex, PoisonError};
 use super::walk::Walk;
 use crate::core::path::Candidate;
 use crate::core::policy::{
-    ExcludePatterns, LOCAL_BUFFER_RETAIN_BYTES, LOCAL_CHANNEL_CAPACITY, MAX_FILE_SIZE,
-    MAX_FILE_SIZE_USIZE, MAX_LOCAL_WORKERS,
+    ExcludePatterns, LOCAL_CHANNEL_CAPACITY, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_LOCAL_WORKERS,
 };
-use crate::core::selector::{Body, Selector};
+use crate::core::selector::Selector;
 use crate::shell::error::{IngestError, io_error_at};
 
-/// Bounded pool capacity matching the maximum concurrent in-flight slots and workers.
-const LOCAL_BUFFER_POOL_CAP: usize = LOCAL_CHANNEL_CAPACITY + MAX_LOCAL_WORKERS;
-
-/// Bounded pool of reusable `Vec<u8>` read buffers scoped to a single local collection run.
+/// Outcome of reading one queued regular file on a worker thread.
 #[derive(Debug)]
-struct BufferPool(Mutex<Vec<Vec<u8>>>);
-
-impl BufferPool {
-    const fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
-    }
-
-    fn take(&self, min_capacity: usize) -> PooledBuf<'_> {
-        let mut buf = if min_capacity <= LOCAL_BUFFER_RETAIN_BYTES {
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop()
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        buf.reserve(min_capacity);
-        PooledBuf { buf, pool: self }
-    }
-
-    fn put(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || buf.capacity() > LOCAL_BUFFER_RETAIN_BYTES {
-            return;
-        }
-        buf.clear();
-        let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if pool.len() < LOCAL_BUFFER_POOL_CAP {
-            pool.push(buf);
-        }
-    }
+enum ReadOutcome {
+    /// No longer a regular file (e.g. symlink or directory) at metadata check.
+    NotRegular,
+    /// Unavailable at metadata, open, or read, or declared size over `MAX_FILE_SIZE`.
+    Skipped,
+    /// Bounded read of at most `MAX_FILE_SIZE + 1` bytes.
+    Bytes(Vec<u8>),
 }
 
-/// Read buffer borrowed from [`BufferPool`] and automatically returned on drop.
-#[derive(Debug)]
-struct PooledBuf<'a> {
-    buf: Vec<u8>,
-    pool: &'a BufferPool,
-}
-
-impl AsRef<[u8]> for PooledBuf<'_> {
-    fn as_ref(&self) -> &[u8] {
-        &self.buf
-    }
-}
-
-impl Drop for PooledBuf<'_> {
-    fn drop(&mut self) {
-        self.pool.put(std::mem::take(&mut self.buf));
-    }
-}
-
-/// The worker's read outcome for one regular file: `None` when it is not a regular file after all.
-type WorkerReply<'a> = Result<Option<Body<PooledBuf<'a>>>, IngestError>;
+/// The worker's read outcome for one regular file.
+type WorkerReply = Result<ReadOutcome, IngestError>;
 
 /// One regular file queued for a worker. The worker answers once on `reply`.
-struct Job<'a> {
+struct Job {
     entry_path: PathBuf,
-    reply: SyncSender<WorkerReply<'a>>,
+    reply: SyncSender<WorkerReply>,
 }
 
 /// One walk entry in walk order: decided on the producer thread, or waiting for a worker.
-type Slot<'a> = Result<Candidate<Receiver<WorkerReply<'a>>>, IngestError>;
+type Slot = Result<Candidate<Receiver<WorkerReply>>, IngestError>;
 
 /// Walks `root` in sorted order and settles each candidate into a new `Selector` in that order.
 pub(super) fn collect_candidates(
@@ -104,7 +57,12 @@ pub(super) fn collect_candidates(
         output,
         exclude,
         Selector::new(),
-        |selector, observation| Ok(selector.observe(observation)?),
+        |selector, candidate| match candidate {
+            Candidate::Unstorable(path) => Ok(selector.admit_unstorable(path)?),
+            Candidate::Valid(path, bytes) => {
+                Ok(selector.admit_file(path)?.settle(bytes.as_deref())?)
+            }
+        },
     )
 }
 
@@ -114,17 +72,16 @@ fn fold_candidates<T>(
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     init: T,
-    mut step: impl FnMut(T, Candidate<Body<PooledBuf<'_>>>) -> Result<T, IngestError>,
+    mut step: impl FnMut(T, Candidate<Option<Vec<u8>>>) -> Result<T, IngestError>,
 ) -> Result<T, IngestError> {
     let aborted = AtomicBool::new(false);
     let walker = Walk::new(root, output, exclude, &aborted)?;
-    let pool = BufferPool::new();
-    let (job_tx, job_rx) = sync_channel::<Job<'_>>(LOCAL_CHANNEL_CAPACITY);
+    let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
-    let (slot_tx, slot_rx) = sync_channel::<Slot<'_>>(LOCAL_CHANNEL_CAPACITY);
+    let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
     std::thread::scope(|s| {
         for _ in 0..local_worker_count(std::thread::available_parallelism()) {
-            s.spawn(|| run_worker(&jobs, &aborted, |path| read_candidate(path, &pool)));
+            s.spawn(|| run_worker(&jobs, &aborted, read_candidate));
         }
         // Senders move into the producer, so they drop before the workers are joined.
         s.spawn(move || {
@@ -152,10 +109,7 @@ fn fold_candidates<T>(
 }
 
 /// Only storable candidates need a worker; errors and unstorable paths settle in place.
-fn dispatch<'a>(
-    entry: Result<Candidate<PathBuf>, IngestError>,
-    jobs: &SyncSender<Job<'a>>,
-) -> Slot<'a> {
+fn dispatch(entry: Result<Candidate<PathBuf>, IngestError>, jobs: &SyncSender<Job>) -> Slot {
     match entry? {
         Candidate::Unstorable(key) => Ok(Candidate::Unstorable(key)),
         Candidate::Valid(path, entry_path) => {
@@ -169,10 +123,10 @@ fn dispatch<'a>(
 
 /// Answers jobs until the job channel closes. After an abort, workers drop remaining queued jobs
 /// without touching the filesystem or replying (the receiver is already gone), draining the queue quickly.
-fn run_worker<'a>(
-    jobs: &Mutex<Receiver<Job<'a>>>,
+fn run_worker(
+    jobs: &Mutex<Receiver<Job>>,
     aborted: &AtomicBool,
-    read: impl Fn(&Path) -> WorkerReply<'a>,
+    read: impl Fn(&Path) -> WorkerReply,
 ) {
     loop {
         // The statement drops the receiver lock before any file I/O.
@@ -191,18 +145,18 @@ fn worker_stopped() -> IngestError {
 }
 
 /// Waits for one slot's reply and folds its candidate into `acc`.
-fn settle<'a, T>(
-    slot: Slot<'a>,
+fn settle<T>(
+    slot: Slot,
     acc: T,
-    step: &mut impl FnMut(T, Candidate<Body<PooledBuf<'a>>>) -> Result<T, IngestError>,
+    step: &mut impl FnMut(T, Candidate<Option<Vec<u8>>>) -> Result<T, IngestError>,
 ) -> Result<T, IngestError> {
     match slot? {
         Candidate::Unstorable(key) => step(acc, Candidate::Unstorable(key)),
         Candidate::Valid(path, reply) => {
-            let msg = reply.recv().unwrap_or_else(|_| Err(worker_stopped()))?;
-            match msg {
-                Some(body) => step(acc, Candidate::Valid(path, body)),
-                None => Ok(acc),
+            match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
+                ReadOutcome::NotRegular => Ok(acc),
+                ReadOutcome::Skipped => step(acc, Candidate::Valid(path, None)),
+                ReadOutcome::Bytes(bytes) => step(acc, Candidate::Valid(path, Some(bytes))),
             }
         }
     }
@@ -213,31 +167,31 @@ fn local_worker_count(available: io::Result<NonZeroUsize>) -> usize {
     available.map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS))
 }
 
-/// Reads one regular file's metadata and body. `Ok(None)` when the entry is a symlink or non-file
-/// (no longer a regular file); `Err` aborts the run. A file unavailable at metadata, open, or read
-/// (`is_unavailable_file`) is [`Body::Unavailable`].
-fn read_candidate<'a>(entry_path: &Path, pool: &'a BufferPool) -> WorkerReply<'a> {
+/// Reads one regular file's metadata and body. `Ok(ReadOutcome::NotRegular)` when the entry is a
+/// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
+/// metadata, open, or read (`is_unavailable_file`) or over `MAX_FILE_SIZE_USIZE` is
+/// [`ReadOutcome::Skipped`].
+fn read_candidate(entry_path: &Path) -> WorkerReply {
     let meta = match fs::symlink_metadata(entry_path) {
         Ok(m) => m,
         // Unlinked or locked after discovery: the selector counts it as skipped.
         Err(err) if is_unavailable_file(&err) => {
-            return Ok(Some(Body::Unavailable));
+            return Ok(ReadOutcome::Skipped);
         }
         Err(err) => return Err(io_error_at(entry_path, &err)),
     };
 
     if !meta.is_file() {
-        return Ok(None);
+        return Ok(ReadOutcome::NotRegular);
     }
 
     let Ok(capacity) = usize::try_from(meta.len()) else {
-        return Ok(Some(Body::OverLimit));
+        return Ok(ReadOutcome::Skipped);
     };
     if capacity > MAX_FILE_SIZE_USIZE {
-        return Ok(Some(Body::OverLimit));
+        return Ok(ReadOutcome::Skipped);
     }
-    let body = read_bounded(entry_path, capacity, pool)?.map_or(Body::Unavailable, Body::Bytes);
-    Ok(Some(body))
+    Ok(read_bounded(entry_path, capacity)?.map_or(ReadOutcome::Skipped, ReadOutcome::Bytes))
 }
 
 /// Errors that make one file unavailable without invalidating the walk. Applied at metadata, open,
@@ -258,19 +212,15 @@ fn is_unavailable_file(err: &io::Error) -> bool {
 /// Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets the selector detect overflow.
 /// Returns `Ok(None)` when the file is unavailable at open or read (`is_unavailable_file`).
 /// `capacity` is the initial buffer capacity hint from metadata.
-fn read_bounded<'a>(
-    path: &Path,
-    capacity: usize,
-    pool: &'a BufferPool,
-) -> Result<Option<PooledBuf<'a>>, IngestError> {
+fn read_bounded(path: &Path, capacity: usize) -> Result<Option<Vec<u8>>, IngestError> {
     let file = match fs::File::open(path) {
         Ok(f) => f,
         Err(err) if is_unavailable_file(&err) => return Ok(None),
         Err(err) => return Err(io_error_at(path, &err)),
     };
-    let mut pooled = pool.take(capacity);
-    match file.take(MAX_FILE_SIZE + 1).read_to_end(&mut pooled.buf) {
-        Ok(_) => Ok(Some(pooled)),
+    let mut buf = Vec::with_capacity(capacity);
+    match file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf) {
+        Ok(_) => Ok(Some(buf)),
         Err(err) if is_unavailable_file(&err) => Ok(None),
         Err(err) => Err(io_error_at(path, &err)),
     }
@@ -310,41 +260,15 @@ mod tests {
             (&kib, kib_payload.len(), Some(kib_payload.len()), "64 KiB"),
             (&missing, 0, None, "unlinked before open"),
         ];
-        let pool = BufferPool::new();
         for (path, capacity, expected_len, label) in cases {
-            let read = read_bounded(path, capacity, &pool)?;
-            assert_eq!(
-                read.as_ref().map(|buf| buf.as_ref().len()),
-                expected_len,
-                "{label}"
-            );
+            let read = read_bounded(path, capacity)?;
+            assert_eq!(read.as_ref().map(Vec::len), expected_len, "{label}");
         }
         assert_eq!(
-            read_bounded(&kib, kib_payload.len(), &pool)?
-                .as_ref()
-                .map(AsRef::as_ref),
+            read_bounded(&kib, kib_payload.len())?.as_deref(),
             Some(kib_payload.as_slice())
         );
         Ok(())
-    }
-
-    #[test]
-    fn buffer_pool_reuses_within_cap_and_drops_oversized() {
-        let pool = BufferPool::new();
-        let small = pool.take(4 * 1024);
-        let small_ptr = small.buf.as_ptr();
-        drop(small);
-        assert_eq!(pool.0.lock().unwrap().len(), 1);
-
-        let reused = pool.take(1024);
-        assert_eq!(reused.buf.as_ptr(), small_ptr);
-        assert_eq!(reused.buf, [] as [u8; 0]);
-        drop(reused);
-
-        let oversized = pool.take(LOCAL_BUFFER_RETAIN_BYTES + 1);
-        drop(oversized);
-        // Oversized buffer is dropped rather than retained alongside the small one.
-        assert_eq!(pool.0.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -359,16 +283,9 @@ mod tests {
         let sub = root.join("subdir");
         fs::create_dir(&sub)?;
 
-        let pool = BufferPool::new();
-        assert!(matches!(
-            read_candidate(&unlinked, &pool)?,
-            Some(Body::Unavailable)
-        ));
-        assert!(matches!(
-            read_candidate(&large, &pool)?,
-            Some(Body::OverLimit)
-        ));
-        assert!(read_candidate(&sub, &pool)?.is_none());
+        assert!(matches!(read_candidate(&unlinked)?, ReadOutcome::Skipped));
+        assert!(matches!(read_candidate(&large)?, ReadOutcome::Skipped));
+        assert!(matches!(read_candidate(&sub)?, ReadOutcome::NotRegular));
         Ok(())
     }
 
@@ -395,15 +312,13 @@ mod tests {
         crate::shell::testing::make_fifo(&fifo)?;
 
         // Opening a FIFO with no writer blocks, so an `open` regression surfaces as a timeout.
-        let is_none = run_with_timeout(move || {
-            let pool = BufferPool::new();
-            read_candidate(&fifo, &pool).map(|obs| obs.is_none())
+        let is_not_regular = run_with_timeout(move || {
+            read_candidate(&fifo).map(|obs| matches!(obs, ReadOutcome::NotRegular))
         });
-        assert!(is_none?, "a FIFO is not a candidate");
+        assert!(is_not_regular?, "a FIFO is not a candidate");
         Ok(())
     }
 
-    use crate::core::storage::cmp_path;
     use crate::shell::testing::temp_dir;
     use std::fs;
 
@@ -436,7 +351,7 @@ mod tests {
         )?;
 
         let mut expected = arrived.clone();
-        expected.sort_by(|a, b| cmp_path(a, b));
+        expected.sort_by(|a, b| a.split('/').cmp(b.split('/')));
         assert_eq!(arrived.len(), 52);
         assert_eq!(arrived, expected);
         Ok(())
@@ -501,9 +416,9 @@ mod tests {
         drop(job_tx);
         run_worker(&jobs, &AtomicBool::new(false), |_| {
             assert!(jobs.try_lock().is_ok());
-            Ok(None)
+            Ok(ReadOutcome::NotRegular)
         });
-        assert!(matches!(pending.recv(), Ok(Ok(None))));
+        assert!(matches!(pending.recv(), Ok(Ok(ReadOutcome::NotRegular))));
     }
 
     #[test]
@@ -559,9 +474,9 @@ mod tests {
         );
         assert!(res.is_err());
 
-        // 4. settle with Valid candidate where body is None
+        // 4. settle with Valid candidate where outcome is NotRegular
         let (reply_tx, reply_rx) = sync_channel(1);
-        reply_tx.send(Ok(None)).unwrap();
+        reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
         let res = settle(
             Ok(Candidate::Valid("test.txt".into(), reply_rx)),
             42,
@@ -570,9 +485,9 @@ mod tests {
         .unwrap();
         assert_eq!(res, 42);
 
-        // 5. settle with Valid candidate where body is Some, and Unstorable candidate
+        // 5. settle with Valid candidate where outcome is Skipped, and Unstorable candidate
         let (reply_tx, reply_rx) = sync_channel(1);
-        reply_tx.send(Ok(Some(Body::Unavailable))).unwrap();
+        reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
         let res = settle(
             Ok(Candidate::Valid("test.txt".into(), reply_rx)),
             42,

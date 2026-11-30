@@ -9,11 +9,18 @@ mod error;
 mod github;
 mod local;
 mod output;
-mod stdio;
 #[cfg(test)]
 mod testing;
 
 pub use error::IngestError;
+
+/// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
+fn write_stderr_line(line: impl std::fmt::Display) {
+    use std::io::Write as _;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{line}");
+}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///

@@ -74,11 +74,3 @@ pub(crate) struct CollectionResult {
     pub(crate) files: SortedFiles,
     pub(crate) skipped: usize,
 }
-
-/// Rendered digest: the bytes to deliver and their token estimate.
-#[derive(Debug)]
-#[must_use]
-pub(crate) struct RenderedDigest {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) estimated_tokens: usize,
-}

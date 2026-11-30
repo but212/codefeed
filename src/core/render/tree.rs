@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use super::budget::{BoundedBuffer, OutputLimitExceeded};
+use super::{BoundedBuffer, OutputLimitExceeded};
 use crate::core::storage::SortedFiles;
 
 const TREE_BRANCH: &str = "├── ";

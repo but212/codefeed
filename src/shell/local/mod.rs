@@ -77,17 +77,23 @@ mod tests {
     }
 
     use super::*;
+    use crate::core::model::OutputTarget;
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::model::{DigestFormat, OutputTarget, RunConfig};
+    use crate::core::model::{DigestFormat, RunConfig};
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
     use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
+    use crate::shell::output::resolve_output_target;
     use crate::shell::testing::{gzip_tarball, run_with_timeout, temp_dir};
     use std::io;
     use tar::EntryType;
+
+    fn stdout_output() -> ResolvedOutput {
+        resolve_output_target(&OutputTarget::Stdout).expect("stdout target always resolves")
+    }
 
     fn collect_default(
         root: &Path,
@@ -124,7 +130,7 @@ mod tests {
             fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
             fs::write(file, body)?;
         }
-        let local = collect(&root, &ResolvedOutput::STDOUT, &exclude)?;
+        let local = collect(&root, &stdout_output(), &exclude)?;
 
         let names: Vec<String> = entries
             .iter()
@@ -153,7 +159,7 @@ mod tests {
         fs::write(root.join("exact.txt"), vec![b'x'; MAX_FILE_SIZE_USIZE])?;
         fs::write(root.join("large.txt"), vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1, "exact-size file is included");
         assert_eq!(res.skipped, 1, "one byte over the limit is skipped");
         Ok(())
@@ -170,7 +176,7 @@ mod tests {
         fs::write(&target, "content")?;
         symlink(&target, &link)?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1, "only the regular target is collected");
         assert_eq!(res.skipped, 0);
         Ok(())
@@ -188,7 +194,7 @@ mod tests {
         fs::write(&target, "content")?;
         symlink_file(&target, &link)?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1, "only the regular target is collected");
         assert_eq!(res.skipped, 0);
         Ok(())
@@ -206,7 +212,7 @@ mod tests {
         let _socket = UnixListener::bind(root.join("sock"))?;
 
         let dir = root.to_path_buf();
-        let res = run_with_timeout(move || collect_default(&dir, &ResolvedOutput::STDOUT))?;
+        let res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
 
         assert_eq!(res.files.len(), 1, "only the regular file is a candidate");
         assert_eq!(res.skipped, 0, "special files are dropped in the walk");
@@ -226,7 +232,7 @@ mod tests {
         link_dir(Path::new(".."), &root.join("loop"))?;
 
         let dir = root.to_path_buf();
-        let res = run_with_timeout(move || collect_default(&dir, &ResolvedOutput::STDOUT))?;
+        let res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
 
         let paths: Vec<&str> = res.files.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["real/x.txt"]);
@@ -261,7 +267,7 @@ mod tests {
         let alias = base.join("alias");
         link_dir(&real, &alias)?;
 
-        let res = run_with_timeout(move || collect_default(&alias, &ResolvedOutput::STDOUT))?;
+        let res = run_with_timeout(move || collect_default(&alias, &stdout_output()))?;
 
         let paths: Vec<&str> = res.files.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["x.txt"]);
@@ -295,7 +301,7 @@ mod tests {
         fs::write(root.join("a\\b.txt"), "backslash")?;
         fs::write(root.join("a").join("b.txt"), "slash")?;
 
-        let collection = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let collection = collect_default(&root, &stdout_output())?;
         let paths: Vec<&str> = collection.files.iter().map(|f| f.path).collect();
 
         assert_eq!(collection.files.len(), 2);
@@ -339,7 +345,7 @@ mod tests {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o0000))?;
         }
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT);
+        let res = collect_default(&root, &stdout_output());
 
         // Restore permissions so TempDirGuard can clean up
         for dir in &locked {
@@ -370,7 +376,7 @@ mod tests {
         fs::write(root.join("b.txt"), "visible")?;
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o0000))?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.skipped, 1);
         Ok(())
@@ -386,7 +392,7 @@ mod tests {
         fs::write(&gitignore, "secret.txt\n")?;
         fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT);
+        let res = collect_default(&root, &stdout_output());
         let _ = fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0644));
 
         let err = res.unwrap_err();
@@ -416,7 +422,7 @@ mod tests {
             fs::write(root.join(".gitignore"), content)?;
             fs::write(root.join("secret.txt"), "secret")?;
 
-            let err = collect_default(&root, &ResolvedOutput::STDOUT).unwrap_err();
+            let err = collect_default(&root, &stdout_output()).unwrap_err();
             assert!(
                 matches!(&err, IngestError::Io(io_err) if io_err.kind() == kind),
                 "{name}: expected IngestError::Io with {kind:?}, got: {err:?}"
@@ -436,7 +442,7 @@ mod tests {
         fs::write(root.join("secret.txt"), "secret")?;
         fs::write(root.join("a.txt"), "a")?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(
             res.files.len(),
             1,
@@ -456,7 +462,7 @@ mod tests {
         symlink(&rules, root.join(".gitignore"))?;
         fs::write(root.join("secret.txt"), "secret")?;
 
-        let err = collect_default(&root, &ResolvedOutput::STDOUT).unwrap_err();
+        let err = collect_default(&root, &stdout_output()).unwrap_err();
         assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
         assert!(err.to_string().contains(".gitignore"), "got: {err}");
         Ok(())
@@ -474,7 +480,7 @@ mod tests {
         fs::write(root.join("secret.txt"), "secret")?;
         symlink_file(&rules, root.join(".gitignore"))?;
 
-        let err = collect_default(&root, &ResolvedOutput::STDOUT).unwrap_err();
+        let err = collect_default(&root, &stdout_output()).unwrap_err();
         assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
         assert!(err.to_string().contains(".gitignore"), "got: {err}");
         Ok(())
@@ -486,7 +492,7 @@ mod tests {
         fs::create_dir(root.join(".gitignore"))?;
         fs::write(root.join("a.txt"), "a")?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.skipped, 0);
         Ok(())
@@ -506,7 +512,7 @@ mod tests {
             .share_mode(0)
             .open(&locked)?;
 
-        let res = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.skipped, 1);
         Ok(())
@@ -522,8 +528,7 @@ mod tests {
         fs::write(root.join("a.txt"), "a")?;
 
         let dir = root.to_path_buf();
-        let err =
-            run_with_timeout(move || collect_default(&dir, &ResolvedOutput::STDOUT)).unwrap_err();
+        let err = run_with_timeout(move || collect_default(&dir, &stdout_output())).unwrap_err();
         assert!(
             matches!(&err, IngestError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidInput),
             "expected IngestError::Io with ErrorKind::InvalidInput, got: {err:?}"
@@ -538,7 +543,7 @@ mod tests {
         fs::write(root.join(".ignore"), "important.txt\n")?;
         fs::write(root.join("important.txt"), "important")?;
 
-        let collection = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let collection = collect_default(&root, &stdout_output())?;
         let paths: Vec<&str> = collection.files.iter().map(|f| f.path).collect();
 
         assert_eq!(paths, vec!["important.txt"]);
@@ -562,7 +567,7 @@ mod tests {
         fs::write(root.join(OsString::from_vec(b"a\x80".to_vec())), "a")?;
         fs::write(root.join(OsString::from_vec(b"b\x81".to_vec())), "b")?;
 
-        let collection = collect_default(&root, &ResolvedOutput::STDOUT)?;
+        let collection = collect_default(&root, &stdout_output())?;
 
         assert_eq!(collection.files.len(), 0);
         assert_eq!(collection.skipped, 2);
@@ -579,7 +584,7 @@ mod tests {
 
         let missing = root.join("does_not_exist");
         assert!(matches!(
-            collect_default(&missing, &ResolvedOutput::STDOUT),
+            collect_default(&missing, &stdout_output()),
             Err(IngestError::Domain(DomainError::InvalidSource(detail)))
                 if detail.contains("does_not_exist")
         ));

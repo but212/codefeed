@@ -71,10 +71,13 @@ impl SortedFiles {
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidMetadata`] if a stored path names both a file and a directory.
-    pub(crate) fn new(storage: FileStorage) -> Result<Self, DomainError> {
-        let sorted = storage.sort_by_path();
-        check_no_file_directory_collision(&sorted)?;
-        Ok(Self(sorted))
+    pub(crate) fn new(mut storage: FileStorage) -> Result<Self, DomainError> {
+        let path_arena = &storage.path_arena;
+        storage
+            .spans
+            .sort_by(|a, b| cmp_path(a.path(path_arena), b.path(path_arena)));
+        check_no_file_directory_collision(&storage)?;
+        Ok(Self(storage))
     }
 }
 
@@ -140,15 +143,6 @@ impl FileStorage {
     #[must_use]
     pub(crate) const fn total_bytes(&self) -> usize {
         self.path_arena.len() + self.content_arena.len()
-    }
-
-    /// Sorts `spans` (16-byte records) hierarchically by path components in-place, without modifying string arenas.
-    #[must_use]
-    fn sort_by_path(mut self) -> Self {
-        let path_arena = &self.path_arena;
-        self.spans
-            .sort_by(|a, b| cmp_path(a.path(path_arena), b.path(path_arena)));
-        self
     }
 
     /// Appends `path` and `content` to the arenas and records their span.
@@ -234,7 +228,7 @@ impl<'a> FromIterator<FileRecord<'a>> for FileStorage {
 ///
 /// `/` is ASCII and never appears inside multi-byte UTF-8, so it always separates components and sorts first.
 #[must_use]
-pub(crate) fn cmp_path(a: &str, b: &str) -> Ordering {
+fn cmp_path(a: &str, b: &str) -> Ordering {
     let (a_bytes, b_bytes) = (a.as_bytes(), b.as_bytes());
     let common = a_bytes
         .iter()
@@ -402,7 +396,7 @@ mod tests {
             for path in pushed {
                 storage = storage.push(&NormalizedPath::from(*path), "content")?;
             }
-            let storage = storage.sort_by_path();
+            let storage = SortedFiles::new(storage)?;
 
             let paths: Vec<&str> = storage.iter().map(|f| f.path).collect();
             assert_eq!(paths, expected);

@@ -1,5 +1,5 @@
-use super::budget::{BoundedBuffer, OutputLimitExceeded};
 use super::tree::render_tree;
+use super::{BoundedBuffer, OutputLimitExceeded};
 
 use crate::core::model::{CollectionResult, DigestFormat};
 
