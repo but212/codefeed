@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use super::formats::write_escaped;
 use super::{BoundedBuffer, OutputLimitExceeded};
 use crate::core::storage::SortedFiles;
 
@@ -8,15 +9,13 @@ const TREE_LAST: &str = "└── ";
 const TREE_VERT: &str = "│   ";
 const TREE_SPACE: &str = "    ";
 
-type WriteName = fn(BoundedBuffer, &str) -> Result<BoundedBuffer, OutputLimitExceeded>;
-
-/// Renders the tree of pre-sorted files using the caller's label escaping.
+/// Renders the tree of pre-sorted files using the caller's escape lookup table.
 pub(super) fn render_tree(
     buf: BoundedBuffer,
     files: &SortedFiles,
-    write_name: WriteName,
+    lut: &[u8; 256],
 ) -> Result<BoundedBuffer, OutputLimitExceeded> {
-    render_level(buf, files, 0..files.len(), 0, String::new(), write_name).map(|(buf, _)| buf)
+    render_level(buf, files, 0..files.len(), 0, String::new(), lut).map(|(buf, _)| buf)
 }
 
 fn render_level(
@@ -25,7 +24,7 @@ fn render_level(
     range: Range<usize>,
     offset: usize,
     mut prefix: String,
-    write_name: WriteName,
+    lut: &[u8; 256],
 ) -> Result<(BoundedBuffer, String), OutputLimitExceeded> {
     let mut i = range.start;
     while i < range.end {
@@ -44,20 +43,14 @@ fn render_level(
 
         buf = buf.push_str(&prefix)?;
         buf = buf.push_str(if is_last { TREE_LAST } else { TREE_BRANCH })?;
-        buf = write_name(buf, name)?;
+        buf = write_escaped(buf, name, lut)?;
 
         if is_dir {
             buf = buf.push_bytes(b"/\n")?;
             let saved_len = prefix.len();
             prefix.push_str(if is_last { TREE_SPACE } else { TREE_VERT });
-            (buf, prefix) = render_level(
-                buf,
-                files,
-                start..end,
-                offset + name.len() + 1,
-                prefix,
-                write_name,
-            )?;
+            (buf, prefix) =
+                render_level(buf, files, start..end, offset + name.len() + 1, prefix, lut)?;
             prefix.truncate(saved_len);
         } else {
             buf = buf.push_bytes(b"\n")?;
@@ -133,8 +126,7 @@ mod tests {
                 storage = storage.push(&NormalizedPath::from(*path), "").unwrap();
             }
             let files = SortedFiles::new(storage).unwrap();
-            let buf =
-                render_tree(BoundedBuffer::default(), &files, BoundedBuffer::push_str).unwrap();
+            let buf = render_tree(BoundedBuffer::default(), &files, &[0; 256]).unwrap();
             let digest = buf.finish();
             assert_eq!(std::str::from_utf8(&digest.bytes).unwrap(), expected);
         }

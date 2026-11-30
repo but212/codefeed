@@ -52,28 +52,16 @@ pub(super) fn collect_candidates(
     output: Option<&Path>,
     exclude: &ExcludePatterns,
 ) -> Result<Selector, IngestError> {
-    fold_candidates(
-        root,
-        output,
-        exclude,
-        Selector::new(),
-        |selector, candidate| match candidate {
-            Candidate::Unstorable(path) => Ok(selector.admit_unstorable(path)?),
-            Candidate::Valid(path, bytes) => {
-                Ok(selector.admit_file(path)?.settle(bytes.as_deref())?)
-            }
-        },
-    )
+    collect_with_selector(root, output, exclude, Selector::new())
 }
 
-/// Walks `root` in sorted order and folds each candidate through `step` in that order.
-fn fold_candidates<T>(
+/// Walks `root` in sorted order and settles each candidate into `selector` in that order.
+fn collect_with_selector(
     root: &Path,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
-    init: T,
-    mut step: impl FnMut(T, Candidate<Option<Vec<u8>>>) -> Result<T, IngestError>,
-) -> Result<T, IngestError> {
+    selector: Selector,
+) -> Result<Selector, IngestError> {
     let aborted = AtomicBool::new(false);
     let walker = Walk::new(root, output, exclude, &aborted)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
@@ -98,9 +86,7 @@ fn fold_candidates<T>(
 
         // Consuming `slot_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
         // disconnecting the slot channel on early error and unblocking the producer.
-        let result = slot_rx
-            .into_iter()
-            .try_fold(init, |acc, slot| settle(slot, acc, &mut step));
+        let result = slot_rx.into_iter().try_fold(selector, settle);
         if result.is_err() {
             aborted.store(true, Ordering::Relaxed);
         }
@@ -144,19 +130,15 @@ fn worker_stopped() -> IngestError {
     IngestError::Io(io::Error::other("local read worker stopped"))
 }
 
-/// Waits for one slot's reply and folds its candidate into `acc`.
-fn settle<T>(
-    slot: Slot,
-    acc: T,
-    step: &mut impl FnMut(T, Candidate<Option<Vec<u8>>>) -> Result<T, IngestError>,
-) -> Result<T, IngestError> {
+/// Waits for one slot's reply and settles its candidate into `selector`.
+fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
     match slot? {
-        Candidate::Unstorable(key) => step(acc, Candidate::Unstorable(key)),
+        Candidate::Unstorable(key) => Ok(selector.admit_unstorable(key)?),
         Candidate::Valid(path, reply) => {
             match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
-                ReadOutcome::NotRegular => Ok(acc),
-                ReadOutcome::Skipped => step(acc, Candidate::Valid(path, None)),
-                ReadOutcome::Bytes(bytes) => step(acc, Candidate::Valid(path, Some(bytes))),
+                ReadOutcome::NotRegular => Ok(selector),
+                ReadOutcome::Skipped => Ok(selector.admit_file(path)?.settle(None)?),
+                ReadOutcome::Bytes(bytes) => Ok(selector.admit_file(path)?.settle(Some(&bytes))?),
             }
         }
     }
@@ -337,18 +319,13 @@ mod tests {
         fs::write(root.join("B.txt"), "content")?;
         fs::write(root.join("src.rs"), "content")?;
 
-        let arrived = fold_candidates(
-            &root,
-            None,
-            &ExcludePatterns::default(),
-            Vec::new(),
-            |mut paths, candidate| {
-                if let Candidate::Valid(path, _) = candidate {
-                    paths.push(path.to_string());
-                }
-                Ok(paths)
-            },
-        )?;
+        let selector = collect_candidates(&root, None, &ExcludePatterns::default())?;
+        let arrived: Vec<String> = selector
+            .finish("test".into(), None)?
+            .files
+            .iter()
+            .map(|file| file.path.to_owned())
+            .collect();
 
         let mut expected = arrived.clone();
         expected.sort_by(|a, b| a.split('/').cmp(b.split('/')));
@@ -357,29 +334,44 @@ mod tests {
         Ok(())
     }
 
+    fn full_selector() -> Selector {
+        use crate::core::path::UnstorablePath;
+        use crate::core::policy::MAX_FILE_COUNT;
+
+        let mut selector = Selector::new();
+        for index in 0..MAX_FILE_COUNT {
+            selector = selector
+                .admit_unstorable(UnstorablePath::from(format!("pad_{index}").as_bytes()))
+                .unwrap();
+        }
+        selector
+    }
+
     #[test]
     fn earlier_candidate_error_wins_over_later_walk_error() -> Result<(), Box<dyn std::error::Error>>
     {
+        use crate::core::error::DomainError;
+
         let root = temp_dir("ordered_candidate_error")?;
         fs::write(root.join("a.txt"), "first")?;
         fs::create_dir(root.join("z"))?;
         fs::write(root.join("z/.gitignore"), b"\xff")?;
 
-        let fold = |fail_first| {
-            fold_candidates(&root, None, &ExcludePatterns::default(), (), |(), _| {
-                if fail_first {
-                    Err(IngestError::Io(io::Error::other("first candidate")))
-                } else {
-                    Ok(())
-                }
-            })
+        let run = |fail_first| {
+            let selector = if fail_first {
+                full_selector()
+            } else {
+                Selector::new()
+            };
+            collect_with_selector(&root, None, &ExcludePatterns::default(), selector)
         };
         assert!(
-            matches!(fold(false), Err(IngestError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
+            matches!(run(false), Err(IngestError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
         );
-        assert!(
-            matches!(fold(true), Err(IngestError::Io(err)) if err.to_string() == "first candidate")
-        );
+        assert!(matches!(
+            run(true),
+            Err(IngestError::Domain(DomainError::CandidateLimitExceeded(_)))
+        ));
         Ok(())
     }
 
@@ -391,17 +383,7 @@ mod tests {
             fs::write(root.join(format!("file_{file_index:03}.txt")), "content")?;
         }
 
-        let err = fold_candidates(
-            &root,
-            None,
-            &ExcludePatterns::default(),
-            0,
-            |_acc, _candidate| {
-                Err(IngestError::Io(io::Error::other(
-                    "abort on first candidate",
-                )))
-            },
-        );
+        let err = collect_with_selector(&root, None, &ExcludePatterns::default(), full_selector());
         assert!(err.is_err());
         Ok(())
     }
@@ -453,7 +435,7 @@ mod tests {
         let slot = dispatch(Err(walk_err), &job_tx);
         assert!(slot.is_err());
 
-        let res = settle(slot, 0, &mut |_acc, _c| Ok(1));
+        let res = settle(Selector::new(), slot);
         assert!(res.is_err());
 
         // 2. dispatch when job_tx is disconnected
@@ -461,16 +443,15 @@ mod tests {
         let slot = dispatch(Ok(candidate), &job_tx);
         // jobs.send fails, returning Err(worker_stopped())
         assert!(slot.is_err());
-        let res = settle(slot, 0, &mut |_acc, _c| Ok(1));
+        let res = settle(Selector::new(), slot);
         assert!(res.is_err());
 
         // 3. settle with Valid candidate where reply sender is dropped
         let (reply_tx, reply_rx) = sync_channel(1);
         drop(reply_tx);
         let res = settle(
+            Selector::new(),
             Ok(Candidate::Valid("test.txt".into(), reply_rx)),
-            0,
-            &mut |_acc, _c| Ok(1),
         );
         assert!(res.is_err());
 
@@ -478,30 +459,34 @@ mod tests {
         let (reply_tx, reply_rx) = sync_channel(1);
         reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
         let res = settle(
+            Selector::new(),
             Ok(Candidate::Valid("test.txt".into(), reply_rx)),
-            42,
-            &mut |_acc, _c| Ok(1),
         )
         .unwrap();
-        assert_eq!(res, 42);
+        let result = res.finish("t".into(), None).unwrap();
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 0);
 
         // 5. settle with Valid candidate where outcome is Skipped, and Unstorable candidate
         let (reply_tx, reply_rx) = sync_channel(1);
         reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
         let res = settle(
+            Selector::new(),
             Ok(Candidate::Valid("test.txt".into(), reply_rx)),
-            42,
-            &mut |acc, _c| Ok(acc + 1),
         )
         .unwrap();
-        assert_eq!(res, 43);
+        let result = res.finish("t".into(), None).unwrap();
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 1);
 
         let unstorable = dispatch(
             Ok(Candidate::Unstorable(b"\xff".as_slice().into())),
             &job_tx,
         );
         assert!(matches!(unstorable, Ok(Candidate::Unstorable(_))));
-        let res = settle(unstorable, 43, &mut |acc, _c| Ok(acc + 1)).unwrap();
-        assert_eq!(res, 44);
+        let res = settle(Selector::new(), unstorable).unwrap();
+        let result = res.finish("t".into(), None).unwrap();
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 1);
     }
 }

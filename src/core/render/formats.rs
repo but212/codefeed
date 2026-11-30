@@ -47,9 +47,7 @@ pub(super) fn render_digest(
             buf = buf.push_str(&collection.skipped.to_string())?;
             buf = buf.push_str(METADATA_SUFFIX)?;
             buf = buf.push_str(DIRECTORY_HEADER)?;
-            buf = render_tree(buf, &collection.files, |buf, name| {
-                write_escaped(buf, name, &HEADER_ESCAPE)
-            })?;
+            buf = render_tree(buf, &collection.files, &HEADER_ESCAPE)?;
             buf = buf.push_str(FILES_HEADER)?;
             for file in collection.files.iter() {
                 let missing_nl = usize::from(!file.content.ends_with('\n'));
@@ -72,9 +70,7 @@ pub(super) fn render_digest(
             }
             buf = buf.push_str(XML_TAG_CLOSE)?;
             buf = buf.push_str(XML_DIR_START)?;
-            buf = render_tree(buf, &collection.files, |buf, name| {
-                write_escaped(buf, name, &XML_SINGLE_LINE_ESCAPE)
-            })?;
+            buf = render_tree(buf, &collection.files, &XML_SINGLE_LINE_ESCAPE)?;
             buf = buf.push_str(XML_DIR_END)?;
             buf = buf.push_str(XML_FILES_START)?;
             for file in collection.files.iter() {
@@ -201,7 +197,7 @@ const fn find_special(bytes: &[u8], mut i: usize, lut: &[u8; 256]) -> usize {
     i
 }
 
-fn write_escaped(
+pub(super) fn write_escaped(
     mut buf: BoundedBuffer,
     value: &str,
     lut: &[u8; 256],

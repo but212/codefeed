@@ -153,6 +153,7 @@ pub(crate) fn api_error(
 }
 
 /// Cause of a transient GitHub request retry formatted by [`retry_warning`].
+#[derive(Clone, Copy)]
 pub(crate) enum RetryReason<'a> {
     HttpStatus(u16),
     Transport(&'a str),
@@ -387,6 +388,7 @@ mod tests {
 
     #[test]
     fn builds_tarball_urls() {
+        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
         let name = |s: &str| GithubName::new(s).unwrap();
         assert_eq!(
             tarball_url(
@@ -425,7 +427,6 @@ mod tests {
             "http://127.0.0.1:8080/repos/owner/repo/tarball/main"
         );
 
-        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
         let o = name("o");
         let r = name("r");
         for byte in 0..128u8 {
@@ -696,10 +697,6 @@ mod tests {
     #[test]
     fn rate_limit_headers_parse_resolves_quota_and_retry_state() {
         const NOW: u64 = 1_000_000;
-        let limited = |secs| RateLimitHeaders::Limited {
-            retry_after: Some(Duration::from_secs(secs)),
-        };
-        let limited_unknown = RateLimitHeaders::Limited { retry_after: None };
         // (retry-after, x-ratelimit-remaining, x-ratelimit-reset, now, expected)
         type Row<'a> = (
             Option<&'a [u8]>,
@@ -708,6 +705,10 @@ mod tests {
             u64,
             RateLimitHeaders,
         );
+        let limited = |secs| RateLimitHeaders::Limited {
+            retry_after: Some(Duration::from_secs(secs)),
+        };
+        let limited_unknown = RateLimitHeaders::Limited { retry_after: None };
         let cases: [Row<'_>; 15] = [
             (
                 None,

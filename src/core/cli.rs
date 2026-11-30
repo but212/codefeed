@@ -140,7 +140,7 @@ enum Arg<'a> {
     Flag {
         flag: Flag,
         spelling: &'a str,
-        inline: Option<Cow<'a, OsStr>>,
+        inline: Option<OsString>,
     },
     /// An option-like Unicode argument that is not a known flag.
     Unknown(&'a str),
@@ -186,26 +186,25 @@ fn classify_arg(arg: &OsStr) -> Arg<'_> {
     }
 }
 
-/// Borrows the value after the matched ASCII `flag=` prefix or reconstructs it losslessly.
-fn inline_value(arg: &OsStr, value_start: usize) -> Option<Cow<'_, OsStr>> {
+/// Extracts the value after the matched ASCII `flag=` prefix.
+#[cfg_attr(any(unix, windows), allow(clippy::unnecessary_wraps))]
+fn inline_value(arg: &OsStr, value_start: usize) -> Option<OsString> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        Some(Cow::Borrowed(OsStr::from_bytes(
-            &arg.as_bytes()[value_start..],
-        )))
+        Some(OsStr::from_bytes(&arg.as_bytes()[value_start..]).to_os_string())
     }
     #[cfg(not(unix))]
     {
         if let Some(text) = arg.to_str() {
-            return Some(Cow::Borrowed(OsStr::new(&text[value_start..])));
+            return Some(OsString::from(&text[value_start..]));
         }
         #[cfg(windows)]
         {
             use std::os::windows::ffi::{OsStrExt, OsStringExt};
             // Every byte of the matched ASCII prefix is also one UTF-16 code unit.
             let value: Vec<_> = arg.encode_wide().skip(value_start).collect();
-            Some(Cow::Owned(OsString::from_wide(&value)))
+            Some(OsString::from_wide(&value))
         }
         #[cfg(not(windows))]
         None
@@ -238,7 +237,7 @@ where
                 inline: Some(value),
                 ..
             } => {
-                acc = acc.and_then(|parsed| parsed.with_value(flag, value.into_owned()));
+                acc = acc.and_then(|parsed| parsed.with_value(flag, value));
             }
             Arg::Flag {
                 flag,
@@ -395,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn cli_rejects_invalid_invocations() {
         const GH: &str = "https://github.com/rust-lang/cargo";
         // (argv, fragment unique to the failing branch, optional fragment that must be absent).

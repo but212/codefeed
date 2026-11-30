@@ -5,7 +5,6 @@
 
 use std::cmp::Ordering;
 use std::iter::once;
-use std::num::TryFromIntError;
 use std::ops::Deref;
 
 use crate::core::error::{DomainError, top_largest};
@@ -200,17 +199,8 @@ impl FileStorage {
 }
 
 /// Narrows an arena offset or length to `u32`.
-///
-/// The failure path lives in a single `#[cold]` function so the panic message and location are
-/// emitted once instead of per call site.
 fn arena_u32(value: usize) -> u32 {
-    u32::try_from(value).unwrap_or_else(|error| arena_bound_violated(error))
-}
-
-#[cold]
-#[inline(never)]
-fn arena_bound_violated(error: TryFromIntError) -> ! {
-    panic!("invariant: arena bounded by MAX_OUTPUT_SIZE: {error:?}")
+    u32::try_from(value).expect("invariant: arena bounded by MAX_OUTPUT_SIZE")
 }
 
 #[cfg(test)]
@@ -262,6 +252,8 @@ mod tests {
 
     #[test]
     fn largest_files_ranks_by_size_and_breaks_ties_by_cmp_path() {
+        // Full order: descending size, ties by `cmp_path`. Kept entries cap at `OVERFLOW_LARGEST_FILES`.
+        type LargestCase<'a> = (&'a [FileRecord<'a>], &'a [(&'a str, usize)]);
         let stability_files = [
             FileRecord {
                 path: "f1.txt",
@@ -310,8 +302,6 @@ mod tests {
                 content: "same",
             },
         ];
-        // Full order: descending size, ties by `cmp_path`. Kept entries cap at `OVERFLOW_LARGEST_FILES`.
-        type LargestCase<'a> = (&'a [FileRecord<'a>], &'a [(&'a str, usize)]);
         let cases: [LargestCase<'_>; 2] = [
             (
                 &stability_files,
