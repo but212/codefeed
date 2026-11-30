@@ -1,19 +1,71 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
-use crate::core::github::GITHUB_API_BASE_URL;
-use crate::core::model::{IngestReport, RunConfig};
-use crate::core::source::Source;
+use std::fmt::{Display, Formatter};
+use std::io;
+use std::path::Path;
+
+use crate::core::error::{DomainError, ErrorDetail};
+use crate::core::github::{GITHUB_API_BASE_URL, GithubApiError};
+use crate::core::source::{IngestReport, RunConfig, Source};
 
 pub(crate) mod cli;
-mod error;
 mod github;
 mod local;
 mod output;
-mod stdio;
 #[cfg(test)]
 mod testing;
 
-pub use error::IngestError;
+/// Error returned by ingestion. Domain rule failures stay in [`DomainError`]; effect failures
+/// (filesystem, network) are added here by the shell, so core never constructs them.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum IngestError {
+    /// A domain rule rejected the input or the collected repository.
+    Domain(DomainError),
+    /// Local filesystem I/O failure.
+    Io(io::Error),
+    /// Network transport or connection failure contacting GitHub.
+    Http(ErrorDetail),
+    /// GitHub returned a non-success HTTP status.
+    Api(GithubApiError),
+}
+
+impl Display for IngestError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Domain(error) => write!(f, "{error}"),
+            Self::Io(error) => write!(f, "filesystem error: {error}"),
+            Self::Http(message) => write!(f, "GitHub request failed: {message}"),
+            Self::Api(error) => write!(f, "GitHub API error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for IngestError {}
+
+impl From<DomainError> for IngestError {
+    fn from(error: DomainError) -> Self {
+        Self::Domain(error)
+    }
+}
+
+/// Creates an [`IngestError::Io`] with message sanitized of control characters.
+fn sanitized_io_error(kind: io::ErrorKind, message: String) -> IngestError {
+    IngestError::Io(io::Error::new(kind, ErrorDetail::new(message).into_inner()))
+}
+
+/// I/O failure on `path`. Keeps the error kind and names the path, which a bare `io::Error` drops.
+fn io_error_at(path: &Path, err: &io::Error) -> IngestError {
+    sanitized_io_error(err.kind(), format!("{}: {err}", path.display()))
+}
+
+/// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
+fn write_stderr_line(line: impl std::fmt::Display) {
+    use std::io::Write as _;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = writeln!(lock, "{line}");
+}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -62,8 +114,8 @@ fn ingest_from(config: &RunConfig, github_api_base: &str) -> Result<IngestReport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::{DigestFormat, OutputTarget};
     use crate::core::source::GitRef;
+    use crate::core::source::{DigestFormat, OutputTarget};
     use crate::shell::testing::{MockServer, gzip_tarball, tarball_response, temp_dir};
     use std::fs;
     use tar::EntryType;
@@ -170,5 +222,49 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn display_matches_each_variant() {
+        let wrapped = IngestError::from(DomainError::usage("bad flag"));
+        assert!(
+            matches!(&wrapped, IngestError::Domain(DomainError::Usage(message)) if message == "bad flag"),
+            "{wrapped:?}"
+        );
+        let cases: [(IngestError, String); 4] = [
+            (
+                IngestError::Api(crate::core::github::api_error(
+                    500,
+                    b"boom",
+                    None,
+                    crate::core::github::Auth::Anonymous,
+                )),
+                "GitHub API error: HTTP 500: boom".into(),
+            ),
+            (wrapped, "bad flag".into()),
+            (
+                IngestError::Io(io::Error::other("disk")),
+                "filesystem error: disk".into(),
+            ),
+            (
+                IngestError::Http(ErrorDetail::new("timeout")),
+                "GitHub request failed: timeout".into(),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn io_error_at_sanitizes_path_with_control_characters() {
+        let path = Path::new("test\x1b[31m\nfile\x07.rs");
+        let io_err = io::Error::new(io::ErrorKind::NotFound, "not found");
+        let err = io_error_at(path, &io_err);
+        let msg = err.to_string();
+        assert!(!msg.contains('\x1b'));
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains('\x07'));
+        assert!(msg.contains("test\u{FFFD}[31m file\u{FFFD}.rs: not found"));
     }
 }

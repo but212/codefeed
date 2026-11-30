@@ -17,7 +17,7 @@ use crate::core::policy::{
     ExcludePatterns, MAX_DIR_ENTRIES, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, compile_gitignore,
     is_hidden_segment,
 };
-use crate::shell::error::{IngestError, io_error_at, sanitized_io_error};
+use crate::shell::{IngestError, io_error_at, sanitized_io_error};
 
 /// Depth-first walk in file-name order. The frames are the directories on the current path, innermost last.
 /// Excluded directories are pruned here, so neither their children nor their `.gitignore` is ever read.

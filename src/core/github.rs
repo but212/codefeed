@@ -15,32 +15,11 @@ use crate::core::source::GithubName;
 pub(crate) const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub(crate) const GITHUB_API_VERSION: &str = "2022-11-28";
 
-/// Exact-origin match: returns `true` if `url == GITHUB_API_BASE_URL` or starts with `GITHUB_API_BASE_URL + "/"`.
+/// Returns `true` when `url` targets the GitHub API origin (`GITHUB_API_BASE_URL`).
 #[must_use]
-fn is_github_api_origin(url: &str) -> bool {
+pub(crate) fn is_github_api_url(url: &str) -> bool {
     url.strip_prefix(GITHUB_API_BASE_URL)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// Origin classification for an outgoing HTTP request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequestTarget {
-    /// GitHub API origin (`GITHUB_API_BASE_URL`): receives API version and optional authorization headers.
-    GithubApi,
-    /// Any other origin (redirect targets or mock servers): never receives API credentials or version headers.
-    External,
-}
-
-impl RequestTarget {
-    /// Classifies `url` once at the request boundary.
-    #[must_use]
-    pub(crate) fn classify(url: &str) -> Self {
-        if is_github_api_origin(url) {
-            Self::GithubApi
-        } else {
-            Self::External
-        }
-    }
 }
 
 /// Normalizes a raw token string into a `Bearer <token>` header value, returning `None` if blank.
@@ -173,33 +152,32 @@ pub(crate) fn api_error(
     }
 }
 
-fn retry_warning(reason: impl Display, attempt: usize, url: &str, delay: Duration) -> String {
-    format!(
-        "warning: GitHub {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
-    )
+/// Cause of a transient GitHub request retry formatted by [`retry_warning`].
+#[derive(Clone, Copy)]
+pub(crate) enum RetryReason<'a> {
+    HttpStatus(u16),
+    Transport(&'a str),
 }
 
-/// Warning printed before retrying a non-success response.
+/// Warning printed before retrying a transient GitHub failure.
 #[must_use]
-pub(crate) fn status_retry_warning(
-    status: u16,
+pub(crate) fn retry_warning(
+    reason: RetryReason<'_>,
     attempt: usize,
     url: &str,
     delay: Duration,
 ) -> String {
-    retry_warning(format_args!("HTTP status {status}"), attempt, url, delay)
-}
-
-/// Warning printed before retrying a transport failure. `error_text` is the transport error's `Display`.
-#[must_use]
-pub(crate) fn transport_retry_warning(
-    error_text: &str,
-    attempt: usize,
-    url: &str,
-    delay: Duration,
-) -> String {
-    let err = ErrorDetail::new(error_text);
-    retry_warning(format_args!("transport error: {err}"), attempt, url, delay)
+    match reason {
+        RetryReason::HttpStatus(status) => format!(
+            "warning: GitHub HTTP status {status} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+        ),
+        RetryReason::Transport(error_text) => {
+            let err = ErrorDetail::new(error_text);
+            format!(
+                "warning: GitHub transport error: {err} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+            )
+        }
+    }
 }
 
 /// Returns `true` if HTTP status code is transient/retryable (HTTP 429, 5xx, or rate-limited 403).
@@ -391,20 +369,10 @@ mod tests {
             ("https://codeload.github.com/foo/bar", false),
         ];
         for (url, expected) in cases {
-            let expected_target = if expected {
-                RequestTarget::GithubApi
-            } else {
-                RequestTarget::External
-            };
             assert_eq!(
-                is_github_api_origin(url),
+                is_github_api_url(url),
                 expected,
-                "unexpected auth scope for: {url}"
-            );
-            assert_eq!(
-                RequestTarget::classify(url),
-                expected_target,
-                "unexpected request target for: {url}"
+                "unexpected GitHub API origin classification for: {url}"
             );
         }
     }
@@ -420,6 +388,7 @@ mod tests {
 
     #[test]
     fn builds_tarball_urls() {
+        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
         let name = |s: &str| GithubName::new(s).unwrap();
         assert_eq!(
             tarball_url(
@@ -458,7 +427,6 @@ mod tests {
             "http://127.0.0.1:8080/repos/owner/repo/tarball/main"
         );
 
-        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
         let o = name("o");
         let r = name("r");
         for byte in 0..128u8 {
@@ -613,13 +581,23 @@ mod tests {
     fn retry_messages_match_attempt_delay_and_transport_text() {
         let url = "https://api.github.com/repos/o/r/tarball";
         assert_eq!(
-            status_retry_warning(503, 1, url, Duration::from_millis(250)),
+            retry_warning(
+                RetryReason::HttpStatus(503),
+                1,
+                url,
+                Duration::from_millis(250)
+            ),
             format!(
                 "warning: GitHub HTTP status 503 on attempt 1/{MAX_ATTEMPTS} for {url}; retrying in 250ms"
             )
         );
         assert_eq!(
-            transport_retry_warning("connection\treset\nby peer", 2, url, Duration::from_secs(1)),
+            retry_warning(
+                RetryReason::Transport("connection\treset\nby peer"),
+                2,
+                url,
+                Duration::from_secs(1)
+            ),
             format!(
                 "warning: GitHub transport error: connection reset by peer on attempt 2/{MAX_ATTEMPTS} for {url}; retrying in 1s"
             )
@@ -719,10 +697,6 @@ mod tests {
     #[test]
     fn rate_limit_headers_parse_resolves_quota_and_retry_state() {
         const NOW: u64 = 1_000_000;
-        let limited = |secs| RateLimitHeaders::Limited {
-            retry_after: Some(Duration::from_secs(secs)),
-        };
-        let limited_unknown = RateLimitHeaders::Limited { retry_after: None };
         // (retry-after, x-ratelimit-remaining, x-ratelimit-reset, now, expected)
         type Row<'a> = (
             Option<&'a [u8]>,
@@ -731,6 +705,10 @@ mod tests {
             u64,
             RateLimitHeaders,
         );
+        let limited = |secs| RateLimitHeaders::Limited {
+            retry_after: Some(Duration::from_secs(secs)),
+        };
+        let limited_unknown = RateLimitHeaders::Limited { retry_after: None };
         let cases: [Row<'_>; 15] = [
             (
                 None,

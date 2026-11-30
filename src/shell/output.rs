@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::error::DomainError;
-use crate::core::model::OutputTarget;
-use crate::shell::error::{IngestError, io_error_at, sanitized_io_error};
+use crate::core::source::OutputTarget;
+use crate::shell::{IngestError, io_error_at, sanitized_io_error};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -17,8 +17,6 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(super) struct ResolvedOutput(OutputTarget);
 
 impl ResolvedOutput {
-    pub(super) const STDOUT: Self = Self(OutputTarget::Stdout);
-
     /// Canonical file path to exclude from the local walk, if any.
     pub(super) fn file(&self) -> Option<&Path> {
         match &self.0 {
@@ -56,7 +54,7 @@ fn parent_dir(path: &Path) -> &Path {
 /// file target becomes the canonical path the digest is written to.
 pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOutput, IngestError> {
     match target {
-        OutputTarget::Stdout => Ok(ResolvedOutput::STDOUT),
+        OutputTarget::Stdout => Ok(ResolvedOutput(OutputTarget::Stdout)),
         OutputTarget::File(path) => {
             let file_name = (!has_trailing_directory_syntax(path))
                 .then(|| path.file_name())
@@ -214,7 +212,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     {
         let synced = fs::File::open(parent).and_then(|dir| dir.sync_all());
         if let Some(warning) = sync_warning(parent, synced) {
-            super::stdio::write_stderr_line(&warning);
+            super::write_stderr_line(&warning);
         }
     }
 

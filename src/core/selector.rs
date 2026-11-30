@@ -1,14 +1,270 @@
-//! Candidate observation, budget accounting, and storage accumulation.
+//! Candidate observation, budget accounting, and arena storage accumulation.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::iter::once;
 
 use memchr::memchr;
 
 use crate::core::error::{DomainError, top_largest};
-use crate::core::model::CollectionResult;
-use crate::core::path::{BudgetDirKey, Candidate, NormalizedPath, UnstorablePath};
-use crate::core::policy::{MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, OVERFLOW_LARGEST_DIRECTORIES};
-use crate::core::storage::{FileStorage, SortedFiles};
+use crate::core::path::{BudgetDirKey, NormalizedPath, UnstorablePath};
+use crate::core::policy::{
+    MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
+    OVERFLOW_LARGEST_DIRECTORIES, OVERFLOW_LARGEST_FILES,
+};
+
+/// Raw files and metadata collected by the shell before digest rendering.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+#[must_use]
+pub(crate) struct CollectionResult {
+    pub(crate) label: String,
+    pub(crate) revision: Option<String>,
+    pub(crate) files: SortedFiles,
+    pub(crate) skipped: usize,
+}
+
+/// 16-byte POD indexing a file path and content slice in `FileStorage`.
+///
+/// Private to this module: a span carries no owner, so it is only resolved inside `FileStorage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSpan {
+    path_offset: u32,
+    path_len: u32,
+    content_offset: u32,
+    content_len: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FileSpan>() == 16);
+
+impl FileSpan {
+    fn path<'a>(&self, arena: &'a str) -> &'a str {
+        arena_slice(arena, self.path_offset, self.path_len)
+    }
+
+    fn content<'a>(&self, arena: &'a str) -> &'a str {
+        arena_slice(arena, self.content_offset, self.content_len)
+    }
+}
+
+#[must_use]
+fn arena_slice(arena: &str, offset: u32, len: u32) -> &str {
+    let start = offset as usize;
+    &arena[start..start + len as usize]
+}
+
+/// Zero-copy borrowed view into a file record stored within `FileStorage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileRecord<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) content: &'a str,
+}
+
+/// Wrapper guaranteeing that stored files are sorted component-wise lexicographically by path
+/// and that no stored path is a directory prefix of another.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
+#[must_use]
+pub(crate) struct SortedFiles(FileStorage);
+
+impl SortedFiles {
+    /// Sorts `storage` by path and rejects any path that is a directory prefix of another.
+    fn new(mut storage: FileStorage) -> Result<Self, DomainError> {
+        let path_arena = &storage.path_arena;
+        storage
+            .spans
+            .sort_by(|a, b| cmp_path(a.path(path_arena), b.path(path_arena)));
+        check_no_file_directory_collision(&storage)?;
+        Ok(Self(storage))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_records<'a>(
+        records: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, DomainError> {
+        Self::from_file_records(
+            records
+                .into_iter()
+                .map(|(path, content)| FileRecord { path, content }),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_file_records<'a>(
+        records: impl IntoIterator<Item = FileRecord<'a>>,
+    ) -> Result<Self, DomainError> {
+        let storage: FileStorage = records.into_iter().collect();
+        Self::new(storage)
+    }
+
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub(crate) fn path_at(&self, index: usize) -> &str {
+        self.0.path_at(index)
+    }
+
+    #[must_use]
+    pub(crate) const fn total_bytes(&self) -> usize {
+        self.0.total_bytes()
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = FileRecord<'_>> {
+        self.0.iter()
+    }
+
+    #[must_use]
+    pub(crate) fn output_too_large_error(&self) -> DomainError {
+        self.0.output_too_large_error()
+    }
+}
+
+/// Checks adjacent pairs only. If `p` is a directory prefix of some `p/…` path, the element right
+/// after `p` in `cmp_path` order also starts with `p/`, so the first colliding pair is always adjacent.
+fn check_no_file_directory_collision(sorted: &FileStorage) -> Result<(), DomainError> {
+    let mut paths = sorted.iter().map(|record| record.path);
+    let Some(mut previous) = paths.next() else {
+        return Ok(());
+    };
+    for next in paths {
+        if next
+            .strip_prefix(previous)
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return Err(DomainError::invalid_metadata(format!(
+                "entry path is both a file and a directory: {previous}"
+            )));
+        }
+        previous = next;
+    }
+    Ok(())
+}
+
+/// Continuous arena storage for file paths and contents.
+/// Eliminates per-file heap allocations and preserves cache locality.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Clone, PartialEq, Eq))]
+struct FileStorage {
+    spans: Vec<FileSpan>,
+    path_arena: String,
+    content_arena: String,
+}
+
+impl FileStorage {
+    fn new() -> Self {
+        Self {
+            spans: Vec::with_capacity(512),
+            path_arena: String::with_capacity(16 * 1024),
+            content_arena: String::with_capacity(256 * 1024),
+        }
+    }
+
+    #[must_use]
+    const fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[must_use]
+    fn path_at(&self, index: usize) -> &str {
+        self.spans[index].path(&self.path_arena)
+    }
+
+    #[must_use]
+    const fn total_bytes(&self) -> usize {
+        self.path_arena.len() + self.content_arena.len()
+    }
+
+    fn push(mut self, path: &NormalizedPath, content: &str) -> Result<Self, DomainError> {
+        let path: &str = path;
+        if self.total_bytes() + path.len() + content.len() > MAX_OUTPUT_SIZE_USIZE {
+            let candidate = FileRecord { path, content };
+            return Err(DomainError::output_too_large(
+                MAX_OUTPUT_SIZE,
+                &largest_files(self.iter().chain(once(candidate))),
+            ));
+        }
+        // Accepted total is at most `MAX_OUTPUT_SIZE`, which `policy` asserts is `<= u32::MAX`,
+        // so every arena offset and length below fits in `u32`.
+        let path_offset = arena_u32(self.path_arena.len());
+        let path_len = arena_u32(path.len());
+        self.path_arena.push_str(path);
+
+        let content_offset = arena_u32(self.content_arena.len());
+        let content_len = arena_u32(content.len());
+        self.content_arena.push_str(content);
+
+        let span = FileSpan {
+            path_offset,
+            path_len,
+            content_offset,
+            content_len,
+        };
+        self.spans.push(span);
+        Ok(self)
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = FileRecord<'_>> {
+        self.spans.iter().map(move |span| FileRecord {
+            path: span.path(&self.path_arena),
+            content: span.content(&self.content_arena),
+        })
+    }
+
+    #[must_use]
+    fn output_too_large_error(&self) -> DomainError {
+        DomainError::output_too_large(MAX_OUTPUT_SIZE, &largest_files(self.iter()))
+    }
+}
+
+fn arena_u32(value: usize) -> u32 {
+    u32::try_from(value).expect("invariant: arena bounded by MAX_OUTPUT_SIZE")
+}
+
+#[cfg(test)]
+impl<'a> FromIterator<FileRecord<'a>> for FileStorage {
+    fn from_iter<T: IntoIterator<Item = FileRecord<'a>>>(iter: T) -> Self {
+        iter.into_iter().fold(Self::new(), |storage, record| {
+            storage
+                .push(&NormalizedPath::from(record.path), record.content)
+                .expect("test fixture fits the output limit")
+        })
+    }
+}
+
+/// Compares two normalized slash-separated paths component-wise (`a.split('/').cmp(b.split('/'))`) on bytes.
+///
+/// `/` is ASCII and never appears inside multi-byte UTF-8, so it always separates components and sorts first.
+#[must_use]
+fn cmp_path(a: &str, b: &str) -> Ordering {
+    let (a_bytes, b_bytes) = (a.as_bytes(), b.as_bytes());
+    let common = a_bytes
+        .iter()
+        .zip(b_bytes)
+        .take_while(|(x, y)| x == y)
+        .count();
+    match (a_bytes.get(common), b_bytes.get(common)) {
+        (None, None) => Ordering::Equal,
+        (None | Some(&b'/'), Some(_)) => Ordering::Less,
+        (Some(_), None | Some(&b'/')) => Ordering::Greater,
+        (Some(x), Some(y)) => x.cmp(y),
+    }
+}
+
+/// Diagnostic ranking for digest size: selects up to `OVERFLOW_LARGEST_FILES` largest files.
+///
+/// Called only on output limit exceeded error paths to format error diagnostics.
+/// Sorts by descending file size, tie-breaking by hierarchical path order (`cmp_path`).
+#[must_use]
+fn largest_files<'a>(files: impl IntoIterator<Item = FileRecord<'a>>) -> Vec<(&'a str, usize)> {
+    top_largest(
+        files.into_iter().map(|f| (f.path, f.content.len())),
+        OVERFLOW_LARGEST_FILES,
+        cmp_path,
+    )
+}
 
 /// UTF-8 text predicate: NUL-free bytes within size limit, returning string slice.
 fn classify_content(bytes: &[u8]) -> Option<&str> {
@@ -18,77 +274,14 @@ fn classify_content(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-/// What a shell reader learned about the content of one storable path.
-#[derive(Debug)]
-pub(crate) enum Body<B> {
-    /// Unavailable at metadata, open, or read.
-    Unavailable,
-    /// Declared size over `MAX_FILE_SIZE`; not read.
-    OverLimit,
-    /// Bounded read of at most `MAX_FILE_SIZE + 1` bytes.
-    Bytes(B),
-}
-
-/// Candidate-count budget and per-directory tallies owned by the selector that consumes it.
-#[derive(Debug)]
-struct CandidateBudget {
-    count: usize,
-    dirs: HashMap<String, usize>,
-}
-
-#[cfg(test)]
-impl Default for CandidateBudget {
-    fn default() -> Self {
-        Self::with_capacity(16)
-    }
-}
-
-impl CandidateBudget {
-    fn with_capacity(dirs_cap: usize) -> Self {
-        Self {
-            count: 0,
-            dirs: HashMap::with_capacity(dirs_cap),
-        }
-    }
-
-    /// Increments the count for `key`, inserting `1` if `key` was absent.
-    fn increment(mut self, key: &str) -> Self {
-        if let Some(count) = self.dirs.get_mut(key) {
-            *count += 1;
-        } else {
-            self.dirs.insert(key.to_owned(), 1);
-        }
-        self
-    }
-
-    /// Adds a single observed candidate directory key to the budget accounting.
-    fn add(mut self, dir: BudgetDirKey<'_>) -> Result<Self, DomainError> {
-        self.count += 1;
-        self = self.increment(dir.as_str());
-
-        if self.count > MAX_FILE_COUNT {
-            return Err(self.overflow_error());
-        }
-        Ok(self)
-    }
-
-    fn overflow_error(&self) -> DomainError {
-        let dirs = top_largest(
-            self.dirs.iter().map(|(dir, &count)| (dir.as_str(), count)),
-            OVERFLOW_LARGEST_DIRECTORIES,
-            str::cmp,
-        );
-        DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &dirs)
-    }
-}
-
 /// Pure per-item selection and budget accounting. Owns no I/O; the shell feeds
 /// candidates and reads the outcome through [`Selector::finish`].
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Selector {
     storage: FileStorage,
-    candidates: CandidateBudget,
+    count: usize,
+    dirs: HashMap<String, usize>,
     seen_paths: HashSet<Vec<u8>>,
 }
 
@@ -97,51 +290,56 @@ impl Selector {
     pub(crate) fn new() -> Self {
         Self {
             storage: FileStorage::new(),
-            candidates: CandidateBudget::with_capacity(32),
+            count: 0,
+            dirs: HashMap::with_capacity(32),
             seen_paths: HashSet::with_capacity(512),
         }
     }
 
-    /// Admits and settles one local candidate with its body outcome.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::CandidateLimitExceeded`], [`DomainError::InvalidMetadata`] (duplicate path),
-    /// or [`DomainError::OutputTooLarge`].
-    pub(crate) fn observe<B: AsRef<[u8]>>(
-        self,
-        candidate: Candidate<Body<B>>,
-    ) -> Result<Self, DomainError> {
-        match candidate {
-            Candidate::Unstorable(path) => self.admit_unstorable(path),
-            Candidate::Valid(path, body) => self.admit_file(path)?.settle(body),
+    fn record_candidate(mut self, dir: BudgetDirKey<'_>) -> Result<Self, DomainError> {
+        self.count += 1;
+        let key = dir.as_str();
+        if let Some(count) = self.dirs.get_mut(key) {
+            *count += 1;
+        } else {
+            self.dirs.insert(key.to_owned(), 1);
         }
+
+        if self.count > MAX_FILE_COUNT {
+            let dirs = top_largest(
+                self.dirs.iter().map(|(dir, &count)| (dir.as_str(), count)),
+                OVERFLOW_LARGEST_DIRECTORIES,
+                str::cmp,
+            );
+            return Err(DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &dirs));
+        }
+        Ok(self)
     }
 
     /// Charges and checks a storable path before its body is available.
-    pub(crate) fn admit_file(mut self, path: NormalizedPath) -> Result<PendingFile, DomainError> {
-        self.candidates = self.candidates.add(path.budget_dir())?;
-        if self.seen_paths.contains(path.as_bytes()) {
+    pub(crate) fn admit_file(self, path: NormalizedPath) -> Result<PendingFile, DomainError> {
+        let this = self.record_candidate(path.budget_dir())?;
+        if this.seen_paths.contains(path.as_bytes()) {
             return Err(DomainError::invalid_metadata(format!(
                 "duplicate entry path: {}",
                 &*path
             )));
         }
         Ok(PendingFile {
-            selector: self,
+            selector: this,
             path,
         })
     }
 
     /// Charges and records an unstorable path, which has no body to settle.
-    pub(crate) fn admit_unstorable(mut self, path: UnstorablePath) -> Result<Self, DomainError> {
-        self.candidates = self.candidates.add(path.budget_dir())?;
-        if !self.seen_paths.insert(path.into_identity()) {
+    pub(crate) fn admit_unstorable(self, path: UnstorablePath) -> Result<Self, DomainError> {
+        let mut this = self.record_candidate(path.budget_dir())?;
+        if !this.seen_paths.insert(path.into_identity()) {
             return Err(DomainError::invalid_metadata(
                 "duplicate entry path (unstorable)",
             ));
         }
-        Ok(self)
+        Ok(this)
     }
 
     /// Finalizes selection, sorting files lexicographically in-place, and returns a [`CollectionResult`].
@@ -154,7 +352,7 @@ impl Selector {
         label: String,
         revision: Option<String>,
     ) -> Result<CollectionResult, DomainError> {
-        let skipped = self.candidates.count - self.storage.len();
+        let skipped = self.count - self.storage.len();
         Ok(CollectionResult {
             label,
             revision,
@@ -173,10 +371,10 @@ pub(crate) struct PendingFile {
 
 impl PendingFile {
     /// Stores bounded UTF-8 text, or records the path alone if its body was skipped.
-    pub(crate) fn settle<B: AsRef<[u8]>>(self, body: Body<B>) -> Result<Selector, DomainError> {
+    pub(crate) fn settle(self, bytes: Option<&[u8]>) -> Result<Selector, DomainError> {
         let Self { mut selector, path } = self;
-        if let Body::Bytes(bytes) = body
-            && let Some(content) = classify_content(bytes.as_ref())
+        if let Some(bytes) = bytes
+            && let Some(content) = classify_content(bytes)
         {
             selector.storage = selector.storage.push(&path, content)?;
         }
@@ -188,7 +386,18 @@ impl PendingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::path::Candidate;
     use crate::core::policy::{MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE, MAX_PATH_BYTES};
+
+    fn observe(
+        selector: Selector,
+        candidate: Candidate<Option<Vec<u8>>>,
+    ) -> Result<Selector, DomainError> {
+        match candidate {
+            Candidate::Unstorable(path) => selector.admit_unstorable(path),
+            Candidate::Valid(path, bytes) => selector.admit_file(path)?.settle(bytes.as_deref()),
+        }
+    }
 
     #[test]
     fn candidate_overflow_includes_largest_directories_diagnostic()
@@ -238,12 +447,12 @@ mod tests {
         ];
 
         for (paths, overflow, expected) in cases {
-            let mut budget = CandidateBudget::default();
+            let mut selector = Selector::new();
             for path in &paths {
-                budget = budget.add(BudgetDirKey::from_raw(path))?;
+                selector = selector.record_candidate(BudgetDirKey::from_raw(path))?;
             }
-            let message = budget
-                .add(BudgetDirKey::from_raw(overflow))
+            let message = selector
+                .record_candidate(BudgetDirKey::from_raw(overflow))
                 .unwrap_err()
                 .to_string();
             for snippet in &expected {
@@ -281,7 +490,9 @@ mod tests {
             );
         }
         assert_eq!(
-            BudgetDirKey::from_raw(&format!("{}/file.rs", "é".repeat(MAX_PATH_BYTES))).len(),
+            BudgetDirKey::from_raw(&format!("{}/file.rs", "é".repeat(MAX_PATH_BYTES)))
+                .as_str()
+                .len(),
             MAX_PATH_BYTES
         );
     }
@@ -290,14 +501,15 @@ mod tests {
     fn candidate_budget_merges_overlong_directories_sharing_capped_prefix()
     -> Result<(), DomainError> {
         let head = "a".repeat(MAX_PATH_BYTES + 5);
-        let mut budget = CandidateBudget::default();
+        let mut selector = Selector::new();
         for index in 0..3 {
-            budget = budget.add(BudgetDirKey::from_raw(&format!("{head}{index}/file.rs")))?;
+            selector = selector
+                .record_candidate(BudgetDirKey::from_raw(&format!("{head}{index}/file.rs")))?;
         }
-        assert_eq!(budget.count, 3);
-        assert_eq!(budget.dirs.len(), 1);
-        assert_eq!(budget.dirs.values().copied().next(), Some(3));
-        assert!(budget.dirs.keys().all(|k| k.len() <= MAX_PATH_BYTES));
+        assert_eq!(selector.count, 3);
+        assert_eq!(selector.dirs.len(), 1);
+        assert_eq!(selector.dirs.values().copied().next(), Some(3));
+        assert!(selector.dirs.keys().all(|k| k.len() <= MAX_PATH_BYTES));
         Ok(())
     }
 
@@ -321,12 +533,12 @@ mod tests {
         assert_eq!(classify_content(&bytes_with_nul), None);
     }
 
-    fn file<'a>(path: &str, body: Body<&'a [u8]>) -> Candidate<Body<&'a [u8]>> {
+    fn file(path: &str, body: Option<Vec<u8>>) -> Candidate<Option<Vec<u8>>> {
         Candidate::Valid(path.into(), body)
     }
 
-    fn text(path: &str) -> Candidate<Body<&'static [u8]>> {
-        file(path, Body::Bytes(b"content"))
+    fn text(path: &str) -> Candidate<Option<Vec<u8>>> {
+        file(path, Some(b"content".to_vec()))
     }
 
     #[test]
@@ -336,14 +548,12 @@ mod tests {
         let mut selector = Selector::new();
         // Fill the output to one file short of its limit; the next file overflows it.
         for i in 0..MAX_OUTPUT_SIZE_USIZE / MAX_FILE_SIZE_USIZE - 1 {
-            selector = selector.observe(file(
-                &format!("file_{i:02}.txt"),
-                Body::Bytes(chunk.as_slice()),
-            ))?;
+            selector = observe(
+                selector,
+                file(&format!("file_{i:02}.txt"), Some(chunk.clone())),
+            )?;
         }
-        let err = selector
-            .observe(file("overflow.txt", Body::Bytes(chunk.as_slice())))
-            .unwrap_err();
+        let err = observe(selector, file("overflow.txt", Some(chunk))).unwrap_err();
         let message = err.to_string();
         assert!(message.contains(&format!(
             "digest exceeds the {} MiB output limit",
@@ -362,9 +572,9 @@ mod tests {
         ] {
             let mut selector = Selector::new();
             for i in 0..MAX_FILE_COUNT {
-                selector = selector.observe(text(&format!("file_{i}.txt")))?;
+                selector = observe(selector, text(&format!("file_{i}.txt")))?;
             }
-            let err = selector.observe(overflow).unwrap_err();
+            let err = observe(selector, overflow).unwrap_err();
             assert!(matches!(err, DomainError::CandidateLimitExceeded(..)));
         }
         Ok(())
@@ -372,32 +582,31 @@ mod tests {
 
     #[test]
     fn observe_counts_candidates_by_content_outcome() -> Result<(), Box<dyn std::error::Error>> {
-        type ObservationCase = (Candidate<Body<Vec<u8>>>, usize, usize);
-        let valid = |path: &str, body: Body<Vec<u8>>| Candidate::Valid(path.into(), body);
+        type ObservationCase = (Candidate<Option<Vec<u8>>>, usize, usize);
+        let valid = |path: &str, body: Option<Vec<u8>>| Candidate::Valid(path.into(), body);
         // (candidate, included, skipped)
-        let cases: [ObservationCase; 9] = [
-            (valid("a.txt", Body::Bytes(b"hello".to_vec())), 1, 0),
-            (valid("bin.bin", Body::Bytes(vec![0, 1])), 0, 1),
-            (valid("bad_utf8", Body::Bytes(vec![0xff])), 0, 1),
+        let cases: [ObservationCase; 8] = [
+            (valid("a.txt", Some(b"hello".to_vec())), 1, 0),
+            (valid("bin.bin", Some(vec![0, 1])), 0, 1),
+            (valid("bad_utf8", Some(vec![0xff])), 0, 1),
             (
-                valid("exact.txt", Body::Bytes(vec![b'x'; MAX_FILE_SIZE_USIZE])),
+                valid("exact.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE])),
                 1,
                 0,
             ),
             (
-                valid("over.txt", Body::Bytes(vec![b'x'; MAX_FILE_SIZE_USIZE + 1])),
+                valid("over.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE + 1])),
                 0,
                 1,
             ),
-            (valid("declared_over.txt", Body::OverLimit), 0, 1),
-            (valid("gone.txt", Body::Unavailable), 0, 1),
-            (valid("empty.txt", Body::Bytes(Vec::new())), 1, 0),
+            (valid("skipped.txt", None), 0, 1),
+            (valid("empty.txt", Some(Vec::new())), 1, 0),
             (Candidate::Unstorable(b"\xff".as_slice().into()), 0, 1),
         ];
         for (candidate, included, skipped) in cases {
             let label = format!("{candidate:?}");
-            let selector = Selector::new().observe(candidate)?;
-            assert_eq!(selector.candidates.count, 1, "{label}");
+            let selector = observe(Selector::new(), candidate)?;
+            assert_eq!(selector.count, 1, "{label}");
             let collection = selector.finish("test".into(), None)?;
             assert_eq!(collection.files.len(), included, "{label}");
             assert_eq!(collection.skipped, skipped, "{label}");
@@ -413,36 +622,34 @@ mod tests {
 
         let observations = [
             text("a.txt"),
-            file("bin.bin", Body::Bytes(b"\0")),
-            file("bad_utf8", Body::Bytes(b"\xff")),
-            file("over.txt", Body::OverLimit),
-            file("gone.txt", Body::Unavailable),
+            file("bin.bin", Some(b"\0".to_vec())),
+            file("bad_utf8", Some(b"\xff".to_vec())),
+            file("skipped.txt", None),
             Candidate::Unstorable(b"dir/\xff".as_slice().into()),
-            file("empty.txt", Body::Bytes(b"")),
+            file("empty.txt", Some(Vec::new())),
         ];
         let selector = observations
             .into_iter()
-            .try_fold(Selector::new(), Selector::observe)?;
+            .try_fold(Selector::new(), observe)?;
         let collection = selector.finish("test".into(), None)?;
         assert_eq!(collection.files.len(), 2);
-        assert_eq!(collection.skipped, 5);
+        assert_eq!(collection.skipped, 4);
         Ok(())
     }
 
     #[test]
     fn observe_rejects_duplicate_paths_including_skipped() {
-        let stored = || Body::Bytes(&b"x"[..]);
+        let stored = || Some(b"x".to_vec());
         // A skipped candidate still names its path, so it collides with a stored one in either order.
         let cases = [
             (stored(), stored()),
-            (stored(), Body::OverLimit),
-            (Body::OverLimit, stored()),
-            (Body::Unavailable, Body::OverLimit),
+            (stored(), None),
+            (None, stored()),
+            (None, None),
         ];
         for (first, second) in cases {
-            let err = Selector::new()
-                .observe(file("a.txt", first))
-                .and_then(|selector| selector.observe(file("a.txt", second)))
+            let err = observe(Selector::new(), file("a.txt", first))
+                .and_then(|selector| observe(selector, file("a.txt", second)))
                 .unwrap_err();
             assert!(
                 matches!(&err, DomainError::InvalidMetadata(msg) if msg == "duplicate entry path: a.txt")
@@ -450,10 +657,9 @@ mod tests {
         }
 
         let unstorable =
-            || Candidate::<Body<&[u8]>>::Unstorable(b"dir/\xff/file.rs".as_slice().into());
-        let err = Selector::new()
-            .observe(unstorable())
-            .and_then(|selector| selector.observe(unstorable()))
+            || Candidate::<Option<Vec<u8>>>::Unstorable(b"dir/\xff/file.rs".as_slice().into());
+        let err = observe(Selector::new(), unstorable())
+            .and_then(|selector| observe(selector, unstorable()))
             .unwrap_err();
         assert!(
             matches!(&err, DomainError::InvalidMetadata(msg) if msg == "duplicate entry path (unstorable)")
@@ -464,11 +670,11 @@ mod tests {
     fn unstorable_and_skipped_paths_preserve_raw_byte_identity_and_prefix_rules()
     -> Result<(), DomainError> {
         // I-09 / L2: exact raw bytes distinguish non-UTF-8 0xFF from valid UTF-8 U+FFFD.
-        let collection = Selector::new()
-            .observe(Candidate::<Body<&[u8]>>::Unstorable(
-                b"\xff.txt".as_slice().into(),
-            ))?
-            .observe(file("\u{FFFD}.txt", Body::Bytes(b"x")))?
+        let selector = observe(
+            Selector::new(),
+            Candidate::<Option<Vec<u8>>>::Unstorable(b"\xff.txt".as_slice().into()),
+        )?;
+        let collection = observe(selector, file("\u{FFFD}.txt", Some(b"x".to_vec())))?
             .finish("test".into(), None)?;
         assert_eq!(collection.files.len(), 1);
         assert_eq!(collection.skipped, 1);
@@ -477,36 +683,251 @@ mod tests {
         let long = "a/".repeat(MAX_PATH_BYTES / 2 + 1);
         let first = format!("{long}a");
         let second = format!("{long}b");
-        let collection = Selector::new()
-            .observe(Candidate::<Body<&[u8]>>::Unstorable(
-                first.as_bytes().into(),
-            ))?
-            .observe(Candidate::<Body<&[u8]>>::Unstorable(
-                second.as_bytes().into(),
-            ))?
-            .finish("test".into(), None)?;
+        let selector = observe(
+            Selector::new(),
+            Candidate::<Option<Vec<u8>>>::Unstorable(first.as_bytes().into()),
+        )?;
+        let collection = observe(
+            selector,
+            Candidate::<Option<Vec<u8>>>::Unstorable(second.as_bytes().into()),
+        )?
+        .finish("test".into(), None)?;
         assert_eq!(collection.files.len(), 0);
         assert_eq!(collection.skipped, 2);
 
         // I-01 applies only to stored `SortedFiles`, so a skipped file does not conflict with a nested stored file.
         for (first, second) in [
-            (
-                file("a", Body::OverLimit),
-                file("a/b", Body::Bytes(b"nested")),
-            ),
-            (
-                file("a/b", Body::Bytes(b"nested")),
-                file("a", Body::OverLimit),
-            ),
+            (file("a", None), file("a/b", Some(b"nested".to_vec()))),
+            (file("a/b", Some(b"nested".to_vec())), file("a", None)),
         ] {
-            let collection = Selector::new()
-                .observe(first)?
-                .observe(second)?
-                .finish("test".into(), None)?;
+            let selector = observe(Selector::new(), first)?;
+            let collection = observe(selector, second)?.finish("test".into(), None)?;
             assert_eq!(collection.files.len(), 1);
             assert_eq!(collection.files.iter().next().unwrap().path, "a/b");
             assert_eq!(collection.skipped, 1);
         }
         Ok(())
+    }
+
+    #[test]
+    fn largest_files_ranks_by_size_and_breaks_ties_by_cmp_path() {
+        type LargestCase<'a> = (&'a [FileRecord<'a>], &'a [(&'a str, usize)]);
+        let stability_files = [
+            FileRecord {
+                path: "f1.txt",
+                content: "1",
+            },
+            FileRecord {
+                path: "f2.txt",
+                content: "22",
+            },
+            FileRecord {
+                path: "f3.txt",
+                content: "333",
+            },
+            FileRecord {
+                path: "f4.txt",
+                content: "4444",
+            },
+            FileRecord {
+                path: "f5_a.txt",
+                content: "55555",
+            },
+            FileRecord {
+                path: "f5_b.txt",
+                content: "55555",
+            },
+            FileRecord {
+                path: "f6.txt",
+                content: "666666",
+            },
+        ];
+        let tie_files = [
+            FileRecord {
+                path: "src-test/b.rs",
+                content: "same",
+            },
+            FileRecord {
+                path: "src/a.rs",
+                content: "same",
+            },
+            FileRecord {
+                path: "z.rs",
+                content: "same",
+            },
+            FileRecord {
+                path: "a.rs",
+                content: "same",
+            },
+        ];
+        let cases: [LargestCase<'_>; 2] = [
+            (
+                &stability_files,
+                &[
+                    ("f6.txt", 6),
+                    ("f5_a.txt", 5),
+                    ("f5_b.txt", 5),
+                    ("f4.txt", 4),
+                    ("f3.txt", 3),
+                    ("f2.txt", 2),
+                    ("f1.txt", 1),
+                ],
+            ),
+            (
+                &tie_files,
+                &[
+                    ("a.rs", 4),
+                    ("src/a.rs", 4),
+                    ("src-test/b.rs", 4),
+                    ("z.rs", 4),
+                ],
+            ),
+        ];
+        for (files, ranked) in cases {
+            let expected: Vec<(&str, usize)> = ranked
+                .iter()
+                .copied()
+                .take(OVERFLOW_LARGEST_FILES)
+                .collect();
+            assert_eq!(largest_files(files.iter().copied()), expected);
+        }
+    }
+
+    #[test]
+    fn file_storage_maintains_continuous_arena_and_zero_copy_views() -> Result<(), DomainError> {
+        let storage = FileStorage::new()
+            .push(
+                &NormalizedPath::from("path/to/first.rs"),
+                "pub fn first() {}",
+            )?
+            .push(&NormalizedPath::from("second.txt"), "second content\n")?;
+
+        assert_eq!(storage.len(), 2);
+
+        let mut iter = storage.iter();
+        let rec1 = iter.next().expect("first record");
+        assert_eq!(rec1.path, "path/to/first.rs");
+        assert_eq!(rec1.content, "pub fn first() {}");
+
+        let rec2 = iter.next().expect("second record");
+        assert_eq!(rec2.path, "second.txt");
+        assert_eq!(rec2.content, "second content\n");
+        assert_eq!(iter.next(), None);
+
+        let collected: Vec<FileRecord<'_>> = storage.iter().collect();
+        assert_eq!(collected, vec![rec1, rec2]);
+
+        let expected_bytes =
+            rec1.path.len() + rec1.content.len() + rec2.path.len() + rec2.content.len();
+        assert_eq!(storage.total_bytes(), expected_bytes);
+
+        let reconstructed: FileStorage = collected.into_iter().collect();
+        assert_eq!(reconstructed, storage);
+        Ok(())
+    }
+
+    #[test]
+    fn file_storage_sorts_by_path_in_place() -> Result<(), DomainError> {
+        let cases: [(&[&str], &[&str]); 2] = [
+            (
+                &["z/file.rs", "a/file.rs", "m/file.rs"],
+                &["a/file.rs", "m/file.rs", "z/file.rs"],
+            ),
+            (
+                &["src-test/b.rs", "src/a.rs"],
+                &["src/a.rs", "src-test/b.rs"],
+            ),
+        ];
+        for (pushed, expected) in cases {
+            let mut storage = FileStorage::new();
+            for path in pushed {
+                storage = storage.push(&NormalizedPath::from(*path), "content")?;
+            }
+            let storage = SortedFiles::new(storage)?;
+
+            let paths: Vec<&str> = storage.iter().map(|f| f.path).collect();
+            assert_eq!(paths, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cmp_path_matches_component_order_over_exhaustive_small_alphabet() {
+        let alphabet = ["+", "/", "a", "é"];
+        let mut paths = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..5 {
+            let next: Vec<String> = frontier
+                .iter()
+                .flat_map(|prefix| {
+                    alphabet
+                        .iter()
+                        .map(move |symbol| format!("{prefix}{symbol}"))
+                })
+                .collect();
+            paths.extend(next.iter().cloned());
+            frontier = next;
+        }
+        for a in &paths {
+            for b in &paths {
+                assert_eq!(
+                    cmp_path(a, b),
+                    a.split('/').cmp(b.split('/')),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    fn sorted_from(paths: &[&str]) -> Result<SortedFiles, DomainError> {
+        SortedFiles::from_records(paths.iter().map(|path| (*path, "x")))
+    }
+
+    #[test]
+    fn sorted_files_enforces_directory_prefix_freedom() {
+        let cases: [(&[&str], bool); 6] = [
+            (&["a", "a/b"], false),
+            (&["a/b", "a"], false),
+            (&["x/a", "x/a/b/c"], false),
+            (&["a.txt", "a/b"], true),
+            (&["a-b", "a/b"], true),
+            (&["a", "ab/c"], true),
+        ];
+        for (paths, expected_ok) in cases {
+            if expected_ok {
+                assert!(sorted_from(paths).is_ok(), "{paths:?}");
+            } else {
+                let err = sorted_from(paths).unwrap_err();
+                assert!(
+                    matches!(&err, DomainError::InvalidMetadata(msg) if msg.starts_with("entry path is both a file and a directory")),
+                    "{paths:?}: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push_enforces_output_limit_at_boundary() {
+        let path = NormalizedPath::from("big.txt");
+        let fill = MAX_OUTPUT_SIZE_USIZE - path.len();
+        let cases = [(fill, true), (fill + 1, false)];
+        for (content_len, fits) in cases {
+            let content = "x".repeat(content_len);
+            match FileStorage::new().push(&path, &content) {
+                Ok(storage) => {
+                    assert!(fits, "content length {content_len} must be rejected");
+                    assert_eq!(storage.total_bytes(), MAX_OUTPUT_SIZE_USIZE);
+                }
+                Err(DomainError::OutputTooLarge(err)) => {
+                    assert!(!fits, "content length {content_len} must fit");
+                    assert_eq!(err.limit, MAX_OUTPUT_SIZE);
+                    assert!(
+                        err.largest.iter().any(|(p, _)| p == "big.txt"),
+                        "rejected candidate must appear in diagnostics"
+                    );
+                }
+                Err(other) => panic!("expected OutputTooLarge, got {other:?}"),
+            }
+        }
     }
 }

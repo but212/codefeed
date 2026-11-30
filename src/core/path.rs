@@ -75,14 +75,6 @@ impl<'a> BudgetDirKey<'a> {
     }
 }
 
-impl std::ops::Deref for BudgetDirKey<'_> {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
 /// Extracts a bounded UTF-8 first-segment key from normalized raw path bytes, falling back to `"./"`.
 fn budget_dir_from_bytes(bytes: &[u8]) -> BudgetDirKey<'_> {
     let Some(slash) = memchr(b'/', bytes) else {
@@ -100,7 +92,7 @@ fn budget_dir_from_bytes(bytes: &[u8]) -> BudgetDirKey<'_> {
 
 /// Candidate path outcome from classification, optionally carrying a read body (I-11).
 ///
-/// An entry is either a storable path (with `()` at classification, a local path for dispatch, or `Body<B>` at observation)
+/// An entry is either a storable path (with `()` at classification, a local path for dispatch, or a worker reply receiver in local pipeline slots)
 /// or an unstorable candidate carrying its valid directory prefix and raw byte identity.
 /// Ignored entries (hidden, conventional noise, sensitive patterns, or empty/root) are represented by `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,30 +173,26 @@ pub(crate) fn normalize_tar_entry_path(
 
     let rel = &trimmed[slash_index + 1..];
 
-    classify_path_segments(rel.split(|&b| b == b'/'), exclude, "Tar entry path")
+    classify_path_segments(rel, exclude)
 }
 
-/// Classifies raw path segment bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
+/// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
 ///
 /// Check order per segment: hidden, user exclusion, depth (`MAX_PATH_DEPTH`), then noise/sensitive
 /// on the leaf. Produces a [`NormalizedPath`] or an [`UnstorablePath`].
-fn classify_path_segments<'a, I>(
-    segments: I,
+fn classify_path_segments(
+    rel: &[u8],
     exclude: &ExcludePatterns,
-    subject: &str,
-) -> Result<Option<Candidate>, DomainError>
-where
-    I: IntoIterator<Item = &'a [u8]>,
-{
-    let mut filtered = segments
-        .into_iter()
+) -> Result<Option<Candidate>, DomainError> {
+    let mut filtered = rel
+        .split(|&b| b == b'/')
         .filter(|seg| !seg.is_empty() && *seg != b".");
     let Some(mut pending) = filtered.next() else {
         return Ok(None);
     };
     let mut dir = AdmittedDir::root();
     for next in filtered {
-        let Some(admitted) = admit_dir(dir, pending, exclude, subject)? else {
+        let Some(admitted) = admit_dir(dir, pending, exclude, "Tar entry path")? else {
             return Ok(None);
         };
         dir = admitted;
@@ -259,11 +247,13 @@ impl DirPrefix {
 
     /// Converts the prefix into an [`UnstorablePath`] terminated by `name`.
     #[must_use]
-    fn into_unstorable(self, name: &[u8]) -> UnstorablePath {
-        let mut identity = match self {
-            Self::Utf8(prefix) => prefix.into_bytes(),
-            Self::Unstorable(bytes) => bytes,
+    fn to_unstorable(&self, name: &[u8]) -> UnstorablePath {
+        let prefix = match self {
+            Self::Utf8(prefix) => prefix.as_bytes(),
+            Self::Unstorable(bytes) => bytes.as_slice(),
         };
+        let mut identity = Vec::with_capacity(prefix.len() + name.len());
+        identity.extend_from_slice(prefix);
         identity.extend_from_slice(name);
         UnstorablePath(identity)
     }
@@ -344,9 +334,7 @@ pub(crate) fn classify_leaf(
         ));
     }
 
-    Some(Candidate::Unstorable(
-        parent.output.clone().into_unstorable(name),
-    ))
+    Some(Candidate::Unstorable(parent.output.to_unstorable(name)))
 }
 
 #[cfg(test)]
@@ -361,17 +349,14 @@ mod tests {
         segments.push(b"x.log".as_slice());
 
         let exclude = ExcludePatterns::new(["*.log"]).unwrap();
+        let joined = segments.join(&b'/');
         assert!(matches!(
-            classify_path_segments(segments.iter().copied(), &exclude, "test path"),
+            classify_path_segments(&joined, &exclude),
             Ok(None)
         ));
         // Without the exclusion the path is over `MAX_PATH_BYTES`, so it is unstorable (I-10).
         assert!(matches!(
-            classify_path_segments(
-                segments.iter().copied(),
-                &ExcludePatterns::default(),
-                "test path"
-            ),
+            classify_path_segments(&joined, &ExcludePatterns::default()),
             Ok(Some(Candidate::Unstorable(_)))
         ));
     }
@@ -383,12 +368,8 @@ mod tests {
         for prefix in ["", "src/"] {
             let classify = |total: usize| {
                 let leaf = "f".repeat(total - prefix.len());
-                let mut segments: Vec<&[u8]> = Vec::new();
-                if !prefix.is_empty() {
-                    segments.push(b"src");
-                }
-                segments.push(leaf.as_bytes());
-                classify_path_segments(segments, &ExcludePatterns::default(), "test path")
+                let raw = format!("{prefix}{leaf}");
+                classify_path_segments(raw.as_bytes(), &ExcludePatterns::default())
             };
             assert!(
                 matches!(
@@ -410,24 +391,17 @@ mod tests {
 
     #[test]
     fn classify_path_segments_drops_empty_and_dot_segments() {
-        let cases: [(&[&[u8]], Option<Candidate>); 5] = [
-            (&[b"a", b"", b"b"], Some(Candidate::Valid("a/b".into(), ()))),
-            (
-                &[b"a", b".", b"b"],
-                Some(Candidate::Valid("a/b".into(), ())),
-            ),
-            (&[b"", b""], None),
-            (&[b"."], None),
-            (&[b"a", b"", b""], Some(Candidate::Valid("a".into(), ()))),
+        let cases: [(&[u8], Option<Candidate>); 5] = [
+            (b"a//b", Some(Candidate::Valid("a/b".into(), ()))),
+            (b"a/./b", Some(Candidate::Valid("a/b".into(), ()))),
+            (b"/", None),
+            (b".", None),
+            (b"a//", Some(Candidate::Valid("a".into(), ()))),
         ];
-        for (segments, expected) in cases {
-            let actual = classify_path_segments(
-                segments.iter().copied(),
-                &ExcludePatterns::default(),
-                "test path",
-            )
-            .expect("within depth limit");
-            assert_eq!(actual, expected, "segments: {segments:?}");
+        for (raw, expected) in cases {
+            let actual = classify_path_segments(raw, &ExcludePatterns::default())
+                .expect("within depth limit");
+            assert_eq!(actual, expected, "raw: {raw:?}");
         }
     }
 
@@ -592,7 +566,8 @@ mod tests {
             ),
         ];
         for (segments, exclude, expected) in cases {
-            let actual = classify_path_segments(segments.iter().copied(), exclude, "test path")
+            let joined = segments.join(&b'/');
+            let actual = classify_path_segments(&joined, exclude)
                 .map_err(|err| assert!(matches!(err, DomainError::InvalidMetadata(_))));
             assert_eq!(actual, expected, "segments: {segments:?}");
         }
@@ -752,11 +727,8 @@ mod tests {
                     .copied()
                     .filter(|seg| !seg.is_empty() && *seg != b".")
                     .collect();
-                let result = classify_path_segments(
-                    segments.iter().copied(),
-                    &ExcludePatterns::default(),
-                    "test path",
-                );
+                let joined = segments.join(&b'/');
+                let result = classify_path_segments(&joined, &ExcludePatterns::default());
                 match result {
                     Ok(Some(Candidate::Valid(path, ()))) => {
                         let expected: Vec<&str> = kept
@@ -768,7 +740,7 @@ mod tests {
                         prop_assert!(path.split('/').all(|seg| !seg.is_empty() && seg != "."));
                     }
                     Ok(Some(Candidate::Unstorable(path))) => {
-                        let budget_dir = path.budget_dir();
+                        let budget_dir = path.budget_dir().as_str();
                         prop_assert!(budget_dir.ends_with('/'));
                         prop_assert!(budget_dir.len() <= MAX_PATH_BYTES);
                         prop_assert!(!budget_dir.contains("//") && !budget_dir.starts_with('/'));
