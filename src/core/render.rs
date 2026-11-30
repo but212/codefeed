@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn estimate_tokens_matches_reference_definition() {
-        // Reference: the heuristic from README.md (Output) with the ratio from src/core/policy/limits.rs, written as a single loop.
+        // Reference: the heuristic from README.md (Output) with the ratio from src/core/policy/mod.rs, written as a single loop.
         fn reference(bytes: &[u8]) -> usize {
             if bytes.is_empty() {
                 return 0;
