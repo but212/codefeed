@@ -21,7 +21,7 @@ Converts a local directory or public GitHub repository into a single text digest
 
 ### Candidate Collection
 
-- `Candidate<B = ()>`: `Valid(NormalizedPath, B)` or `Unstorable(UnstorablePath)` (`()` at classification, `PathBuf` for local walk results, `Option<Vec<u8>>` for local pipeline observation). Ignored entries are `None` at classification and discarded before selection.
+- `Candidate<B = ()>`: `Valid(NormalizedPath, B)` or `Unstorable(UnstorablePath)` (`()` at classification, `PathBuf` for local walk results, `Receiver<WorkerReply>` in local pipeline slots). Ignored entries are `None` at classification and discarded before selection.
 - `UnstorablePath`: Classification-owned value retaining complete normalized raw-byte identity, deriving its bounded accounting key (`BudgetDirKey`) from its first segment.
 - `NormalizedPath`: Non-empty, slash-separated UTF-8 relative path without empty or `.` segments, within `MAX_PATH_BYTES` (I-10).
 - `Selector`: Linear state managing `FileStorage`, candidate budget (`count` and per-directory tallies), and `seen_paths` (`HashSet<Vec<u8>>`, unified raw-byte identity set). `admit_unstorable` and `admit_file` charge and check paths; `finish` derives the skipped tally as candidate count minus stored file count.
@@ -72,7 +72,7 @@ All domain invariants derive from five overarching laws (extending [AGENTS.md §
 | **I-08** | SSOT | `boundary` | `TOKEN_ENV_VARS` | Token env var names exist solely in `TOKEN_ENV_VARS` (`src/core/policy/mod.rs`), read by both lookup order and token hints. |
 | **I-09** | L2, L5 | `runtime` | `Selector` admission | No two candidates share a path: both storable and unstorable paths share a single exact raw-byte `seen_paths` set distinct from accounting prefixes ([security § 3.4](docs/security_and_filtering.md#34-path-limits)). |
 | **I-10** | L1 | `type` | `NormalizedPath`, `classify_leaf` | `Valid` paths are `<= MAX_PATH_BYTES`; `NormalizedPath` is private and `classify_leaf` is its sole non-test constructor returning `Unstorable` on overflow. |
-| **I-11** | L1 | `type` | `Candidate<B>` | Unstorable paths carry no body; storable paths carry `B` (`Option<Vec<u8>>` for local pipeline observation). |
+| **I-11** | L1 | `type` | `Candidate<B>` | Unstorable paths carry no body; storable paths carry `B` (`PathBuf` for local walks, `Receiver<WorkerReply>` for local pipeline slots). |
 | **I-12** | L3, L5 | `runtime` | `StreamMeter`, `drain_entry` | Archive budget includes bytes synthesized by `tar`'s sparse reader; logical size is checked against remaining budget before draining untouched sparse entries, then only synthesized bytes are added ([security § 6.4](docs/security_and_filtering.md#64-streaming)). |
 
 ### 3.2 Non-Reducible Domain & Pipeline Contracts

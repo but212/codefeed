@@ -92,7 +92,7 @@ fn budget_dir_from_bytes(bytes: &[u8]) -> BudgetDirKey<'_> {
 
 /// Candidate path outcome from classification, optionally carrying a read body (I-11).
 ///
-/// An entry is either a storable path (with `()` at classification, a local path for dispatch, or `Option<Vec<u8>>` at observation)
+/// An entry is either a storable path (with `()` at classification, a local path for dispatch, or a worker reply receiver in local pipeline slots)
 /// or an unstorable candidate carrying its valid directory prefix and raw byte identity.
 /// Ignored entries (hidden, conventional noise, sensitive patterns, or empty/root) are represented by `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
