@@ -275,9 +275,9 @@ mod tests {
     use super::*;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    use crate::core::source::OutputTarget;
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::Source;
-    use crate::core::source::{DigestFormat, OutputTarget, RunConfig};
+    use crate::core::source::{DigestFormat, RunConfig, Source};
     use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
