@@ -22,8 +22,7 @@ impl NormalizedPath {
     /// `<= MAX_PATH_BYTES` (I-10), so only the first segment or `"./"` is needed.
     #[must_use]
     pub(crate) fn budget_dir(&self) -> BudgetDirKey<'_> {
-        let key = memchr(b'/', self.0.as_bytes()).map_or("./", |index| &self.0[..=index]);
-        BudgetDirKey(key)
+        budget_dir_from_bytes(self.0.as_bytes())
     }
 }
 

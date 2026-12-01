@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 mod temp_dir;
 use temp_dir::TempDirGuard;
 
+// CLI integration tests only pass the fixture path to the child process and do not compare canonicalized paths.
 fn temp_dir(label: &str) -> TempDirGuard {
     TempDirGuard::create_in(&std::env::temp_dir(), label).expect("create CLI fixture directory")
 }

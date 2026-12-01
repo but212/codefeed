@@ -210,53 +210,83 @@ fn render_digest(
     }
 }
 
-const PASS: u8 = 0;
-const NONCHAR_TAG: u8 = u8::MAX;
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Escape {
+    Pass = 0,
+    Backslash,
+    Cr,
+    Lf,
+    Replacement,
+    Quot,
+    Amp,
+    Apos,
+    Lt,
+    Gt,
+    XmlTab,
+    XmlLf,
+    XmlCr,
+    NoncharLead,
+}
 
-const REPLACEMENTS: [&str; 13] = [
-    "", // 0: unused (PASS)
-    "\\\\", "\\r", "\\n", "\u{FFFD}", "&quot;", "&amp;", "&apos;", "&lt;", "&gt;", "&#9;", "&#10;",
-    "&#13;",
-];
-
-#[must_use]
-const fn header_tag(b: u8) -> u8 {
-    match b {
-        b'\\' => 1,
-        b'\r' => 2,
-        b'\n' => 3,
-        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F => 4,
-        _ => PASS,
+impl Escape {
+    const fn replacement(self) -> &'static str {
+        match self {
+            Self::Backslash => "\\\\",
+            Self::Cr => "\\r",
+            Self::Lf => "\\n",
+            Self::Replacement => "\u{FFFD}",
+            Self::Quot => "&quot;",
+            Self::Amp => "&amp;",
+            Self::Apos => "&apos;",
+            Self::Lt => "&lt;",
+            Self::Gt => "&gt;",
+            Self::XmlTab => "&#9;",
+            Self::XmlLf => "&#10;",
+            Self::XmlCr => "&#13;",
+            Self::Pass | Self::NoncharLead => "",
+        }
     }
 }
 
 #[must_use]
-const fn xml_body_tag(b: u8) -> u8 {
+const fn header_tag(b: u8) -> Escape {
     match b {
-        0..=8 | 11 | 12 | 14..=31 => 4,
-        b'"' => 5,
-        b'&' => 6,
-        b'\'' => 7,
-        b'<' => 8,
-        b'>' => 9,
-        0xEF => NONCHAR_TAG,
-        _ => PASS,
+        b'\\' => Escape::Backslash,
+        b'\r' => Escape::Cr,
+        b'\n' => Escape::Lf,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F => Escape::Replacement,
+        _ => Escape::Pass,
     }
 }
 
 #[must_use]
-const fn xml_single_line_tag(b: u8) -> u8 {
+const fn xml_body_tag(b: u8) -> Escape {
     match b {
-        b'\t' => 10,
-        b'\n' => 11,
-        b'\r' => 12,
+        0..=8 | 11 | 12 | 14..=31 => Escape::Replacement,
+        b'"' => Escape::Quot,
+        b'&' => Escape::Amp,
+        b'\'' => Escape::Apos,
+        b'<' => Escape::Lt,
+        b'>' => Escape::Gt,
+        0xEF => Escape::NoncharLead,
+        _ => Escape::Pass,
+    }
+}
+
+#[must_use]
+const fn xml_single_line_tag(b: u8) -> Escape {
+    match b {
+        b'\t' => Escape::XmlTab,
+        b'\n' => Escape::XmlLf,
+        b'\r' => Escape::XmlCr,
         _ => xml_body_tag(b),
     }
 }
 
 macro_rules! escape_table {
     ($fn:ident) => {{
-        let mut lut = [PASS; 256];
+        let mut lut = [Escape::Pass; 256];
         let mut b = 0usize;
         while b < 256 {
             #[expect(
@@ -272,45 +302,27 @@ macro_rules! escape_table {
     }};
 }
 
-const HEADER_ESCAPE: [u8; 256] = escape_table!(header_tag);
-const XML_BODY_ESCAPE: [u8; 256] = escape_table!(xml_body_tag);
-const XML_SINGLE_LINE_ESCAPE: [u8; 256] = escape_table!(xml_single_line_tag);
-
-const _: () = {
-    let specs = [&HEADER_ESCAPE, &XML_BODY_ESCAPE, &XML_SINGLE_LINE_ESCAPE];
-    let mut s = 0;
-    while s < specs.len() {
-        let mut b = 0;
-        while b < 256 {
-            let tag = specs[s][b];
-            assert!(
-                tag == PASS
-                    || (tag == NONCHAR_TAG && b == 0xEF)
-                    || (tag as usize) < REPLACEMENTS.len()
-            );
-            b += 1;
-        }
-        s += 1;
-    }
-};
+const HEADER_ESCAPE: [Escape; 256] = escape_table!(header_tag);
+const XML_BODY_ESCAPE: [Escape; 256] = escape_table!(xml_body_tag);
+const XML_SINGLE_LINE_ESCAPE: [Escape; 256] = escape_table!(xml_single_line_tag);
 
 #[inline]
-const fn find_special(bytes: &[u8], mut i: usize, lut: &[u8; 256]) -> usize {
+const fn find_special(bytes: &[u8], mut i: usize, lut: &[Escape; 256]) -> usize {
     while i + 8 <= bytes.len() {
-        let mask = lut[bytes[i] as usize]
-            | lut[bytes[i + 1] as usize]
-            | lut[bytes[i + 2] as usize]
-            | lut[bytes[i + 3] as usize]
-            | lut[bytes[i + 4] as usize]
-            | lut[bytes[i + 5] as usize]
-            | lut[bytes[i + 6] as usize]
-            | lut[bytes[i + 7] as usize];
+        let mask = (lut[bytes[i] as usize] as u8)
+            | (lut[bytes[i + 1] as usize] as u8)
+            | (lut[bytes[i + 2] as usize] as u8)
+            | (lut[bytes[i + 3] as usize] as u8)
+            | (lut[bytes[i + 4] as usize] as u8)
+            | (lut[bytes[i + 5] as usize] as u8)
+            | (lut[bytes[i + 6] as usize] as u8)
+            | (lut[bytes[i + 7] as usize] as u8);
         if mask != 0 {
             break;
         }
         i += 8;
     }
-    while i < bytes.len() && lut[bytes[i] as usize] == PASS {
+    while i < bytes.len() && (lut[bytes[i] as usize] as u8) == 0 {
         i += 1;
     }
     i
@@ -319,7 +331,7 @@ const fn find_special(bytes: &[u8], mut i: usize, lut: &[u8; 256]) -> usize {
 fn write_escaped(
     mut buf: BoundedBuffer,
     value: &str,
-    lut: &[u8; 256],
+    lut: &[Escape; 256],
 ) -> Result<BoundedBuffer, OutputLimitExceeded> {
     let bytes = value.as_bytes();
     let mut last = 0;
@@ -330,7 +342,7 @@ fn write_escaped(
             break;
         }
         let tag = lut[bytes[i] as usize];
-        if tag == NONCHAR_TAG {
+        if tag == Escape::NoncharLead {
             if i + 2 < bytes.len()
                 && bytes[i + 1] == 0xBF
                 && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
@@ -344,7 +356,7 @@ fn write_escaped(
             }
         } else {
             buf = buf.push_bytes(&bytes[last..i])?;
-            buf = buf.push_str(REPLACEMENTS[tag as usize])?;
+            buf = buf.push_str(tag.replacement())?;
             i += 1;
             last = i;
         }
@@ -361,7 +373,7 @@ const TREE_SPACE: &str = "    ";
 fn render_tree(
     buf: BoundedBuffer,
     files: &SortedFiles,
-    lut: &[u8; 256],
+    lut: &[Escape; 256],
 ) -> Result<BoundedBuffer, OutputLimitExceeded> {
     render_level(buf, files, 0..files.len(), 0, String::new(), lut).map(|(buf, _)| buf)
 }
@@ -372,7 +384,7 @@ fn render_level(
     range: Range<usize>,
     offset: usize,
     mut prefix: String,
-    lut: &[u8; 256],
+    lut: &[Escape; 256],
 ) -> Result<(BoundedBuffer, String), OutputLimitExceeded> {
     let mut i = range.start;
     while i < range.end {
@@ -485,10 +497,19 @@ mod tests {
     #[test]
     fn render_fails_at_every_write_position_within_its_limit() -> Result<(), DomainError> {
         // Every write (framing, header, tree, escaped body) must propagate a limit failure.
-        let files = SortedFiles::from_records([
-            ("src/main.rs", "fn main() {}\r\n"),
-            ("src/a&b/c.txt", "a < b & \"c\" 'd'\u{FFFE}\x0C tail"),
-            ("README.md", "héllo 한글 🦀\n"),
+        let files = SortedFiles::from_file_records([
+            FileRecord {
+                path: "src/main.rs",
+                content: "fn main() {}\r\n",
+            },
+            FileRecord {
+                path: "src/a&b/c.txt",
+                content: "a < b & \"c\" 'd'\u{FFFE}\x0C tail",
+            },
+            FileRecord {
+                path: "README.md",
+                content: "héllo 한글 🦀\n",
+            },
         ])?;
         let collection = CollectionResult {
             label: "repo".into(),
@@ -523,7 +544,10 @@ mod tests {
         // Raw bytes fill the storage cap exactly, so `push` accepts them and render framing exceeds it.
         let path = "large.txt";
         let content = "x".repeat(MAX_OUTPUT_SIZE_USIZE - path.len());
-        let files = SortedFiles::from_records([(path, content.as_str())])?;
+        let files = SortedFiles::from_file_records([FileRecord {
+            path,
+            content: content.as_str(),
+        }])?;
         let collection = CollectionResult {
             label: "repo".into(),
             revision: None,
@@ -664,7 +688,7 @@ mod tests {
         Ok(())
     }
 
-    fn escape_with(spec: &[u8; 256], value: &str) -> String {
+    fn escape_with(spec: &[Escape; 256], value: &str) -> String {
         let buf = write_escaped(BoundedBuffer::default(), value, spec).unwrap();
         String::from_utf8(buf.finish().bytes).unwrap()
     }
@@ -672,7 +696,7 @@ mod tests {
     #[test]
     fn escaping_examples_match_documented_tables() {
         // Literal anchors for the per-character models in `properties`.
-        let cases: &[(&[u8; 256], &str, &str)] = &[
+        let cases: &[(&[Escape; 256], &str, &str)] = &[
             (&XML_BODY_ESCAPE, "", ""),
             (&XML_BODY_ESCAPE, "plain text", "plain text"),
             (&XML_BODY_ESCAPE, "plain text\n", "plain text\n"),
@@ -789,7 +813,7 @@ mod tests {
             }
         }
 
-        type Escaper = (&'static str, &'static [u8; 256], fn(char) -> String);
+        type Escaper = (&'static str, &'static [Escape; 256], fn(char) -> String);
 
         fn escapers() -> [Escaper; 3] {
             [
@@ -1115,8 +1139,11 @@ FILE: newline.txt
         ];
 
         for &(paths, expected) in cases {
-            let files = SortedFiles::from_records(paths.iter().map(|&p| (p, ""))).unwrap();
-            let buf = render_tree(BoundedBuffer::default(), &files, &[0; 256]).unwrap();
+            let files = SortedFiles::from_file_records(
+                paths.iter().map(|&path| FileRecord { path, content: "" }),
+            )
+            .unwrap();
+            let buf = render_tree(BoundedBuffer::default(), &files, &[Escape::Pass; 256]).unwrap();
             let digest = buf.finish();
             assert_eq!(std::str::from_utf8(&digest.bytes).unwrap(), expected);
         }

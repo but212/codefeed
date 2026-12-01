@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn excludes_leaf_matches_advance_across_fast_and_fallback_paths() {
+    fn excludes_leaf_matches_rules_across_fast_and_fallback_paths() {
         let sets = [
             ExcludePatterns::default(),
             patterns(&["*.log", "/root.txt", "sub/*.tmp", "*\u{FFFD}*"]),

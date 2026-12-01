@@ -79,17 +79,6 @@ impl SortedFiles {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_records<'a>(
-        records: impl IntoIterator<Item = (&'a str, &'a str)>,
-    ) -> Result<Self, DomainError> {
-        Self::from_file_records(
-            records
-                .into_iter()
-                .map(|(path, content)| FileRecord { path, content }),
-        )
-    }
-
-    #[cfg(test)]
     pub(crate) fn from_file_records<'a>(
         records: impl IntoIterator<Item = FileRecord<'a>>,
     ) -> Result<Self, DomainError> {
@@ -880,7 +869,7 @@ mod tests {
     }
 
     fn sorted_from(paths: &[&str]) -> Result<SortedFiles, DomainError> {
-        SortedFiles::from_records(paths.iter().map(|path| (*path, "x")))
+        SortedFiles::from_file_records(paths.iter().map(|&path| FileRecord { path, content: "x" }))
     }
 
     #[test]
