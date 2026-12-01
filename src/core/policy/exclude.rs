@@ -76,10 +76,14 @@ impl ExcludePatterns {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let patterns: Vec<String> = patterns.into_iter().map(Into::into).collect();
-        for pattern in &patterns {
-            check_one_rule(pattern, trim_rule_end(pattern))?;
-        }
+        let patterns: Vec<String> = patterns
+            .into_iter()
+            .map(|s| {
+                let pattern = s.into();
+                check_one_rule(&pattern, trim_rule_end(&pattern))?;
+                Ok(pattern)
+            })
+            .collect::<Result<_, _>>()?;
         Self::compile_validated(patterns)
     }
 
@@ -107,8 +111,7 @@ impl ExcludePatterns {
         if other.is_empty() {
             return Ok(self);
         }
-        drop(self.rules);
-        drop(other.rules);
+
         self.patterns.extend(other.patterns);
         Self::compile_validated(self.patterns)
     }
