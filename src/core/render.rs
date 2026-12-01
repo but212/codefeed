@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::core::error::DomainError;
-use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_OUTPUT_SIZE_USIZE};
+use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE};
 use crate::core::selector::{CollectionResult, SortedFiles};
 use crate::core::source::DigestFormat;
 
@@ -56,7 +56,7 @@ impl BoundedBuffer {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             bytes: Vec::with_capacity(capacity),
-            limit: crate::core::policy::MAX_OUTPUT_SIZE,
+            limit: MAX_OUTPUT_SIZE,
         }
     }
 
@@ -428,8 +428,8 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::DomainError;
-    use crate::core::selector::{FileRecord, SortedFiles};
+
+    use crate::core::selector::FileRecord;
 
     #[test]
     fn rendered_size_is_at_least_raw_stored_bytes() -> Result<(), Box<dyn std::error::Error>> {

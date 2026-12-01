@@ -270,7 +270,7 @@ fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::DomainError;
+
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     use crate::shell::testing::{gzip_archive, gzip_tarball};
 

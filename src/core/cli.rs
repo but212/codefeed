@@ -281,8 +281,8 @@ fn missing_value(flag_str: &str) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::policy::ExcludePatterns;
-    use crate::core::source::{GitRef, Source};
+
+    use crate::core::source::GitRef;
 
     /// An argument value that is not valid Unicode on the current platform.
     #[cfg(unix)]

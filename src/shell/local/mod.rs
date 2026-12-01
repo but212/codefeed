@@ -18,15 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 
-use self::walk::Walk;
-use super::output::ResolvedOutput;
-use super::{IngestError, io_error_at};
 use crate::core::error::DomainError;
 use crate::core::path::Candidate;
 use crate::core::policy::{
     ExcludePatterns, LOCAL_CHANNEL_CAPACITY, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_LOCAL_WORKERS,
 };
 use crate::core::selector::{CollectionResult, Selector};
+use crate::shell::local::walk::Walk;
+use crate::shell::output::ResolvedOutput;
+use crate::shell::{IngestError, io_error_at};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -253,6 +253,19 @@ fn read_bounded(path: &Path, capacity: usize) -> Result<Option<Vec<u8>>, IngestE
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    use tar::EntryType;
+
+    use crate::core::source::OutputTarget;
+    #[cfg(any(windows, target_os = "macos"))]
+    use crate::core::source::{DigestFormat, RunConfig, Source};
+    use crate::shell::github::archive;
+    #[cfg(any(windows, target_os = "macos"))]
+    use crate::shell::ingest;
+    use crate::shell::output::resolve_output_target;
+    use crate::shell::testing::{gzip_tarball, run_with_timeout, temp_dir};
+
     #[test]
     fn repository_name_falls_back_to_root() {
         assert_eq!(repository_name(Path::new("a/codefeed")), "codefeed");
@@ -271,20 +284,6 @@ mod tests {
         let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
         assert_eq!(repository_name(path), "root");
     }
-
-    use super::*;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::policy::MAX_FILE_SIZE_USIZE;
-    use crate::core::source::OutputTarget;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::{DigestFormat, RunConfig, Source};
-    use crate::shell::github::archive;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::shell::ingest;
-    use crate::shell::output::resolve_output_target;
-    use crate::shell::testing::{gzip_tarball, run_with_timeout, temp_dir};
-    use std::io;
-    use tar::EntryType;
 
     fn stdout_output() -> ResolvedOutput {
         resolve_output_target(&OutputTarget::Stdout).expect("stdout target always resolves")
