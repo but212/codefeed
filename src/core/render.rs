@@ -142,8 +142,6 @@ const XML_FILES_START: &str = "<files>\n";
 const XML_FILES_END: &str = "</files>\n";
 const XML_REPO_END: &str = "</repository>\n";
 const XML_FILE_START: &str = "<file path=\"";
-const XML_FILE_TAILS: [&[u8]; 2] = [b"</file>\n", b"\n</file>\n"];
-const TEXT_FILE_TAILS: [&[u8]; 2] = [b"\n", b"\n\n"];
 
 fn render_digest(
     mut buf: BoundedBuffer,
@@ -169,13 +167,17 @@ fn render_digest(
             buf = render_tree(buf, &collection.files, &HEADER_ESCAPE)?;
             buf = buf.push_str(FILES_HEADER)?;
             for file in collection.files.iter() {
-                let missing_nl = usize::from(!file.content.ends_with('\n'));
                 buf = buf.push_str(FILE_BLOCK_PREFIX)?;
                 buf = write_escaped(buf, file.path, &HEADER_ESCAPE)?;
                 buf = buf.push_str(FILE_BLOCK_SUFFIX)?;
                 if !file.content.is_empty() {
                     buf = buf.push_bytes(file.content.as_bytes())?;
-                    buf = buf.push_bytes(TEXT_FILE_TAILS[missing_nl])?;
+                    let tail: &[u8] = if file.content.ends_with('\n') {
+                        b"\n"
+                    } else {
+                        b"\n\n"
+                    };
+                    buf = buf.push_bytes(tail)?;
                 }
             }
             Ok(buf)
@@ -193,16 +195,21 @@ fn render_digest(
             buf = buf.push_str(XML_DIR_END)?;
             buf = buf.push_str(XML_FILES_START)?;
             for file in collection.files.iter() {
-                let missing_nl = usize::from(!file.content.ends_with('\n'));
                 buf = buf.push_str(XML_FILE_START)?;
                 buf = write_escaped(buf, file.path, &XML_SINGLE_LINE_ESCAPE)?;
                 buf = buf.push_str(XML_TAG_CLOSE)?;
-                if file.content.is_empty() {
-                    buf = buf.push_bytes(XML_FILE_TAILS[0])?;
+                let needs_newline = if file.content.is_empty() {
+                    false
                 } else {
                     buf = write_escaped(buf, file.content, &XML_BODY_ESCAPE)?;
-                    buf = buf.push_bytes(XML_FILE_TAILS[missing_nl])?;
-                }
+                    !file.content.ends_with('\n')
+                };
+                let tail = if needs_newline {
+                    "\n</file>\n"
+                } else {
+                    "</file>\n"
+                };
+                buf = buf.push_str(tail)?;
             }
             buf = buf.push_str(XML_FILES_END)?;
             buf.push_str(XML_REPO_END)
@@ -306,17 +313,11 @@ const HEADER_ESCAPE: [Escape; 256] = escape_table!(header_tag);
 const XML_BODY_ESCAPE: [Escape; 256] = escape_table!(xml_body_tag);
 const XML_SINGLE_LINE_ESCAPE: [Escape; 256] = escape_table!(xml_single_line_tag);
 
-#[inline]
-const fn find_special(bytes: &[u8], mut i: usize, lut: &[Escape; 256]) -> usize {
-    while i + 8 <= bytes.len() {
-        let mask = (lut[bytes[i] as usize] as u8)
-            | (lut[bytes[i + 1] as usize] as u8)
-            | (lut[bytes[i + 2] as usize] as u8)
-            | (lut[bytes[i + 3] as usize] as u8)
-            | (lut[bytes[i + 4] as usize] as u8)
-            | (lut[bytes[i + 5] as usize] as u8)
-            | (lut[bytes[i + 6] as usize] as u8)
-            | (lut[bytes[i + 7] as usize] as u8);
+fn find_special(bytes: &[u8], mut i: usize, lut: &[Escape; 256]) -> usize {
+    while let Some(chunk) = bytes.get(i..i + 8) {
+        let mask = chunk
+            .iter()
+            .fold(0u8, |acc, &b| acc | (lut[b as usize] as u8));
         if mask != 0 {
             break;
         }
@@ -327,7 +328,6 @@ const fn find_special(bytes: &[u8], mut i: usize, lut: &[Escape; 256]) -> usize 
     }
     i
 }
-
 fn write_escaped(
     mut buf: BoundedBuffer,
     value: &str,
@@ -393,6 +393,7 @@ fn render_level(
         let start = i;
         i += 1;
         if is_dir {
+            // Paths in this range already share the prefix before `offset`.
             let dir_prefix = &first_path[offset..=(offset + name.len())];
             while i < range.end && files.path_at(i)[offset..].starts_with(dir_prefix) {
                 i += 1;

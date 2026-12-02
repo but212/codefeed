@@ -37,7 +37,7 @@ pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::github::GithubApiError;
 pub use core::policy::ExcludePatterns;
 pub use core::source::{
-    DigestFormat, GitRef, GithubName, IngestReport, OutputTarget, RunConfig, Source,
+    DigestFormat, GitRef, GithubName, GithubOwner, IngestReport, OutputTarget, RunConfig, Source,
 };
 pub use shell::{IngestError, ingest};
 

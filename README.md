@@ -15,8 +15,8 @@ Fast CLI converting a local directory or public GitHub repository into a single 
 
 `codefeed` never invokes `git` or clones repositories. Accepted sources:
 
-- **Local directory**: `./path/to/project`
-- **GitHub repository**: canonical `https://github.com/{owner}/{repo}` (optional trailing `.git`; `user@`, queries, fragments, and non-443 ports are rejected).
+- **Local directory**: `./path/to/project`. If a relative path looks like a URL (`cache://repo`), prefix it with `./` (`./cache://repo`) to select the local directory.
+- **GitHub repository**: canonical `https://github.com/{owner}/{repo}` (optional trailing `.git`; `user@`, queries, fragments, and empty or non-443 ports are rejected).
 
 Any other protocol or host must be cloned locally first:
 

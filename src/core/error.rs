@@ -1,6 +1,5 @@
-use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::fmt::{Display, Formatter, Result};
+use std::fmt::{Display, Formatter};
 
 /// Error text that may echo user input or a remote payload. It holds no control character (I-04):
 /// the only constructor sanitizes, so every error that stores one renders safely.
@@ -10,14 +9,23 @@ pub struct ErrorDetail(String);
 impl ErrorDetail {
     /// Creates a detail from `text`, replacing line breaks with spaces and other control characters
     /// with `U+FFFD` (unlike digest header escaping, keeping stderr diagnostics single-line).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use codefeed::ErrorDetail;
+    ///
+    /// let detail = ErrorDetail::new(Box::<str>::from("one\ntwo"));
+    /// assert_eq!(&*detail, "one two");
+    /// ```
     #[must_use]
-    pub fn new<'a>(text: impl Into<Cow<'a, str>>) -> Self {
-        let cow = text.into();
-        if !cow.chars().any(char::is_control) {
-            return Self(cow.into_owned());
+    pub fn new(text: impl Into<String>) -> Self {
+        let text = text.into();
+        if !text.chars().any(char::is_control) {
+            return Self(text);
         }
         Self(
-            cow.chars()
+            text.chars()
                 .map(|c| match c {
                     '\t' | '\r' | '\n' => ' ',
                     c if c.is_control() => '\u{FFFD}',
@@ -49,7 +57,7 @@ impl PartialEq<str> for ErrorDetail {
 }
 
 impl Display for ErrorDetail {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -84,7 +92,7 @@ pub enum DomainError {
 impl DomainError {
     /// Constructs a [`Usage`](Self::Usage) error. The message is sanitized because it may echo user input.
     #[cold]
-    pub(crate) fn usage<'a>(message: impl Into<Cow<'a, str>>) -> Self {
+    pub(crate) fn usage(message: impl Into<String>) -> Self {
         Self::Usage(ErrorDetail::new(message))
     }
 
@@ -103,19 +111,19 @@ impl DomainError {
 
     /// Constructs an [`InvalidSource`](Self::InvalidSource) error. The message is sanitized because it may echo user input.
     #[cold]
-    pub(crate) fn invalid_source<'a>(message: impl Into<Cow<'a, str>>) -> Self {
+    pub(crate) fn invalid_source(message: impl Into<String>) -> Self {
         Self::InvalidSource(ErrorDetail::new(message))
     }
 
     /// Constructs an [`UnsupportedSource`](Self::UnsupportedSource) error. The message is sanitized because it may echo user input.
     #[cold]
-    pub(crate) fn unsupported_source<'a>(message: impl Into<Cow<'a, str>>) -> Self {
+    pub(crate) fn unsupported_source(message: impl Into<String>) -> Self {
         Self::UnsupportedSource(ErrorDetail::new(message))
     }
 
     /// Constructs an [`InvalidMetadata`](Self::InvalidMetadata) error. The message is sanitized because it may echo remote payload.
     #[cold]
-    pub(crate) fn invalid_metadata<'a>(message: impl Into<Cow<'a, str>>) -> Self {
+    pub(crate) fn invalid_metadata(message: impl Into<String>) -> Self {
         Self::InvalidMetadata(ErrorDetail::new(message))
     }
 
@@ -138,6 +146,9 @@ fn sanitized_counts(entries: &[(&str, usize)]) -> Vec<(ErrorDetail, usize)> {
 }
 
 /// Selects up to `limit` entries with the largest counts, tie-breaking equal counts with `tie_break`.
+///
+/// Uses linear insertion into a sorted `Vec` (`O(N * limit)` worst case), assuming a small
+/// diagnostic `limit` (such as overflow error reporting) rather than large-`K` selection.
 #[must_use]
 pub(crate) fn top_largest<'a>(
     entries: impl IntoIterator<Item = (&'a str, usize)>,
@@ -164,7 +175,7 @@ pub(crate) fn top_largest<'a>(
 }
 
 impl Display for DomainError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Usage(message) => write!(f, "{message}"),
             Self::CandidateLimitExceeded(err) => {
@@ -198,25 +209,33 @@ impl Display for DomainError {
     }
 }
 
-const KIB: f64 = 1024.0;
-const MIB: f64 = 1024.0 * 1024.0;
-// With "{:.1}", any value >= 1023.95 KiB rounds to "1024.0 KiB", colliding with MiB.
-// 1023.95 * 1024 = 1_048_524.8, so values >= 1_048_525 must be formatted as MiB.
-const MIB_ROUNDING_THRESHOLD: usize = 1_048_525;
-
 struct FormattedSize(usize);
 
 impl Display for FormattedSize {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "diagnostic byte sizes in error messages are well below f64 53-bit mantissa limit"
-    )]
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        match self.0 {
-            b @ MIB_ROUNDING_THRESHOLD.. => write!(f, "{:.1} MiB", b as f64 / MIB),
-            b @ 1024.. => write!(f, "{:.1} KiB", b as f64 / KIB),
-            b => write!(f, "{b} B"),
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        const KIB: u128 = 1024;
+        const MIB: u128 = 1024 * 1024;
+
+        let b = self.0 as u128;
+        if b < KIB {
+            return write!(f, "{b} B");
         }
+
+        // Match the previous one-decimal formatter: round exact ties to even.
+        let tenths = |unit: u128| {
+            let (quotient, remainder) = (b * 10 / unit, b * 10 % unit);
+            quotient
+                + u128::from(
+                    remainder > unit / 2 || (remainder == unit / 2 && !quotient.is_multiple_of(2)),
+                )
+        };
+        let kib_tenths = tenths(KIB);
+        let (size, unit) = if kib_tenths >= 10 * KIB {
+            (tenths(MIB), "MiB")
+        } else {
+            (kib_tenths, "KiB")
+        };
+        write!(f, "{}.{} {unit}", size / 10, size % 10)
     }
 }
 
@@ -278,11 +297,16 @@ mod tests {
             (0, "0 B"),
             (1023, "1023 B"),
             (1024, "1.0 KiB"),
+            (1280, "1.2 KiB"),
+            (1792, "1.8 KiB"),
             (1_048_524, "1023.9 KiB"),
             (1_048_525, "1.0 MiB"),
             (1_048_575, "1.0 MiB"),
             (1_048_576, "1.0 MiB"),
+            (1_310_720, "1.2 MiB"),
+            (1_835_008, "1.8 MiB"),
             (2_097_152, "2.0 MiB"),
+            (1_073_741_824, "1024.0 MiB"),
         ];
 
         for (bytes, expected) in cases {
@@ -292,6 +316,7 @@ mod tests {
                 "failed for {bytes} bytes"
             );
         }
+        assert!(FormattedSize(usize::MAX).to_string().ends_with(" MiB"));
     }
 
     #[test]
@@ -424,7 +449,7 @@ mod tests {
             fn sanitized_detail_has_no_control_characters(input in text()) {
                 let detail = ErrorDetail::new(input.as_str());
                 prop_assert_eq!(ErrorDetail::new(detail.to_string()), detail.clone());
-                prop_assert!(!detail.chars().any(char::is_control), "{:?}", detail.clone());
+                prop_assert!(!detail.chars().any(char::is_control), "{:?}", detail);
                 prop_assert_eq!(detail.chars().count(), input.chars().count());
                 for (before, after) in input.chars().zip(detail.chars()) {
                     if !before.is_control() {

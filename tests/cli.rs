@@ -104,6 +104,54 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn std::error
 
 #[cfg(unix)]
 #[test]
+fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn std::error::Error>> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = temp_dir("url_like_local_source");
+    let suffixes: &[&[u8]] = &[
+        b"repo",
+        // APFS does not allow non-UTF-8 filenames.
+        #[cfg(not(target_os = "macos"))]
+        b"repo\xff",
+    ];
+    for &suffix in suffixes {
+        let source = [b"cache://", suffix].concat();
+        let explicit_source = [b"./", source.as_slice()].concat();
+        let source = OsStr::from_bytes(&source);
+        let explicit_source = OsStr::from_bytes(&explicit_source);
+        let directory = root.join(explicit_source);
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("visible.txt"), "visible")?;
+
+        let ambiguous = Command::new(env!("CARGO_BIN_EXE_codefeed"))
+            .current_dir(&root)
+            .arg(source)
+            .args(["--output", "-"])
+            .output()?;
+        assert_eq!(
+            ambiguous.status.code(),
+            Some(1),
+            "{source:?}: {ambiguous:?}"
+        );
+        assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("unsupported source"));
+
+        let explicit = Command::new(env!("CARGO_BIN_EXE_codefeed"))
+            .current_dir(&root)
+            .arg(explicit_source)
+            .args(["--output", "-"])
+            .output()?;
+        assert!(
+            explicit.status.success(),
+            "{explicit_source:?}: {explicit:?}"
+        );
+        assert!(String::from_utf8_lossy(&explicit.stdout).contains("FILE: visible.txt"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn help_after_non_utf8_source_exits_successfully() {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
