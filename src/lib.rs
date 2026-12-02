@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![warn(unreachable_pub)]
+#![cfg_attr(not(test), warn(clippy::wildcard_imports))]
 #![warn(clippy::unwrap_used)]
 #![warn(clippy::missing_errors_doc)]
 #![warn(clippy::missing_panics_doc)]
@@ -36,7 +37,7 @@ pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::github::GithubApiError;
 pub use core::policy::ExcludePatterns;
 pub use core::source::{
-    DigestFormat, GitRef, GithubName, IngestReport, OutputTarget, RunConfig, Source,
+    DigestFormat, GitRef, GithubName, GithubOwner, IngestReport, OutputTarget, RunConfig, Source,
 };
 pub use shell::{IngestError, ingest};
 

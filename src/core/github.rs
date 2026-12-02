@@ -2,6 +2,7 @@
 //! and API error types.
 
 use std::fmt::{Display, Formatter, Result, Write as _};
+use std::num::IntErrorKind;
 use std::time::{Duration, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
@@ -10,7 +11,7 @@ use crate::core::error::ErrorDetail;
 use crate::core::policy::{
     MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS, TOKEN_ENV_VARS,
 };
-use crate::core::source::GithubName;
+use crate::core::source::{GithubName, GithubOwner};
 
 pub(crate) const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub(crate) const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -31,8 +32,7 @@ pub(crate) fn format_bearer_token(raw: &str) -> Option<Zeroizing<String>> {
 
 /// Canonical public web URL for a repository, used as the digest label for remote sources.
 #[must_use]
-pub(crate) fn repository_url(owner: &GithubName, repo: &GithubName) -> String {
-    let (owner, repo): (&str, &str) = (owner, repo);
+pub(crate) fn repository_url(owner: &GithubOwner, repo: &GithubName) -> String {
     format!("https://github.com/{owner}/{repo}")
 }
 
@@ -40,23 +40,19 @@ pub(crate) fn repository_url(owner: &GithubName, repo: &GithubName) -> String {
 #[must_use]
 pub(crate) fn tarball_url(
     base: &str,
-    owner: &GithubName,
+    owner: &GithubOwner,
     repo: &GithubName,
     reference: Option<&str>,
 ) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let (owner, repo): (&str, &str) = (owner, repo);
-    // `GithubName` only permits `[A-Za-z0-9._-]`, which are all RFC 3986 unreserved characters.
     let mut url = format!("{base}/repos/{owner}/{repo}/tarball");
+
     if let Some(reference) = reference {
         url.push('/');
-        for &b in reference.as_bytes() {
+        for b in reference.bytes() {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
                 url.push(b as char);
             } else {
-                url.push('%');
-                url.push(HEX[(b >> 4) as usize] as char);
-                url.push(HEX[(b & 0xF) as usize] as char);
+                let _ = write!(url, "%{b:02X}");
             }
         }
     }
@@ -72,11 +68,10 @@ pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
             Some((len, rest)) if len.bytes().all(|b| b.is_ascii_digit()) => rest,
             _ => trimmed,
         };
-        payload
-            .strip_prefix("comment=")
-            .map(str::trim_ascii)
-            .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(ToOwned::to_owned)
+        let comment = payload.strip_prefix("comment=")?.trim_ascii();
+
+        (matches!(comment.len(), 40 | 64) && comment.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| comment.to_owned())
     })
 }
 
@@ -189,9 +184,9 @@ const fn is_retryable_http_status(status_code: u16, is_rate_limit: bool) -> bool
 /// Calculates bounded exponential backoff duration for the given attempt.
 #[must_use]
 const fn retry_delay(attempt: usize) -> Duration {
-    let shift = if attempt < 16 { attempt } else { 16 };
-    #[expect(clippy::cast_possible_truncation, reason = "shift <= 16 fits in u32")]
-    let exp = RETRY_INITIAL_DELAY_MS.saturating_mul(1_u64 << (shift as u32));
+    let shift = if attempt < 16 { attempt as u32 } else { 16 };
+    let multiplier = 1_u64 << shift;
+    let exp = RETRY_INITIAL_DELAY_MS.saturating_mul(multiplier);
     Duration::from_millis(if exp < RETRY_MAX_DELAY_MS {
         exp
     } else {
@@ -219,10 +214,17 @@ pub(crate) enum RateLimitHeaders {
 /// Parses a trimmed decimal integer, saturating all-digit overflow to `u64::MAX`.
 fn parse_saturating_u64(value: &str) -> Option<u64> {
     let trimmed = value.trim();
-    trimmed.parse().ok().or_else(|| {
-        // All-digit overflow is still a delay above the retry cap, not a missing hint.
-        (!trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit())).then_some(u64::MAX)
-    })
+    match trimmed.parse::<u64>() {
+        Ok(n) => Some(n),
+        // Parsing can overflow before it reaches a trailing non-digit.
+        Err(e)
+            if *e.kind() == IntErrorKind::PosOverflow
+                && trimmed.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(u64::MAX)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Resolves a Unix epoch timestamp in seconds against `now_secs`; due or past timestamps wait 0.
@@ -379,9 +381,10 @@ mod tests {
 
     #[test]
     fn builds_repository_url() {
-        let name = |s: &str| GithubName::new(s).unwrap();
+        let owner = GithubOwner::new("but212").unwrap();
+        let repo = GithubName::new("codefeed").unwrap();
         assert_eq!(
-            repository_url(&name("but212"), &name("codefeed")),
+            repository_url(&owner, &repo),
             "https://github.com/but212/codefeed"
         );
     }
@@ -389,11 +392,12 @@ mod tests {
     #[test]
     fn builds_tarball_urls() {
         const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
+        let owner = |s: &str| GithubOwner::new(s).unwrap();
         let name = |s: &str| GithubName::new(s).unwrap();
         assert_eq!(
             tarball_url(
                 GITHUB_API_BASE_URL,
-                &name("rust-lang"),
+                &owner("rust-lang"),
                 &name("cargo"),
                 None
             ),
@@ -402,7 +406,7 @@ mod tests {
         assert_eq!(
             tarball_url(
                 GITHUB_API_BASE_URL,
-                &name("rust-lang"),
+                &owner("rust-lang"),
                 &name("cargo"),
                 Some("main")
             ),
@@ -411,7 +415,7 @@ mod tests {
         assert_eq!(
             tarball_url(
                 GITHUB_API_BASE_URL,
-                &name("owner"),
+                &owner("owner"),
                 &name("repo"),
                 Some("feature/test")
             ),
@@ -420,14 +424,14 @@ mod tests {
         assert_eq!(
             tarball_url(
                 "http://127.0.0.1:8080",
-                &name("owner"),
+                &owner("owner"),
                 &name("repo"),
                 Some("main")
             ),
             "http://127.0.0.1:8080/repos/owner/repo/tarball/main"
         );
 
-        let o = name("o");
+        let o = owner("o");
         let r = name("r");
         for byte in 0..128u8 {
             let c = char::from(byte);
@@ -661,6 +665,8 @@ mod tests {
         // Pre-epoch or malformed values fall back to quota-reset, or remain Limited with no delay.
         for value in [
             &b"soon"[..],
+            &b"18446744073709551616x"[..],
+            &b"+18446744073709551616"[..],
             &b"Sun, 07 Nov 1994 08:49:37 GMT"[..],
             &b""[..],
             &[0xFF, 0xFE][..],

@@ -17,8 +17,8 @@
 
 `codefeed`는 `git`을 실행하거나 저장소를 클론하지 않습니다. 허용되는 소스:
 
-- **로컬 디렉터리**: `./path/to/project`
-- **GitHub 저장소**: 정규 `https://github.com/{owner}/{repo}` (끝의 `.git` 선택 허용; `user@`, 쿼리, 프래그먼트, 443 이외 포트는 거부).
+- **로컬 디렉터리**: `./path/to/project`. 상대 경로가 URL처럼 보이면(`cache://repo`) 앞에 `./`를 붙여 로컬 디렉터리를 지정합니다(`./cache://repo`).
+- **GitHub 저장소**: 정규 `https://github.com/{owner}/{repo}` (끝의 `.git` 선택 허용; `user@`, 쿼리, 프래그먼트, 비어 있거나 443이 아닌 포트는 거부).
 
 그 외 프로토콜이나 호스트는 로컬로 먼저 클론해야 합니다:
 

@@ -43,22 +43,27 @@ pub(crate) const fn is_hidden_segment(segment: &[u8]) -> bool {
 /// Returns `true` if `file_name` matches a known noise file or a sensitive credentials pattern.
 #[must_use]
 pub(crate) fn is_ignored_filename(file_name: &[u8]) -> bool {
-    if NOISE.iter().any(|&noise| noise.as_bytes() == file_name)
-        || SENSITIVE_PREFIXES.iter().any(|&prefix| {
-            file_name
-                .get(..prefix.len())
-                .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-        })
-    {
+    let is_noise = NOISE.iter().any(|&noise| noise.as_bytes() == file_name);
+    if is_noise {
         return true;
     }
+
+    let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
+        let p_bytes = prefix.as_bytes();
+        file_name.len() >= p_bytes.len() && file_name[..p_bytes.len()].eq_ignore_ascii_case(p_bytes)
+    });
+    if has_sensitive_prefix {
+        return true;
+    }
+
     let Some(dot_idx) = memrchr(b'.', file_name) else {
         return false;
     };
+
     let extension = &file_name[dot_idx + 1..];
     SENSITIVE_EXTENSIONS
         .iter()
-        .any(|&ext| extension.eq_ignore_ascii_case(ext.as_bytes()))
+        .any(|&target| extension.eq_ignore_ascii_case(target.as_bytes()))
 }
 
 /// Maximum individual file size accepted. Larger files are skipped.
@@ -108,6 +113,12 @@ pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
 
 /// Maximum duration in seconds allowed for whole-archive Tarball transfer.
 pub(crate) const ARCHIVE_MAX_SECS: u64 = 300;
+/// Maximum GitHub owner name length in bytes.
+pub(crate) const GITHUB_OWNER_MAX_LEN: usize = 39;
+/// Allowed length of a GitHub Enterprise Managed User shortcode in bytes.
+pub(crate) const GITHUB_MANAGED_SHORTCODE_LEN: std::ops::RangeInclusive<usize> = 3..=8;
+/// Maximum GitHub repository name length in bytes.
+pub(crate) const GITHUB_NAME_MAX_LEN: usize = 100;
 /// Maximum total HTTP request attempts.
 pub(crate) const MAX_ATTEMPTS: usize = 3;
 /// Fast byte-level token heuristic constant for English text and source code.
@@ -361,6 +372,16 @@ mod tests {
             ("MAX_LOCAL_WORKERS", format!("{MAX_LOCAL_WORKERS} threads")),
             ("ARCHIVE_MAX_SECS", format!("{ARCHIVE_MAX_SECS} s")),
             ("GITHUB_TIMEOUT_SECS", format!("{GITHUB_TIMEOUT_SECS} s")),
+            ("GITHUB_OWNER_MAX_LEN", format!("{GITHUB_OWNER_MAX_LEN} B")),
+            (
+                "GITHUB_MANAGED_SHORTCODE_LEN",
+                format!(
+                    "{}-{} B",
+                    GITHUB_MANAGED_SHORTCODE_LEN.start(),
+                    GITHUB_MANAGED_SHORTCODE_LEN.end()
+                ),
+            ),
+            ("GITHUB_NAME_MAX_LEN", format!("{GITHUB_NAME_MAX_LEN} B")),
             ("MAX_ATTEMPTS", format!("{MAX_ATTEMPTS} attempts")),
             (
                 "RETRY_INITIAL_DELAY_MS",

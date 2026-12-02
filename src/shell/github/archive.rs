@@ -165,10 +165,20 @@ impl StreamMeter {
         overrun
     }
 
-    const fn active_total(&self) -> Result<u64, Overrun> {
+    const fn active(&self) -> Result<(Option<u64>, u64), Overrun> {
         match self.state.get() {
-            MeterState::Active { total, .. } => Ok(total),
+            MeterState::Active {
+                header_remaining,
+                total,
+            } => Ok((header_remaining, total)),
             MeterState::Overrun(overrun) => Err(overrun),
+        }
+    }
+
+    const fn active_total(&self) -> Result<u64, Overrun> {
+        match self.active() {
+            Ok((_, total)) => Ok(total),
+            Err(overrun) => Err(overrun),
         }
     }
 
@@ -186,13 +196,7 @@ impl StreamMeter {
     /// Largest read allowed now. The total allows one byte past its limit, so an overrun is detected
     /// rather than mistaken for end of stream.
     fn read_cap(&self, requested: usize) -> Result<usize, Overrun> {
-        let (header_remaining, total) = match self.state.get() {
-            MeterState::Active {
-                header_remaining,
-                total,
-            } => (header_remaining, total),
-            MeterState::Overrun(overrun) => return Err(overrun),
-        };
+        let (header_remaining, total) = self.active()?;
         let total_cap = (ARCHIVE_MAX_DECOMPRESSED_BYTES - total) + 1;
         let cap = match header_remaining {
             Some(0) if requested > 0 => return Err(self.fail(Overrun::Header)),
@@ -209,13 +213,7 @@ impl StreamMeter {
 
     /// Accounts for physical bytes read or sparse holes reconstructed.
     fn record(&self, read: u64) -> Result<(), Overrun> {
-        let (header_remaining, total) = match self.state.get() {
-            MeterState::Active {
-                header_remaining,
-                total,
-            } => (header_remaining, total),
-            MeterState::Overrun(overrun) => return Err(overrun),
-        };
+        let (header_remaining, total) = self.active()?;
         if read > ARCHIVE_MAX_DECOMPRESSED_BYTES - total {
             return Err(self.fail(Overrun::Decompressed));
         }
@@ -270,7 +268,7 @@ fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::DomainError;
+
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     use crate::shell::testing::{gzip_archive, gzip_tarball};
 

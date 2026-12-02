@@ -17,14 +17,6 @@ impl NormalizedPath {
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.0.into_bytes()
     }
-
-    /// Budget directory key for `self` (I-02, I-05): `NormalizedPath` is already UTF-8 and
-    /// `<= MAX_PATH_BYTES` (I-10), so only the first segment or `"./"` is needed.
-    #[must_use]
-    pub(crate) fn budget_dir(&self) -> BudgetDirKey<'_> {
-        let key = memchr(b'/', self.0.as_bytes()).map_or("./", |index| &self.0[..=index]);
-        BudgetDirKey(key)
-    }
 }
 
 impl std::ops::Deref for NormalizedPath {
@@ -57,37 +49,21 @@ impl From<String> for NormalizedPath {
     }
 }
 
-/// Budget directory key: first path segment with trailing `/` capped at `MAX_PATH_BYTES` on a
-/// UTF-8 char boundary (I-05), or `"./"` for root-level or non-UTF-8-first-segment entries (I-02).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BudgetDirKey<'a>(&'a str);
-
-impl<'a> BudgetDirKey<'a> {
-    #[must_use]
-    pub(crate) const fn as_str(self) -> &'a str {
-        self.0
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn from_raw(path: &'a str) -> Self {
-        budget_dir_from_bytes(path.as_bytes())
-    }
-}
-
-/// Extracts a bounded UTF-8 first-segment key from normalized raw path bytes, falling back to `"./"`.
-fn budget_dir_from_bytes(bytes: &[u8]) -> BudgetDirKey<'_> {
+/// Returns the first path segment including `/`, capped at `MAX_PATH_BYTES` on a UTF-8
+/// character boundary (I-05), or `"./"` for root-level or non-UTF-8-first-segment entries (I-02).
+#[must_use]
+pub(crate) fn budget_dir_from_bytes(bytes: &[u8]) -> &str {
     let Some(slash) = memchr(b'/', bytes) else {
-        return BudgetDirKey("./");
+        return "./";
     };
     let Ok(dir) = std::str::from_utf8(&bytes[..=slash]) else {
-        return BudgetDirKey("./");
+        return "./";
     };
-    let mut end = dir.len().min(MAX_PATH_BYTES);
+    let mut end = MAX_PATH_BYTES.min(dir.len());
     while !dir.is_char_boundary(end) {
         end -= 1;
     }
-    BudgetDirKey(&dir[..end])
+    &dir[..end]
 }
 
 /// Candidate path outcome from classification, optionally carrying a read body (I-11).
@@ -112,10 +88,10 @@ pub(crate) enum Candidate<B = ()> {
 pub(crate) struct UnstorablePath(Vec<u8>);
 
 impl UnstorablePath {
-    /// Bounded first-segment UTF-8 prefix for candidate budget accounting (I-02, I-05).
+    /// Borrows the complete normalized raw-byte identity.
     #[must_use]
-    pub(crate) fn budget_dir(&self) -> BudgetDirKey<'_> {
-        budget_dir_from_bytes(&self.0)
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 
     #[must_use]
@@ -184,21 +160,22 @@ fn classify_path_segments(
     rel: &[u8],
     exclude: &ExcludePatterns,
 ) -> Result<Option<Candidate>, DomainError> {
-    let mut filtered = rel
+    let mut it = rel
         .split(|&b| b == b'/')
-        .filter(|seg| !seg.is_empty() && *seg != b".");
-    let Some(mut pending) = filtered.next() else {
-        return Ok(None);
-    };
+        .filter(|seg| !seg.is_empty() && *seg != b".")
+        .peekable();
+
     let mut dir = AdmittedDir::root();
-    for next in filtered {
-        let Some(admitted) = admit_dir(dir, pending, exclude, "Tar entry path")? else {
-            return Ok(None);
-        };
-        dir = admitted;
-        pending = next;
+    while let Some(seg) = it.next() {
+        if it.peek().is_none() {
+            return Ok(classify_leaf(&dir, seg, exclude));
+        }
+        match admit_dir(dir, seg, exclude, "Tar entry path")? {
+            Some(admitted) => dir = admitted,
+            None => return Ok(None),
+        }
     }
-    Ok(classify_leaf(&dir, pending, exclude))
+    Ok(None)
 }
 
 /// A directory that passed hidden, user-exclusion, and depth (`<= MAX_PATH_DEPTH`) checks.
@@ -328,10 +305,10 @@ pub(crate) fn classify_leaf(
     if let (DirPrefix::Utf8(prefix), Ok(segment)) = (&parent.output, std::str::from_utf8(name))
         && prefix.len() + segment.len() <= MAX_PATH_BYTES
     {
-        return Some(Candidate::Valid(
-            NormalizedPath(format!("{prefix}{segment}")),
-            (),
-        ));
+        let mut s = String::with_capacity(prefix.len() + segment.len());
+        s.push_str(prefix);
+        s.push_str(segment);
+        return Some(Candidate::Valid(NormalizedPath(s), ()));
     }
 
     Some(Candidate::Unstorable(parent.output.to_unstorable(name)))
@@ -382,7 +359,7 @@ mod tests {
                 panic!("prefix {prefix:?}: one byte over the limit should be unstorable");
             };
             let expected_budget = if prefix.is_empty() { "./" } else { prefix };
-            assert_eq!(over.budget_dir().as_str(), expected_budget);
+            assert_eq!(budget_dir_from_bytes(over.as_bytes()), expected_budget);
             let expected_identity =
                 format!("{prefix}{}", "f".repeat(MAX_PATH_BYTES + 1 - prefix.len()));
             assert_eq!(over.into_identity(), expected_identity.into_bytes());
@@ -740,7 +717,7 @@ mod tests {
                         prop_assert!(path.split('/').all(|seg| !seg.is_empty() && seg != "."));
                     }
                     Ok(Some(Candidate::Unstorable(path))) => {
-                        let budget_dir = path.budget_dir().as_str();
+                        let budget_dir = budget_dir_from_bytes(path.as_bytes());
                         prop_assert!(budget_dir.ends_with('/'));
                         prop_assert!(budget_dir.len() <= MAX_PATH_BYTES);
                         prop_assert!(!budget_dir.contains("//") && !budget_dir.starts_with('/'));

@@ -221,9 +221,8 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
+
     use crate::shell::testing::temp_dir;
 
     /// Writer whose every operation reports a closed pipe.

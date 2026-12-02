@@ -9,14 +9,14 @@ mod client;
 use crate::core::github::{repository_url, tarball_url};
 use crate::core::policy::ExcludePatterns;
 use crate::core::selector::CollectionResult;
-use crate::core::source::GithubName;
+use crate::core::source::{GithubName, GithubOwner};
 use crate::shell::IngestError;
 
 /// Collects files from a remote GitHub repository via streaming tarball download.
 /// `api_base` is the API origin, `GITHUB_API_BASE_URL` in production.
 pub(super) fn collect(
     api_base: &str,
-    owner: &GithubName,
+    owner: &GithubOwner,
     repo: &GithubName,
     reference: Option<&str>,
     exclude: &ExcludePatterns,
@@ -50,7 +50,7 @@ mod tests {
             _ => tarball_response(&gz_pax),
         });
 
-        let owner = GithubName::new("test-owner").unwrap();
+        let owner = GithubOwner::new("test-owner").unwrap();
         let repo = GithubName::new("test-repo").unwrap();
         let basic = collect(
             &server.url(""),
@@ -92,7 +92,7 @@ mod tests {
                 .to_vec()
         });
 
-        let owner = GithubName::new("test-owner").unwrap();
+        let owner = GithubOwner::new("test-owner").unwrap();
         let repo = GithubName::new("test-repo").unwrap();
         let Err(err) = collect(
             &server.url(""),
@@ -124,7 +124,7 @@ mod tests {
             response
         });
 
-        let owner = GithubName::new("test-owner").unwrap();
+        let owner = GithubOwner::new("test-owner").unwrap();
         let repo = GithubName::new("test-repo").unwrap();
         let Err(err) = collect(
             &server.url(""),

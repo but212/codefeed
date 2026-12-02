@@ -4,9 +4,6 @@ use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-#[cfg(unix)]
-use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -18,37 +15,9 @@ mod temp_dir;
 use temp_dir::TempDirGuard;
 
 pub(super) fn temp_dir(label: &str) -> Result<TempDirGuard, Box<dyn Error>> {
+    // Canonicalize so shell tests comparing resolved paths start from a real root.
     let parent = fs::canonicalize(std::env::temp_dir())?;
     Ok(TempDirGuard::create_in(&parent, label)?)
-}
-
-/// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
-const HANG_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Runs `f` on a helper thread and fails if it does not return within [`HANG_TIMEOUT`]. This is a
-/// hang detector only: it turns a regression that blocks (for example, opening a FIFO) into a failure.
-pub(super) fn run_with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = tx.send(f());
-    });
-    match rx.recv_timeout(HANG_TIMEOUT) {
-        Ok(value) => value,
-        Err(RecvTimeoutError::Timeout) => {
-            panic!("operation did not return within {HANG_TIMEOUT:?}")
-        }
-        Err(RecvTimeoutError::Disconnected) => panic!("operation panicked on its helper thread"),
-    }
-}
-
-/// Creates a named pipe at `path` with the `mkfifo` utility; fails if it cannot be created.
-#[cfg(unix)]
-pub(super) fn make_fifo(path: &Path) -> Result<(), Box<dyn Error>> {
-    let status = std::process::Command::new("mkfifo").arg(path).status()?;
-    if !status.success() {
-        return Err(format!("mkfifo {} failed: {status}", path.display()).into());
-    }
-    Ok(())
 }
 
 /// Builds a gzipped tarball by letting `fill` append entries, for cases that need raw entry headers.
@@ -152,13 +121,18 @@ impl MockServer {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::TempDirGuard;
 
     #[test]
-    fn temp_dir_guard_cleans_up_on_drop_and_panic() -> Result<(), Box<dyn Error>> {
+    fn temp_dir_guard_cleans_up_on_drop_and_panic() -> io::Result<()> {
+        let parent = std::env::temp_dir();
+
         // 1. Drop cleanup
         let drop_path = {
-            let guard = temp_dir("test_guard_drop")?;
+            let guard = TempDirGuard::create_in(&parent, "test_guard_drop")?;
             assert!(guard.is_dir());
             guard.to_path_buf()
         };
@@ -168,9 +142,9 @@ mod tests {
         );
 
         // 2. Panic cleanup
-        let mut panic_path = std::path::PathBuf::new();
+        let mut panic_path = PathBuf::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = temp_dir("test_guard_panic").unwrap();
+            let guard = TempDirGuard::create_in(&parent, "test_guard_panic").unwrap();
             panic_path = guard.to_path_buf();
             assert!(guard.is_dir());
             panic!("intentional panic inside test");

@@ -191,6 +191,9 @@ Sole documentation mirror for numerical limits (authoritative definitions reside
 | `MAX_LOCAL_WORKERS` | 12 threads | Thread pool sizing |
 | `ARCHIVE_MAX_SECS` | 300 s | Archive stream timer |
 | `GITHUB_TIMEOUT_SECS` | 30 s | Resolve, connect, header timeouts |
+| `GITHUB_OWNER_MAX_LEN` | 39 B | `GithubOwner::new` |
+| `GITHUB_MANAGED_SHORTCODE_LEN` | 3-8 B | `GithubOwner::new` |
+| `GITHUB_NAME_MAX_LEN` | 100 B | `GithubName::new` |
 | `MAX_ATTEMPTS` | 3 attempts | Retry loop |
 | `RETRY_INITIAL_DELAY_MS` | 250 ms | Backoff initial delay |
 | `RETRY_MAX_DELAY_MS` | 5,000 ms | Backoff cap & wait limit |

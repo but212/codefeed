@@ -10,6 +10,22 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 
 ## [Unreleased]
 
+### Library consumers and CLI users
+
+#### Breaking
+
+- **`Source::Github::owner` is now `GithubOwner`**: The owner field no longer accepts a `GithubName`, so repository names cannot bypass owner validation. Code that replaces the field should use `GithubOwner::new`; `Source::github` still accepts strings.
+- **String inputs use `Into<String>`**: `ErrorDetail::new`, `GitRef::new`, and `Source::with_reference` no longer require `Into<Cow<'a, str>>`. Callers that only satisfy the old bound must convert to `Cow` first or update their bound.
+- **URL-like local sources need an explicit path**: Unrecognized URL schemes and a leading `://` without a scheme now produce an error instead of selecting a local directory, even in non-Unicode CLI arguments. For a local path such as `://repo`, use `./://repo`. See [Sources](README.md#sources).
+
+#### Added
+
+- **`FromStr` for `Source`**: Implemented `std::str::FromStr` for `Source` (`src/core/source.rs`), enabling `.parse::<Source>()`.
+
+#### Changed
+
+- **Stricter GitHub URL and identifier validation**: `Source` parsing now rejects empty ports (`https://github.com:/...`) and enforces stricter GitHub owner and repository name validation (`src/core/source.rs`). A trailing `.git` is accepted once as URL syntax, not as part of a repository name. Ordinary owner names with leading, trailing, or consecutive hyphens remain supported. GitHub Enterprise Managed User names such as `mona-cat_octo` are checked for valid shortcode length and reject leading, trailing, or consecutive hyphens in the base name. Errors from the GitHub URL parser no longer echo its input.
+
 ### Contributors
 
 - **Internal module consolidation**: Consolidated `core/render/{mod,formats,tree}.rs` into `core/render.rs` (eliminating the `formats ↔ tree` cycle and internal `pub(super)` exposure), merged `core/storage.rs` and `CollectionResult` into `core/selector.rs` (making `FileStorage` private and restoring `shell/github/archive.rs` fan-out to `6`), merged `core/model.rs` into `core/source.rs`, merged `core/policy/{exclusions,limits}.rs` into `core/policy/mod.rs`, merged `shell/local/pipeline.rs` into `shell/local/mod.rs`, and merged `shell/error.rs` into `shell/mod.rs` (public `src/lib.rs` exports unchanged); codified boundary-driven modularization rules in [`docs/coding_convention.md`](docs/coding_convention.md#34-cohesion-and-coupling).

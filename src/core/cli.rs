@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -20,10 +19,8 @@ pub(crate) fn completion_message(report: &IngestReport) -> String {
     let skipped = report.skipped_files;
     let tokens = report.estimated_tokens;
     let destination = match &report.output {
-        OutputTarget::File(path) => {
-            Cow::Owned(ErrorDetail::new(path.to_string_lossy()).into_inner())
-        }
-        OutputTarget::Stdout => Cow::Borrowed("to stdout"),
+        OutputTarget::File(path) => ErrorDetail::new(path.to_string_lossy()).into_inner(),
+        OutputTarget::Stdout => "to stdout".to_string(),
     };
     format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
 }
@@ -160,14 +157,16 @@ fn classify_arg(arg: &OsStr) -> Arg<'_> {
     }
 
     let separator = bytes.iter().position(|&byte| byte == b'=');
-    let Ok(spelling) = std::str::from_utf8(&bytes[..separator.unwrap_or(bytes.len())]) else {
-        return Arg::Positional;
-    };
-    let flag = match spelling {
-        "-o" | "--output" => Flag::Output,
-        "-r" | "--ref" => Flag::Reference,
-        "-f" | "--format" => Flag::Format,
-        "-x" | "--exclude" => Flag::Exclude,
+    let prefix = &bytes[..separator.unwrap_or(bytes.len())];
+    let (flag, spelling) = match prefix {
+        b"-o" => (Flag::Output, "-o"),
+        b"--output" => (Flag::Output, "--output"),
+        b"-r" => (Flag::Reference, "-r"),
+        b"--ref" => (Flag::Reference, "--ref"),
+        b"-f" => (Flag::Format, "-f"),
+        b"--format" => (Flag::Format, "--format"),
+        b"-x" => (Flag::Exclude, "-x"),
+        b"--exclude" => (Flag::Exclude, "--exclude"),
         _ => return arg.to_str().map_or(Arg::Positional, Arg::Unknown),
     };
     let inline = if let Some(separator) = separator {
@@ -245,7 +244,8 @@ where
             } => {
                 // The value position consumes one token even after an earlier error.
                 let Some(value) = args.next() else {
-                    return acc.and_then(|_| Err(missing_value(spelling)));
+                    acc?;
+                    return Err(missing_value(spelling));
                 };
                 acc = acc.and_then(|parsed| {
                     reject_option_like(flag, spelling, &value)?;
@@ -253,7 +253,9 @@ where
                 });
             }
             Arg::Unknown(s) => {
-                acc = acc.and_then(|_| Err(DomainError::usage(format!("unknown option: {s}"))));
+                if acc.is_ok() {
+                    acc = Err(DomainError::usage(format!("unknown option: {s}")));
+                }
             }
             Arg::Positional => {
                 acc = acc.and_then(|parsed| parsed.with_positional(arg));
@@ -281,8 +283,8 @@ fn missing_value(flag_str: &str) -> DomainError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::policy::ExcludePatterns;
-    use crate::core::source::{GitRef, Source};
+
+    use crate::core::source::GitRef;
 
     /// An argument value that is not valid Unicode on the current platform.
     #[cfg(unix)]

@@ -18,15 +18,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 
-use self::walk::Walk;
-use super::output::ResolvedOutput;
-use super::{IngestError, io_error_at};
 use crate::core::error::DomainError;
 use crate::core::path::Candidate;
 use crate::core::policy::{
     ExcludePatterns, LOCAL_CHANNEL_CAPACITY, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_LOCAL_WORKERS,
 };
 use crate::core::selector::{CollectionResult, Selector};
+use crate::shell::local::walk::Walk;
+use crate::shell::output::ResolvedOutput;
+use crate::shell::{IngestError, io_error_at};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -39,7 +39,7 @@ pub(super) fn collect(
 ) -> Result<CollectionResult, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = repository_name(&canonical_root).to_string();
-    let selector = collect_candidates(&canonical_root, output.file(), exclude)?;
+    let selector = collect_with_selector(&canonical_root, output.file(), exclude, Selector::new())?;
 
     Ok(selector.finish(label, None)?)
 }
@@ -88,15 +88,6 @@ struct Job {
 
 /// One walk entry in walk order: decided on the producer thread, or waiting for a worker.
 type Slot = Result<Candidate<Receiver<WorkerReply>>, IngestError>;
-
-/// Walks `root` in sorted order and settles each candidate into a new `Selector` in that order.
-fn collect_candidates(
-    root: &Path,
-    output: Option<&Path>,
-    exclude: &ExcludePatterns,
-) -> Result<Selector, IngestError> {
-    collect_with_selector(root, output, exclude, Selector::new())
-}
 
 /// Walks `root` in sorted order and settles each candidate into `selector` in that order.
 fn collect_with_selector(
@@ -253,6 +244,55 @@ fn read_bounded(path: &Path, capacity: usize) -> Result<Option<Vec<u8>>, IngestE
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread;
+    use std::time::Duration;
+
+    use tar::EntryType;
+
+    use crate::core::source::OutputTarget;
+    #[cfg(any(windows, target_os = "macos"))]
+    use crate::core::source::{DigestFormat, RunConfig, Source};
+    use crate::shell::github::archive;
+    #[cfg(any(windows, target_os = "macos"))]
+    use crate::shell::ingest;
+    use crate::shell::output::resolve_output_target;
+    use crate::shell::testing::{gzip_tarball, temp_dir};
+
+    /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
+    const HANG_TIMEOUT: Duration = Duration::from_secs(30);
+
+    /// Runs `f` on a helper thread and fails if it does not return within [`HANG_TIMEOUT`]. This is
+    /// a hang detector only: it turns a regression that blocks (for example, opening a FIFO) into a
+    /// failure.
+    fn run_with_timeout<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        match rx.recv_timeout(HANG_TIMEOUT) {
+            Ok(value) => value,
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("operation did not return within {HANG_TIMEOUT:?}")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("operation panicked on its helper thread")
+            }
+        }
+    }
+
+    /// Creates a named pipe at `path` with the `mkfifo` utility; fails if it cannot be created.
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        let status = std::process::Command::new("mkfifo").arg(path).status()?;
+        if !status.success() {
+            return Err(format!("mkfifo {} failed: {status}", path.display()).into());
+        }
+        Ok(())
+    }
+
     #[test]
     fn repository_name_falls_back_to_root() {
         assert_eq!(repository_name(Path::new("a/codefeed")), "codefeed");
@@ -271,20 +311,6 @@ mod tests {
         let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
         assert_eq!(repository_name(path), "root");
     }
-
-    use super::*;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::policy::MAX_FILE_SIZE_USIZE;
-    use crate::core::source::OutputTarget;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::{DigestFormat, RunConfig, Source};
-    use crate::shell::github::archive;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::shell::ingest;
-    use crate::shell::output::resolve_output_target;
-    use crate::shell::testing::{gzip_tarball, run_with_timeout, temp_dir};
-    use std::io;
-    use tar::EntryType;
 
     fn stdout_output() -> ResolvedOutput {
         resolve_output_target(&OutputTarget::Stdout).expect("stdout target always resolves")
@@ -403,7 +429,7 @@ mod tests {
         // Short label: the socket path must fit the platform's `sun_path` limit.
         let root = temp_dir("sf")?;
         fs::write(root.join("a.txt"), "content")?;
-        crate::shell::testing::make_fifo(&root.join("pipe"))?;
+        make_fifo(&root.join("pipe"))?;
         let _socket = UnixListener::bind(root.join("sock"))?;
 
         let dir = root.to_path_buf();
@@ -719,7 +745,7 @@ mod tests {
         // A FIFO is neither a regular file nor a directory, so its rules cannot be read. Opening it would
         // block, so the run must fail on its metadata and name `.gitignore`.
         let root = temp_dir("gitignore_fifo")?;
-        crate::shell::testing::make_fifo(&root.join(".gitignore"))?;
+        make_fifo(&root.join(".gitignore"))?;
         fs::write(root.join("a.txt"), "a")?;
 
         let dir = root.to_path_buf();
@@ -862,7 +888,7 @@ mod tests {
     fn read_candidate_skips_fifo_without_opening() -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("read_candidate_fifo")?;
         let fifo = root.join("pipe");
-        crate::shell::testing::make_fifo(&fifo)?;
+        make_fifo(&fifo)?;
 
         let is_not_regular = run_with_timeout(move || {
             read_candidate(&fifo).map(|obs| matches!(obs, ReadOutcome::NotRegular))
@@ -886,7 +912,8 @@ mod tests {
         fs::write(root.join("B.txt"), "content")?;
         fs::write(root.join("src.rs"), "content")?;
 
-        let selector = collect_candidates(&root, None, &ExcludePatterns::default())?;
+        let selector =
+            collect_with_selector(&root, None, &ExcludePatterns::default(), Selector::new())?;
         let arrived: Vec<String> = selector
             .finish("test".into(), None)?
             .files

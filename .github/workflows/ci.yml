@@ -106,6 +106,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
+      - name: Check import conventions
+        run: |
+          if grep -rn 'crate::shell' src/core/ | grep -vE '^[^:]+:[0-9]+:\s*//'; then
+            echo "Error: src/core/ must not reference crate::shell"
+            exit 1
+          fi
+          if grep -rnE '^use (self|super)::' src/; then
+            echo "Error: use crate:: paths instead of self:: or super::"
+            exit 1
+          fi
+
       - name: Build docs
         env:
           RUSTDOCFLAGS: -D warnings

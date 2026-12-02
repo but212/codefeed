@@ -17,8 +17,7 @@ use crate::core::github::{
 use crate::core::policy::{
     ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
 };
-use crate::shell::IngestError;
-use crate::shell::write_stderr_line;
+use crate::shell::{IngestError, write_stderr_line};
 
 const GITHUB_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
@@ -213,12 +212,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
-    use crate::shell::testing::MockServer;
+
     use std::collections::HashMap;
     use std::env::VarError;
-    use std::io::Read;
+
     use ureq::http::StatusCode;
+
+    use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
+    use crate::shell::testing::MockServer;
 
     #[test]
     fn reads_rate_limit_headers_from_response() {

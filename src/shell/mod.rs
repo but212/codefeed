@@ -114,11 +114,14 @@ fn ingest_from(config: &RunConfig, github_api_base: &str) -> Result<IngestReport
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::source::GitRef;
-    use crate::core::source::{DigestFormat, OutputTarget};
-    use crate::shell::testing::{MockServer, gzip_tarball, tarball_response, temp_dir};
+
     use std::fs;
+
     use tar::EntryType;
+
+    use crate::core::github::{Auth, api_error};
+    use crate::core::source::{DigestFormat, GitRef, OutputTarget};
+    use crate::shell::testing::{MockServer, gzip_tarball, tarball_response, temp_dir};
 
     #[test]
     fn ingest_report_output_keeps_the_requested_path() -> Result<(), Box<dyn std::error::Error>> {
@@ -233,12 +236,7 @@ mod tests {
         );
         let cases: [(IngestError, String); 4] = [
             (
-                IngestError::Api(crate::core::github::api_error(
-                    500,
-                    b"boom",
-                    None,
-                    crate::core::github::Auth::Anonymous,
-                )),
+                IngestError::Api(api_error(500, b"boom", None, Auth::Anonymous)),
                 "GitHub API error: HTTP 500: boom".into(),
             ),
             (wrapped, "bad flag".into()),

@@ -7,7 +7,7 @@ use std::iter::once;
 use memchr::memchr;
 
 use crate::core::error::{DomainError, top_largest};
-use crate::core::path::{BudgetDirKey, NormalizedPath, UnstorablePath};
+use crate::core::path::{NormalizedPath, UnstorablePath, budget_dir_from_bytes};
 use crate::core::policy::{
     MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
     OVERFLOW_LARGEST_DIRECTORIES, OVERFLOW_LARGEST_FILES,
@@ -79,17 +79,6 @@ impl SortedFiles {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_records<'a>(
-        records: impl IntoIterator<Item = (&'a str, &'a str)>,
-    ) -> Result<Self, DomainError> {
-        Self::from_file_records(
-            records
-                .into_iter()
-                .map(|(path, content)| FileRecord { path, content }),
-        )
-    }
-
-    #[cfg(test)]
     pub(crate) fn from_file_records<'a>(
         records: impl IntoIterator<Item = FileRecord<'a>>,
     ) -> Result<Self, DomainError> {
@@ -144,7 +133,8 @@ fn check_no_file_directory_collision(sorted: &FileStorage) -> Result<(), DomainE
 }
 
 /// Continuous arena storage for file paths and contents.
-/// Eliminates per-file heap allocations and preserves cache locality.
+/// Eliminates per-file heap allocations by storing entries linearly alongside 16-byte `FileSpan`s;
+/// [`SortedFiles`] sorts only `spans` without repacking the arena buffers.
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone, PartialEq, Eq))]
 struct FileStorage {
@@ -234,23 +224,10 @@ impl<'a> FromIterator<FileRecord<'a>> for FileStorage {
     }
 }
 
-/// Compares two normalized slash-separated paths component-wise (`a.split('/').cmp(b.split('/'))`) on bytes.
-///
-/// `/` is ASCII and never appears inside multi-byte UTF-8, so it always separates components and sorts first.
+/// Compares two normalized slash-separated paths component-wise.
 #[must_use]
 fn cmp_path(a: &str, b: &str) -> Ordering {
-    let (a_bytes, b_bytes) = (a.as_bytes(), b.as_bytes());
-    let common = a_bytes
-        .iter()
-        .zip(b_bytes)
-        .take_while(|(x, y)| x == y)
-        .count();
-    match (a_bytes.get(common), b_bytes.get(common)) {
-        (None, None) => Ordering::Equal,
-        (None | Some(&b'/'), Some(_)) => Ordering::Less,
-        (Some(_), None | Some(&b'/')) => Ordering::Greater,
-        (Some(x), Some(y)) => x.cmp(y),
-    }
+    a.split('/').cmp(b.split('/'))
 }
 
 /// Diagnostic ranking for digest size: selects up to `OVERFLOW_LARGEST_FILES` largest files.
@@ -274,14 +251,26 @@ fn classify_content(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
+/// Diagnostic ranking for candidate count overflow: selects up to `OVERFLOW_LARGEST_DIRECTORIES`
+/// top-level directories across all seen paths plus the overflowing candidate.
+#[must_use]
+fn largest_directories<'a>(
+    seen_paths: &'a HashSet<Vec<u8>>,
+    overflow_path: &'a [u8],
+) -> Vec<(&'a str, usize)> {
+    let mut dirs: HashMap<&'a str, usize> = HashMap::new();
+    for path in seen_paths.iter().map(Vec::as_slice).chain([overflow_path]) {
+        *dirs.entry(budget_dir_from_bytes(path)).or_default() += 1;
+    }
+    top_largest(dirs, OVERFLOW_LARGEST_DIRECTORIES, str::cmp)
+}
+
 /// Pure per-item selection and budget accounting. Owns no I/O; the shell feeds
 /// candidates and reads the outcome through [`Selector::finish`].
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Selector {
     storage: FileStorage,
-    count: usize,
-    dirs: HashMap<String, usize>,
     seen_paths: HashSet<Vec<u8>>,
 }
 
@@ -290,56 +279,42 @@ impl Selector {
     pub(crate) fn new() -> Self {
         Self {
             storage: FileStorage::new(),
-            count: 0,
-            dirs: HashMap::with_capacity(32),
             seen_paths: HashSet::with_capacity(512),
         }
     }
 
-    fn record_candidate(mut self, dir: BudgetDirKey<'_>) -> Result<Self, DomainError> {
-        self.count += 1;
-        let key = dir.as_str();
-        if let Some(count) = self.dirs.get_mut(key) {
-            *count += 1;
-        } else {
-            self.dirs.insert(key.to_owned(), 1);
-        }
-
-        if self.count > MAX_FILE_COUNT {
-            let dirs = top_largest(
-                self.dirs.iter().map(|(dir, &count)| (dir.as_str(), count)),
-                OVERFLOW_LARGEST_DIRECTORIES,
-                str::cmp,
-            );
+    fn check_candidate_limit(&self, path: &[u8]) -> Result<(), DomainError> {
+        if self.seen_paths.len() == MAX_FILE_COUNT {
+            let dirs = largest_directories(&self.seen_paths, path);
             return Err(DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &dirs));
         }
-        Ok(self)
+        Ok(())
     }
 
-    /// Charges and checks a storable path before its body is available.
+    /// Checks a storable path before its body is available.
     pub(crate) fn admit_file(self, path: NormalizedPath) -> Result<PendingFile, DomainError> {
-        let this = self.record_candidate(path.budget_dir())?;
-        if this.seen_paths.contains(path.as_bytes()) {
+        self.check_candidate_limit(path.as_bytes())?;
+        if self.seen_paths.contains(path.as_bytes()) {
             return Err(DomainError::invalid_metadata(format!(
                 "duplicate entry path: {}",
                 &*path
             )));
         }
         Ok(PendingFile {
-            selector: this,
+            selector: self,
             path,
         })
     }
 
-    /// Charges and records an unstorable path, which has no body to settle.
-    pub(crate) fn admit_unstorable(self, path: UnstorablePath) -> Result<Self, DomainError> {
-        let mut this = self.record_candidate(path.budget_dir())?;
-        if !this.seen_paths.insert(path.into_identity()) {
+    /// Checks and records an unstorable path, which has no body to settle.
+    pub(crate) fn admit_unstorable(mut self, path: UnstorablePath) -> Result<Self, DomainError> {
+        self.check_candidate_limit(path.as_bytes())?;
+        if !self.seen_paths.insert(path.into_identity()) {
             return Err(DomainError::invalid_metadata(
                 "duplicate entry path (unstorable)",
             ));
         }
-        Ok(this)
+        Ok(self)
     }
 
     /// Finalizes selection, sorting files lexicographically in-place, and returns a [`CollectionResult`].
@@ -352,7 +327,7 @@ impl Selector {
         label: String,
         revision: Option<String>,
     ) -> Result<CollectionResult, DomainError> {
-        let skipped = self.count - self.storage.len();
+        let skipped = self.seen_paths.len() - self.storage.len();
         Ok(CollectionResult {
             label,
             revision,
@@ -449,10 +424,10 @@ mod tests {
         for (paths, overflow, expected) in cases {
             let mut selector = Selector::new();
             for path in &paths {
-                selector = selector.record_candidate(BudgetDirKey::from_raw(path))?;
+                selector = selector.admit_unstorable(UnstorablePath::from(path.as_bytes()))?;
             }
             let message = selector
-                .record_candidate(BudgetDirKey::from_raw(overflow))
+                .admit_unstorable(UnstorablePath::from(overflow.as_bytes()))
                 .unwrap_err()
                 .to_string();
             for snippet in &expected {
@@ -484,14 +459,13 @@ mod tests {
         ];
         for (path, expected) in cases {
             assert_eq!(
-                BudgetDirKey::from_raw(&path).as_str(),
+                budget_dir_from_bytes(path.as_bytes()),
                 expected,
                 "{path:.40}"
             );
         }
         assert_eq!(
-            BudgetDirKey::from_raw(&format!("{}/file.rs", "é".repeat(MAX_PATH_BYTES)))
-                .as_str()
+            budget_dir_from_bytes(format!("{}/file.rs", "é".repeat(MAX_PATH_BYTES)).as_bytes())
                 .len(),
             MAX_PATH_BYTES
         );
@@ -503,13 +477,16 @@ mod tests {
         let head = "a".repeat(MAX_PATH_BYTES + 5);
         let mut selector = Selector::new();
         for index in 0..3 {
-            selector = selector
-                .record_candidate(BudgetDirKey::from_raw(&format!("{head}{index}/file.rs")))?;
+            selector = selector.admit_unstorable(UnstorablePath::from(
+                format!("{head}{index}/file.rs").as_bytes(),
+            ))?;
         }
-        assert_eq!(selector.count, 3);
-        assert_eq!(selector.dirs.len(), 1);
-        assert_eq!(selector.dirs.values().copied().next(), Some(3));
-        assert!(selector.dirs.keys().all(|k| k.len() <= MAX_PATH_BYTES));
+        assert_eq!(selector.seen_paths.len(), 3);
+        let overflow_path = format!("{head}overflow/file.rs");
+        let dirs = largest_directories(&selector.seen_paths, overflow_path.as_bytes());
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].1, 4);
+        assert!(dirs[0].0.len() <= MAX_PATH_BYTES);
         Ok(())
     }
 
@@ -606,7 +583,6 @@ mod tests {
         for (candidate, included, skipped) in cases {
             let label = format!("{candidate:?}");
             let selector = observe(Selector::new(), candidate)?;
-            assert_eq!(selector.count, 1, "{label}");
             let collection = selector.finish("test".into(), None)?;
             assert_eq!(collection.files.len(), included, "{label}");
             assert_eq!(collection.skipped, skipped, "{label}");
@@ -852,35 +828,16 @@ mod tests {
     }
 
     #[test]
-    fn cmp_path_matches_component_order_over_exhaustive_small_alphabet() {
-        let alphabet = ["+", "/", "a", "é"];
-        let mut paths = vec![String::new()];
-        let mut frontier = vec![String::new()];
-        for _ in 0..5 {
-            let next: Vec<String> = frontier
-                .iter()
-                .flat_map(|prefix| {
-                    alphabet
-                        .iter()
-                        .map(move |symbol| format!("{prefix}{symbol}"))
-                })
-                .collect();
-            paths.extend(next.iter().cloned());
-            frontier = next;
+    fn cmp_path_orders_paths_by_component() {
+        for (first, second) in [("a/z", "a+/x"), ("a", "a/z"), ("a/z/x", "a/z+/x")] {
+            assert_eq!(cmp_path(first, second), Ordering::Less);
+            assert_eq!(cmp_path(second, first), Ordering::Greater);
         }
-        for a in &paths {
-            for b in &paths {
-                assert_eq!(
-                    cmp_path(a, b),
-                    a.split('/').cmp(b.split('/')),
-                    "{a:?} vs {b:?}"
-                );
-            }
-        }
+        assert_eq!(cmp_path("a/é", "a/é"), Ordering::Equal);
     }
 
     fn sorted_from(paths: &[&str]) -> Result<SortedFiles, DomainError> {
-        SortedFiles::from_records(paths.iter().map(|path| (*path, "x")))
+        SortedFiles::from_file_records(paths.iter().map(|&path| FileRecord { path, content: "x" }))
     }
 
     #[test]
