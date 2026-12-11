@@ -30,8 +30,7 @@ cargo test --locked
 | 문서 | 소유 범위 |
 | :--- | :--- |
 | [`CODE_OF_CONDUCT.ko.md`](CODE_OF_CONDUCT.ko.md) | 협업, 기술적 토론 및 중재 기준 |
-| [`SECURITY.md`](../SECURITY.md) | 지원 버전 및 비공개 취약점 제보 |
-| [`context.md`](../context.md) | 도메인 용어, 불변식 및 모듈 경계 |
+| [`SECURITY.md`](../SECURITY.md) | 위협 모델, 비목표, 지원 버전 및 비공개 취약점 제보 |
+| [`context.md`](../context.md) | 도메인 용어, 불변식, 파이프라인 계약 및 모듈 경계 |
 | [`coding_convention.md`](coding_convention.md) | Rust 컨벤션, 함수형 코어 경계, 오류, 문서화 및 테스트 |
-| [`security_and_filtering.md`](security_and_filtering.md) | 위협 모델, 제외 규칙, 제한값 미러 및 파일시스템/네트워크 안전성 |
 | [`CHANGELOG.md`](../CHANGELOG.md) | `## [Unreleased]`에 기록할 변경 이력 범위 |

@@ -11,8 +11,8 @@ use zeroize::Zeroizing;
 
 use crate::core::error::ErrorDetail;
 use crate::core::github::{
-    AttemptState, Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, RetryReason,
-    Transition, api_error, format_bearer_token, is_github_api_url, retry_warning,
+    AttemptState, Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, Transition,
+    api_error, format_bearer_token, is_github_api_url, retry_warning_http, retry_warning_transport,
 };
 use crate::core::policy::{
     ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
@@ -40,7 +40,7 @@ fn build_agent() -> Agent {
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
-    let auth_header = resolve_token_with(|k| std::env::var(k));
+    let auth_header = resolve_token_with(|k| std::env::var(k).ok());
     let mut attempt_state = AttemptState::new();
     let policy = RequestPolicy::new(url, auth_header.as_ref());
     loop {
@@ -135,15 +135,11 @@ impl Attempt {
 
     fn warn(&self, count: usize, url: &str, delay: Duration) {
         let message = match self {
-            Self::Status { response, .. } => retry_warning(
-                RetryReason::HttpStatus(response.status().as_u16()),
-                count,
-                url,
-                delay,
-            ),
+            Self::Status { response, .. } => {
+                retry_warning_http(response.status().as_u16(), count, url, delay)
+            }
             Self::Transport(error) => {
-                let text = error.to_string();
-                retry_warning(RetryReason::Transport(&text), count, url, delay)
+                retry_warning_transport(&error.to_string(), count, url, delay)
             }
         };
         write_stderr_line(&message);
@@ -201,10 +197,10 @@ fn unix_now_secs() -> u64 {
 
 fn resolve_token_with<F>(mut lookup: F) -> Option<Zeroizing<String>>
 where
-    F: FnMut(&str) -> Result<String, std::env::VarError>,
+    F: FnMut(&str) -> Option<String>,
 {
     TOKEN_ENV_VARS.into_iter().find_map(|key| {
-        let raw = Zeroizing::new(lookup(key).ok()?);
+        let raw = Zeroizing::new(lookup(key)?);
         format_bearer_token(&raw)
     })
 }
@@ -214,7 +210,6 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
-    use std::env::VarError;
 
     use ureq::http::StatusCode;
 
@@ -439,12 +434,7 @@ mod tests {
     #[test]
     fn resolves_token_with_correct_precedence_and_trimming() {
         let mock_env = |map: HashMap<&'static str, &'static str>| {
-            move |key: &str| {
-                map.get(key)
-                    .copied()
-                    .map(String::from)
-                    .ok_or(VarError::NotPresent)
-            }
+            move |key: &str| map.get(key).copied().map(String::from)
         };
 
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);

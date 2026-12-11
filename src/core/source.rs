@@ -8,10 +8,6 @@ use crate::core::policy::{
 
 const GIT_URL_SUFFIX: &str = ".git";
 
-const fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
-}
-
 /// Validated GitHub repository name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GithubName(String);
@@ -26,7 +22,13 @@ impl GithubName {
     /// ASCII alphanumerics, `-`, `.`, and `_`.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let string = value.into();
-        if !valid_github_name(&string) {
+        let valid = !matches!(string.as_str(), "" | "." | "..")
+            && !string.ends_with(GIT_URL_SUFFIX)
+            && string.len() <= GITHUB_NAME_MAX_LEN
+            && string
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+        if !valid {
             return Err(DomainError::invalid_source(
                 "invalid GitHub repository name",
             ));
@@ -47,15 +49,6 @@ impl std::fmt::Display for GithubName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
-}
-
-/// Validates whether the given string conforms to valid GitHub repository name rules.
-#[must_use]
-fn valid_github_name(value: &str) -> bool {
-    !matches!(value, "" | "." | "..")
-        && !value.ends_with(GIT_URL_SUFFIX)
-        && value.len() <= GITHUB_NAME_MAX_LEN
-        && value.bytes().all(is_name_byte)
 }
 
 /// Validated GitHub user or organization name.
@@ -122,20 +115,17 @@ impl std::fmt::Display for GithubOwner {
     }
 }
 
-#[must_use]
-fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
 /// Classifies and parses a remote URL into a validated GitHub source.
 ///
 /// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
 /// `git@` nor a URL scheme followed by `://`. A leading `://` is a malformed URL,
 /// not a local path.
 fn parse_github_url(value: &str) -> Result<Option<Source>, DomainError> {
-    if starts_with_ignore_ascii_case(value, "git@") {
+    if value
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
+    {
         return Err(DomainError::unsupported_source(
             "only local paths and public HTTPS GitHub URLs are supported",
         ));
@@ -739,22 +729,22 @@ mod tests {
     }
 
     #[test]
-    fn valid_github_name_accepts_exactly_the_name_alphabet() {
+    fn github_name_accepts_exactly_the_name_alphabet() {
         for byte in 0..128u8 {
             let c = char::from(byte);
             let in_alphabet = c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
             assert_eq!(
-                valid_github_name(&format!("a{c}b")),
+                GithubName::new(format!("a{c}b")).is_ok(),
                 in_alphabet,
                 "embedded {c:?}"
             );
             assert_eq!(
-                valid_github_name(&c.to_string()),
+                GithubName::new(c.to_string()).is_ok(),
                 in_alphabet && c != '.',
                 "single {c:?}"
             );
         }
-        assert!(!valid_github_name("a\u{e9}"));
+        assert!(!GithubName::new("a\u{e9}").is_ok());
 
         for accepted in [
             "a",
@@ -768,10 +758,10 @@ mod tests {
             ".-",
             &"x".repeat(GITHUB_NAME_MAX_LEN),
         ] {
-            assert!(valid_github_name(accepted), "{accepted:?}");
+            assert!(GithubName::new(accepted).is_ok(), "{accepted:?}");
         }
         for rejected in ["", ".", "..", ".git", &"x".repeat(GITHUB_NAME_MAX_LEN + 1)] {
-            assert!(!valid_github_name(rejected), "{rejected:?}");
+            assert!(!GithubName::new(rejected).is_ok(), "{rejected:?}");
         }
     }
 }

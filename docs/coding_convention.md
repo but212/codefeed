@@ -1,6 +1,6 @@
 # Coding Conventions
 
-**Scope:** Rust rules, architecture, and coupling. Domain behavior is in [`context.md`](../context.md); security, filesystem, and network rules are in [`security_and_filtering.md`](security_and_filtering.md); verification commands are in [`CONTRIBUTING.md`](../CONTRIBUTING.md#verification-checklist).
+**Scope:** Rust rules, architecture, and coupling. Domain, security, filesystem, and network contracts are in [`context.md`](../context.md) and [`SECURITY.md`](../SECURITY.md); verification commands are in [`CONTRIBUTING.md`](../CONTRIBUTING.md#verification-checklist).
 
 **Governing Laws & Enforcement:**
 
@@ -41,14 +41,14 @@ Encapsulates all I/O and process boundaries. Drives candidate traversal, worker 
 Parse untrusted input at the boundary into valid-by-construction types (enums/newtypes over sentinels, linear typestates, closed value transitions, immutable invariant wrappers).
 
 - **`#[must_use]`:** Required on phase types (`Selector`, `CollectionResult`, `RenderedDigest`, `BoundedBuffer`, `SortedFiles`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
-- **Limit Relations:** Enforce via `const _: () = { assert!(...); };` (exception: runtime comparison against mirrored table in [`security_and_filtering.md`](security_and_filtering.md) § 8).
+- **Limit Relations:** Enforce via `const _: () = { assert!(...); };`.
 
 ### 3.4 Cohesion and Coupling
 
 A module is a direct child of `src/core/` or `src/shell/`. Precedence on conflict: purity (§ 3.1) > coupling > cohesion > size.
 
 - **Boundary-Driven Modularization:** Split modules by architectural boundary—effect/failure domain, invariant/typestate ownership, SSOT authority, or external protocol/format—rather than by feature or algorithm step. Keep shared invariants and private representations in one module; never split a module if doing so creates a cycle or forces `pub(crate)`/`pub(super)` leakage. Subdirectories (`dir/mod.rs`) are permitted only when an independent dependency or protocol axis forms a strict DAG (e.g. `policy/exclude.rs`, `github/{client,archive}.rs`, `local/walk.rs`).
-- **Coupling & Visibility:** Acyclic DAG, single rule owner ([`security_and_filtering.md`](security_and_filtering.md)), no hollow indirection (single-impl traits or pass-through wrappers in `src/core/`), and minimal visibility (`unreachable_pub`). Import from defining modules (not parent re-exports) and use `crate::` paths (no `super::super`).
+- **Coupling & Visibility:** Acyclic DAG, single rule owner ([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)), no hollow indirection (single-impl traits or pass-through wrappers in `src/core/`), and minimal visibility (`unreachable_pub`). Import from defining modules (not parent re-exports) and use `crate::` paths (no `super::super`).
 - **Single-Caller Items:** Move `pub(crate)`/`pub(super)` items with one caller file into that caller (exempt: `src/core/policy/`, same-directory helpers, `shell` -> `core` calls, `src/lib.rs` exports).
 - **Review Thresholds:** Fan-out `>5` internal modules (`src/core/`) or `>6` (`src/shell/`); file size `>400` non-test lines is a review signal only, never a reason to split across an invariant boundary.
 - **Checks:** `grep` over `src/` for direction, `super::super`, and visibility; import graph for cycles and fan-out.

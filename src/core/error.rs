@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::fmt::{Display, Formatter};
 
 /// Error text that may echo user input or a remote payload. It holds no control character (I-04):
@@ -145,35 +144,6 @@ fn sanitized_counts(entries: &[(&str, usize)]) -> Vec<(ErrorDetail, usize)> {
         .collect()
 }
 
-/// Selects up to `limit` entries with the largest counts, tie-breaking equal counts with `tie_break`.
-///
-/// Uses linear insertion into a sorted `Vec` (`O(N * limit)` worst case), assuming a small
-/// diagnostic `limit` (such as overflow error reporting) rather than large-`K` selection.
-#[must_use]
-pub(crate) fn top_largest<'a>(
-    entries: impl IntoIterator<Item = (&'a str, usize)>,
-    limit: usize,
-    tie_break: impl Fn(&str, &str) -> Ordering,
-) -> Vec<(&'a str, usize)> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    let cmp =
-        |a: (&'a str, usize), b: (&'a str, usize)| b.1.cmp(&a.1).then_with(|| tie_break(a.0, b.0));
-    let mut top: Vec<(&'a str, usize)> = Vec::with_capacity(limit);
-    for item in entries {
-        if top.len() == limit && cmp(top[limit - 1], item).is_le() {
-            continue;
-        }
-        let pos = top.partition_point(|&existing| cmp(existing, item).is_le());
-        if top.len() == limit {
-            top.pop();
-        }
-        top.insert(pos, item);
-    }
-    top
-}
-
 impl Display for DomainError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -200,7 +170,9 @@ impl Display for DomainError {
                 if !err.largest.is_empty() {
                     write!(f, "\nlargest files:")?;
                     for (path, size) in &err.largest {
-                        write!(f, "\n  - {path} ({})", FormattedSize(*size))?;
+                        write!(f, "\n  - {path} (")?;
+                        fmt_size(f, *size)?;
+                        f.write_str(")")?;
                     }
                 }
                 Ok(())
@@ -209,34 +181,31 @@ impl Display for DomainError {
     }
 }
 
-struct FormattedSize(usize);
+/// Formats `bytes` as a human-readable size (B/KiB/MiB, one decimal, exact ties rounded to even).
+fn fmt_size(f: &mut impl std::fmt::Write, bytes: usize) -> std::fmt::Result {
+    const KIB: u128 = 1024;
+    const MIB: u128 = 1024 * 1024;
 
-impl Display for FormattedSize {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        const KIB: u128 = 1024;
-        const MIB: u128 = 1024 * 1024;
-
-        let b = self.0 as u128;
-        if b < KIB {
-            return write!(f, "{b} B");
-        }
-
-        // Match the previous one-decimal formatter: round exact ties to even.
-        let tenths = |unit: u128| {
-            let (quotient, remainder) = (b * 10 / unit, b * 10 % unit);
-            quotient
-                + u128::from(
-                    remainder > unit / 2 || (remainder == unit / 2 && !quotient.is_multiple_of(2)),
-                )
-        };
-        let kib_tenths = tenths(KIB);
-        let (size, unit) = if kib_tenths >= 10 * KIB {
-            (tenths(MIB), "MiB")
-        } else {
-            (kib_tenths, "KiB")
-        };
-        write!(f, "{}.{} {unit}", size / 10, size % 10)
+    let b = bytes as u128;
+    if b < KIB {
+        return write!(f, "{b} B");
     }
+
+    // Match the previous one-decimal formatter: round exact ties to even.
+    let tenths = |unit: u128| {
+        let (quotient, remainder) = (b * 10 / unit, b * 10 % unit);
+        quotient
+            + u128::from(
+                remainder > unit / 2 || (remainder == unit / 2 && !quotient.is_multiple_of(2)),
+            )
+    };
+    let kib_tenths = tenths(KIB);
+    let (size, unit) = if kib_tenths >= 10 * KIB {
+        (tenths(MIB), "MiB")
+    } else {
+        (kib_tenths, "KiB")
+    };
+    write!(f, "{}.{} {unit}", size / 10, size % 10)
 }
 
 impl std::error::Error for DomainError {}
@@ -255,44 +224,13 @@ mod tests {
     }
 
     #[test]
-    fn top_largest_selects_and_truncates_across_boundary_sizes() {
-        type Entry<'a> = (&'a str, usize);
-        type TopCase<'a> = (&'a [Entry<'a>], usize, &'a [Entry<'a>]);
-        let less = [("a", 1), ("b", 3)];
-        let exact = [("a", 1), ("b", 3), ("c", 2)];
-        let more = [("a", 1), ("b", 5), ("c", 2), ("d", 5), ("e", 3)];
-        let tie_evict = [("m", 5), ("z", 5), ("a", 5), ("c", 5), ("b", 5)];
-        let cases: [TopCase<'_>; 7] = [
-            (&[], 0, &[]),
-            (&more, 0, &[]),
-            (&[], 3, &[]),
-            (&less, 3, &[("b", 3), ("a", 1)]),
-            (&exact, 3, &[("b", 3), ("c", 2), ("a", 1)]),
-            (&more, 3, &[("b", 5), ("d", 5), ("e", 3)]),
-            (&tie_evict, 2, &[("a", 5), ("b", 5)]),
-        ];
-        for (entries, limit, expected) in cases {
-            let got = top_largest(entries.iter().copied(), limit, str::cmp);
-            assert_eq!(got, expected, "limit={limit}");
-        }
-    }
-
-    #[test]
-    fn top_largest_uses_caller_tie_break() {
-        let entries = [("src/", 4), ("src-test/", 4)];
-        let by_component = |a: &str, b: &str| a.split('/').cmp(b.split('/'));
-
-        // Byte order puts '-' (0x2D) before '/' (0x2F); component order has "src" < "src-test".
-        let by_byte = top_largest(entries, 2, str::cmp);
-        assert_eq!(by_byte, [("src-test/", 4), ("src/", 4)]);
-        let by_comp = top_largest(entries, 2, by_component);
-        assert_eq!(by_comp, [("src/", 4), ("src-test/", 4)]);
-        assert_eq!(top_largest(entries, 1, str::cmp), [("src-test/", 4)]);
-        assert_eq!(top_largest(entries, 1, by_component), [("src/", 4)]);
-    }
-
-    #[test]
     fn format_size_boundary_cases() {
+        fn formatted_size(bytes: usize) -> String {
+            let mut out = String::new();
+            fmt_size(&mut out, bytes).expect("format into String");
+            out
+        }
+
         let cases = [
             (0, "0 B"),
             (1023, "1023 B"),
@@ -310,13 +248,9 @@ mod tests {
         ];
 
         for (bytes, expected) in cases {
-            assert_eq!(
-                FormattedSize(bytes).to_string(),
-                expected,
-                "failed for {bytes} bytes"
-            );
+            assert_eq!(formatted_size(bytes), expected, "failed for {bytes} bytes");
         }
-        assert!(FormattedSize(usize::MAX).to_string().ends_with(" MiB"));
+        assert!(formatted_size(usize::MAX).ends_with(" MiB"));
     }
 
     #[test]

@@ -59,12 +59,14 @@ fn io_error_at(path: &Path, err: &io::Error) -> IngestError {
     sanitized_io_error(err.kind(), format!("{}: {err}", path.display()))
 }
 
+/// Writes one line to a stream. A closed stream is not an error, so the failure is dropped.
+pub(super) fn write_line(mut out: impl io::Write, line: impl Display) {
+    let _ = writeln!(out, "{line}");
+}
+
 /// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
-fn write_stderr_line(line: impl std::fmt::Display) {
-    use std::io::Write as _;
-    let stderr = std::io::stderr();
-    let mut lock = stderr.lock();
-    let _ = writeln!(lock, "{line}");
+fn write_stderr_line(line: impl Display) {
+    write_line(std::io::stderr().lock(), line);
 }
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).

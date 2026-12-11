@@ -48,7 +48,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 - `-o`, `--output <PATH|->`: 출력 대상 (기본값: `digest.txt`; `-`는 stdout으로 스트리밍).
 - `-r`, `--ref <BRANCH|TAG|COMMIT>`: GitHub 리비전 (기본값: 기본 브랜치). 빈 문자열, 공백 전용, `.`, `..`은 거부됩니다.
 - `-f`, `--format <text|xml>`: 다이제스트 포맷 (기본값: `text`).
-- `-x`, `--exclude <PATTERN>`: 소스 루트 기준 `.gitignore` 형식 패턴과 일치하는 경로를 제외합니다(반복 지정 가능, 지정 순서대로 적용; 유효하지 않거나 빈 패턴은 사용법 오류; 문법: [`security_and_filtering.md`](security_and_filtering.md) 3.6절).
+- `-x`, `--exclude <PATTERN>`: 소스 루트 기준 `.gitignore` 형식 패턴과 일치하는 경로를 제외합니다(반복 지정 가능, 지정 순서대로 적용; 유효하지 않거나 빈 패턴은 사용법 오류; 문법: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: 사용법을 출력하고 `0`으로 종료합니다.
 - `-V`, `--version`: `codefeed <version>`을 출력하고 `0`으로 종료합니다.
 - `--`: 이후 인수를 위치 인수로 처리합니다.
@@ -69,43 +69,42 @@ codefeed -- -my-directory
 ## 출력
 
 - **버퍼링 후 일괄 전달**: 수집과 렌더링이 메모리에서 완료된 뒤에만 출력하며, 실패 시 다이제스트를 생성하지 않습니다.
-  - **파일** (`-o <PATH>`): Unix 권한을 보존하는 원자적(atomic) 교체(상위 디렉터리 동기화 실패 시 중단 없이 경고; [security 5절](security_and_filtering.md#5-local-filesystem-safety)). stdout에 `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)`를 출력합니다(`<PATH>`는 입력값 그대로).
+  - **파일** (`-o <PATH>`): Unix 권한을 보존하는 원자적(atomic) 교체(상위 디렉터리 동기화 실패 시 중단 없이 경고; [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)). stdout에 `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)`를 출력합니다(`<PATH>`는 입력값 그대로).
   - **스트림** (`-o -`): 다이제스트는 stdout, 요약은 stderr로 출력합니다(전송 중 쓰기 실패 시 부분 스트림이 남을 수 있음).
 - **헤더**: 로컬 소스는 `Repository: <디렉터리 이름>`, GitHub 소스는 `Repository: https://github.com/{owner}/{repo}`.
-- **포맷**: `text`는 헤더와 경로만 이스케이프하고 UTF-8 파일 본문을 원문 그대로 출력합니다(ANSI 유지). `xml`은 `<repository>`, `<directory_structure>`, `<files>` 구조에 XML 1.0 전체 이스케이프를 적용합니다([security 7절](security_and_filtering.md#7-output-sanitization)).
-- **토큰 수**: 휴리스틱 추정치(`floor(ASCII 바이트 / 비율)`([security 8절](security_and_filtering.md#8-limit-values)) + 비-ASCII 문자당 1토큰; 비어 있지 않은 다이제스트는 최소 1, 빈 다이제스트는 0)이며 엄밀한 토크나이저 카운트가 아닙니다.
+- **포맷**: `text`는 헤더와 경로만 이스케이프하고 UTF-8 파일 본문을 원문 그대로 출력합니다(ANSI 유지). `xml`은 `<repository>`, `<directory_structure>`, `<files>` 구조에 XML 1.0 전체 이스케이프를 적용합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
+- **토큰 수**: 휴리스틱 추정치(`floor(ASCII 바이트 / 비율)`([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)) + 비-ASCII 문자당 1토큰; 비어 있지 않은 다이제스트는 최소 1, 빈 다이제스트는 0)이며 엄밀한 토크나이저 카운트가 아닙니다.
 - **종료 코드**: 성공, 도움말, 버전 출력, 또는 broken stdout pipe 시 `0`; 사용법 또는 수집 오류 시 `1`.
 
 ## 포함 및 제외 규칙
 
-모든 항목은 상호 배타적인 세 가지 결과 중 하나로 분류됩니다([`security_and_filtering.md`](security_and_filtering.md) 2–4절):
+모든 항목은 상호 배타적인 세 가지 결과 중 하나로 분류됩니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)):
 
-- **제외(Excluded)** (경고 없이 생략, skipped 미집계, 내용 미읽기): 비정규 항목(심볼릭 링크 등)과 경로·이름 기반 제외 규칙 — 숨김 세그먼트(`.` 접두사, 소스 루트 제외), 의존성 잠금 파일(3.2절), 민감한 인증 정보·키 파일명(3.3절), 저장소 내 `.gitignore`(로컬 전용, 3.5절), `--exclude`(3.6절). 필터링은 파일 내용을 검사하지 않으므로 평범한 이름의 파일에 든 비밀은 `.gitignore` 또는 `--exclude`로 제외하십시오(1.2절).
+- **제외(Excluded)** (경고 없이 생략, skipped 미집계, 내용 미읽기): 비정규 항목(심볼릭 링크 등)과 경로·이름 기반 제외 규칙 — 숨김 세그먼트(`.` 접두사, 소스 루트 제외), 의존성 잠금 파일 및 민감한 인증 정보·키 파일명([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)), 저장소 내 `.gitignore`(로컬 전용), `--exclude`. 필터링은 파일 내용을 검사하지 않으므로 평범한 이름의 파일에 든 비밀은 `.gitignore` 또는 `--exclude`로 제외하십시오([`SECURITY.md`](../SECURITY.md#non-goals)).
 - **건너뜀(Skipped)** (요약에 집계): 항목별 검사에 실패한 정규 파일 — `MAX_FILE_SIZE` 또는 `MAX_PATH_BYTES` 초과, 비-UTF-8 경로, 바이너리(NUL) 또는 유효하지 않은 UTF-8 본문, 읽기 불가·잠금 파일.
 - **포함(Included)**: 나머지 모든 유효한 UTF-8 정규 파일.
 
 ## 제한값
 
-수치와 적용 세부사항: [`security_and_filtering.md`](security_and_filtering.md#8-limit-values) 8절. 타임아웃 및 재시도: 6.5–6.6절.
+수치와 적용 세부사항: [`src/core/policy/mod.rs`](../src/core/policy/mod.rs). 타임아웃 및 재시도: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **항목별 한도는 건너뜀** (요약에 집계): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
 - **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(빈 로컬 디렉터리 포함), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `ARCHIVE_MAX_HEADER_BYTES`(제외 대상 항목에도 적용), `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
-- **제어 파일 예외**: 안전하지 않거나 읽을 수 없거나 `MAX_FILE_SIZE`를 초과하는 `.gitignore` 파일은 건너뛰지 않고 실행을 중단합니다(3.5절).
+- **제어 파일 예외**: 안전하지 않거나 읽을 수 없거나 `MAX_FILE_SIZE`를 초과하는 `.gitignore` 파일은 건너뛰지 않고 실행을 중단합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## GitHub 접근 및 신뢰
 
 - **인증**: 공개 저장소는 인증이 필요하지 않습니다. 비공개 저장소 접근 또는 속도 제한 상향 시 `GITHUB_TOKEN`을 우선 확인하고, 없거나 빈 값·공백 전용이면 `GH_TOKEN`으로 폴백합니다.
-- **엄격한 출처 및 TLS**: 토큰은 `https://api.github.com`에만 `Authorization: Bearer <token>`으로 전송되며 리다이렉트 대상으로는 전송되지 않습니다. GitHub TLS는 내장된 Mozilla 루트 인증서만 신뢰하며 OS 저장소나 프록시 CA는 거부됩니다([security 6절](security_and_filtering.md#6-github-network-safety)).
+- **엄격한 출처 및 TLS**: 토큰은 `https://api.github.com`에만 `Authorization: Bearer <token>`으로 전송되며 리다이렉트 대상으로는 전송되지 않습니다. GitHub TLS는 내장된 Mozilla 루트 인증서만 신뢰하며 OS 저장소나 프록시 CA는 거부됩니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## 문서
 
 | 문서 | 대상 독자 | 내용 |
 | :--- | :--- | :--- |
-| [`context.md`](../context.md) | 유지보수자 | 도메인 용어, 불변식, 모듈 경계 |
-| [`security_and_filtering.md`](security_and_filtering.md) | 보안 검토자 | 위협 모델, 제외 규칙, 제한값, 파일시스템/네트워크 안전성 |
+| [`context.md`](../context.md) | 유지보수자 | 도메인 용어, 불변식, 파이프라인 계약, 모듈 경계 |
 | [`coding_convention.md`](coding_convention.md) | 기여자 | Rust 컨벤션, 함수형 코어 경계, 오류, 문서화, 테스트 |
 | [`CONTRIBUTING.ko.md`](CONTRIBUTING.ko.md) | 기여자 | 개발 환경 설정, 기여 절차, 필수 검증 체크리스트 |
-| [`SECURITY.md`](../SECURITY.md) | 보안 제보자 | 지원 버전, 비공개 취약점 제보 |
+| [`SECURITY.md`](../SECURITY.md) | 보안 검토자·제보자 | 위협 모델, 비목표, 지원 버전, 비공개 취약점 제보 |
 | [`AGENTS.md`](../AGENTS.md) | 코딩 에이전트 | 필수 지침, 문서 수정 라우팅 |
 | [`README.md`](../README.md) | 영문 독자 | 원본 문서; 번역 충돌 시 원본 우선 |
 | [`CHANGELOG.md`](../CHANGELOG.md) | 사용자 / 라이브러리 소비자 | 릴리스 내역 및 변경 사항 |

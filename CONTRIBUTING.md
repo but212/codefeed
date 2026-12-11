@@ -28,8 +28,7 @@ Iterate with narrow targets (`cargo test --locked <name>`). Regressions and cont
 | Document | Scope |
 | :--- | :--- |
 | [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | Collaboration, technical debate, and moderation |
-| [`SECURITY.md`](SECURITY.md) | Supported versions and private vulnerability reporting |
-| [`context.md`](context.md) | Domain terms, invariants, and module boundaries |
+| [`SECURITY.md`](SECURITY.md) | Threat model, non-goals, supported versions, and private vulnerability reporting |
+| [`context.md`](context.md) | Domain terms, invariants, pipeline contracts, and module boundaries |
 | [`docs/coding_convention.md`](docs/coding_convention.md) | Rust conventions, functional-core boundary, errors, docs, and tests |
-| [`docs/security_and_filtering.md`](docs/security_and_filtering.md) | Threat model, exclusion rules, limits mirror, and filesystem/network safety |
 | [`CHANGELOG.md`](CHANGELOG.md) | Qualifying changes recorded under `## [Unreleased]` |

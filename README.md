@@ -46,7 +46,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 - `-o`, `--output <PATH|->`: Destination (default: `digest.txt`; `-` streams to stdout).
 - `-r`, `--ref <BRANCH|TAG|COMMIT>`: GitHub revision (default: default branch). Rejects empty, whitespace-only, `.`, and `..`.
 - `-f`, `--format <text|xml>`: Digest format (default: `text`).
-- `-x`, `--exclude <PATTERN>`: Drop paths matching a `.gitignore`-style pattern relative to source root (repeatable, applied in order; invalid or empty patterns are usage errors; syntax: [`docs/security_and_filtering.md`](docs/security_and_filtering.md) § 3.6).
+- `-x`, `--exclude <PATTERN>`: Drop paths matching a `.gitignore`-style pattern relative to source root (repeatable, applied in order; invalid or empty patterns are usage errors; syntax: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: Print usage and exit `0`.
 - `-V`, `--version`: Print `codefeed <version>` and exit `0`.
 - `--`: Treat subsequent arguments as positionals.
@@ -67,43 +67,42 @@ codefeed -- -my-directory
 ## Output
 
 - **Buffered delivery**: Collection and rendering finish in memory before anything is emitted; failures produce no digest.
-  - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [security § 5](docs/security_and_filtering.md#5-local-filesystem-safety)). Prints `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)` to stdout (`<PATH>` as given).
+  - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)` to stdout (`<PATH>` as given).
   - **Stream** (`-o -`): Digest to stdout, summary to stderr (a downstream write failure can leave a partial stream).
 - **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources.
-- **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with full XML 1.0 escaping ([security § 7](docs/security_and_filtering.md#7-output-sanitization)).
-- **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [security § 8](docs/security_and_filtering.md#8-limit-values) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
+- **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with full XML 1.0 escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
+- **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [`src/core/policy/mod.rs`](src/core/policy/mod.rs) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
 - **Exit status**: `0` on success, help, version, or broken stdout pipe; `1` on usage or ingest error.
 
 ## What Is Included
 
-Every entry falls into one of three disjoint outcomes ([`docs/security_and_filtering.md`](docs/security_and_filtering.md) § 2–4):
+Every entry falls into one of three disjoint outcomes ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)):
 
-- **Excluded** (dropped silently, omitted from skipped counts, never read): Non-regular entries (symlinks, etc.) and path/name-only exclusions — hidden segments (`.`-prefixed, excluding source root), dependency lockfiles (§ 3.2), sensitive credential/key names (§ 3.3), in-tree `.gitignore` (local only, § 3.5), and `--exclude` (§ 3.6). Filtering never inspects file contents; keep secrets in ordinary-named files out via `.gitignore` or `--exclude` (§ 1.2).
+- **Excluded** (dropped silently, omitted from skipped counts, never read): Non-regular entries (symlinks, etc.) and path/name-only exclusions — hidden segments (`.`-prefixed, excluding source root), dependency lockfiles and sensitive credential/key names ([`src/core/policy/mod.rs`](src/core/policy/mod.rs)), in-tree `.gitignore` (local only), and `--exclude`. Filtering never inspects file contents; keep secrets in ordinary-named files out via `.gitignore` or `--exclude` ([`SECURITY.md`](SECURITY.md#non-goals)).
 - **Skipped** (counted in summary): Regular files failing per-entry checks — exceeding `MAX_FILE_SIZE` or `MAX_PATH_BYTES`, non-UTF-8 paths, binary (NUL) or invalid UTF-8 contents, or unreadable/locked files.
 - **Included**: All remaining valid UTF-8 regular files.
 
 ## Limits
 
-Values and enforcement: [`docs/security_and_filtering.md`](docs/security_and_filtering.md#8-limit-values) § 8. Timeouts and retries: § 6.5–6.6.
+Values and enforcement: [`src/core/policy/mod.rs`](src/core/policy/mod.rs). Timeouts and retries: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **Per-entry limits skip** (counted in summary): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
 - **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (including empty local directories), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `ARCHIVE_MAX_HEADER_BYTES` (even for entries that would be excluded), and `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
-- **Control-file exception**: Unsafe, unreadable, or oversized (`> MAX_FILE_SIZE`) `.gitignore` files abort the run rather than skipping (§ 3.5).
+- **Control-file exception**: Unsafe, unreadable, or oversized (`> MAX_FILE_SIZE`) `.gitignore` files abort the run rather than skipping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## GitHub Access & Trust
 
 - **Authentication**: Public repositories require no credentials. Private access or higher rate limits read `GITHUB_TOKEN` first, falling back to `GH_TOKEN` when unset, empty, or whitespace-only.
-- **Strict origin & TLS**: Tokens are sent as `Authorization: Bearer <token>` exclusively to `https://api.github.com` (never on redirects). GitHub TLS validates strictly against bundled Mozilla root certificates; OS stores and proxy CAs are rejected ([security § 6](docs/security_and_filtering.md#6-github-network-safety)).
+- **Strict origin & TLS**: Tokens are sent as `Authorization: Bearer <token>` exclusively to `https://api.github.com` (never on redirects). GitHub TLS validates strictly against bundled Mozilla root certificates; OS stores and proxy CAs are rejected ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## Documentation
 
 | Document | Target | Contents |
 | :--- | :--- | :--- |
-| [`context.md`](context.md) | Maintainers | Domain terms, invariants, module boundaries |
-| [`docs/security_and_filtering.md`](docs/security_and_filtering.md) | Security reviewers | Threat model, exclusion rules, limit values, filesystem and network safety |
+| [`context.md`](context.md) | Maintainers | Domain terms, invariants, pipeline contracts, module boundaries |
 | [`docs/coding_convention.md`](docs/coding_convention.md) | Contributors | Rust conventions, functional core boundary, errors, docs, tests |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributors | Setup, contribution workflow, verification checklist |
-| [`SECURITY.md`](SECURITY.md) | Security reporters | Supported versions, private vulnerability reporting |
+| [`SECURITY.md`](SECURITY.md) | Security reviewers & reporters | Threat model, non-goals, supported versions, private vulnerability reporting |
 | [`AGENTS.md`](AGENTS.md) | Coding agents | Mandatory instructions, change routing |
 | [`docs/README.ko.md`](docs/README.ko.md) | Korean readers | Translation of this file; this file wins on conflict |
 | [`CHANGELOG.md`](CHANGELOG.md) | Users / Consumers | Release history and breaking changes |

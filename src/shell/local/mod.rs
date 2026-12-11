@@ -207,7 +207,19 @@ fn read_candidate(entry_path: &Path) -> WorkerReply {
     if capacity > MAX_FILE_SIZE_USIZE {
         return Ok(ReadOutcome::Skipped);
     }
-    Ok(read_bounded(entry_path, capacity)?.map_or(ReadOutcome::Skipped, ReadOutcome::Bytes))
+
+    // Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets the selector detect overflow.
+    let file = match fs::File::open(entry_path) {
+        Ok(f) => f,
+        Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
+        Err(err) => return Err(io_error_at(entry_path, &err)),
+    };
+    let mut buf = Vec::with_capacity(capacity);
+    match file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf) {
+        Ok(_) => Ok(ReadOutcome::Bytes(buf)),
+        Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
+        Err(err) => Err(io_error_at(entry_path, &err)),
+    }
 }
 
 /// Errors that make one file unavailable without invalidating the walk. Applied at metadata, open,
@@ -223,23 +235,6 @@ fn is_unavailable_file(err: &io::Error) -> bool {
             err.raw_os_error(),
             Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
         ))
-}
-
-/// Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets the selector detect overflow.
-/// Returns `Ok(None)` when the file is unavailable at open or read (`is_unavailable_file`).
-/// `capacity` is the initial buffer capacity hint from metadata.
-fn read_bounded(path: &Path, capacity: usize) -> Result<Option<Vec<u8>>, IngestError> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if is_unavailable_file(&err) => return Ok(None),
-        Err(err) => return Err(io_error_at(path, &err)),
-    };
-    let mut buf = Vec::with_capacity(capacity);
-    match file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf) {
-        Ok(_) => Ok(Some(buf)),
-        Err(err) if is_unavailable_file(&err) => Ok(None),
-        Err(err) => Err(io_error_at(path, &err)),
-    }
 }
 
 #[cfg(test)]
@@ -813,8 +808,8 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_caps_and_reports_unavailable() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("read_bounded")?;
+    fn read_candidate_caps_and_reports_unavailable() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("read_candidate_caps")?;
         let exact = root.join("exact.txt");
         let over = root.join("over.txt");
         let kib = root.join("kib.txt");
@@ -824,30 +819,18 @@ mod tests {
         fs::write(&over, vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
         fs::write(&kib, &kib_payload)?;
 
-        let cases = [
-            (
-                &exact,
-                MAX_FILE_SIZE_USIZE,
-                Some(MAX_FILE_SIZE_USIZE),
-                "exact limit",
-            ),
-            (
-                &over,
-                MAX_FILE_SIZE_USIZE + 1,
-                Some(MAX_FILE_SIZE_USIZE + 1),
-                "one byte over",
-            ),
-            (&kib, kib_payload.len(), Some(kib_payload.len()), "64 KiB"),
-            (&missing, 0, None, "unlinked before open"),
-        ];
-        for (path, capacity, expected_len, label) in cases {
-            let read = read_bounded(path, capacity)?;
-            assert_eq!(read.as_ref().map(Vec::len), expected_len, "{label}");
-        }
-        assert_eq!(
-            read_bounded(&kib, kib_payload.len())?.as_deref(),
-            Some(kib_payload.as_slice())
-        );
+        // Exact-limit file is read in full; one byte over the limit is skipped at metadata.
+        assert!(matches!(
+            read_candidate(&exact)?,
+            ReadOutcome::Bytes(bytes) if bytes.len() == MAX_FILE_SIZE_USIZE
+        ));
+        assert!(matches!(read_candidate(&over)?, ReadOutcome::Skipped));
+        assert!(matches!(
+            read_candidate(&kib)?,
+            ReadOutcome::Bytes(bytes) if bytes == kib_payload
+        ));
+        // Unlinked after discovery is unavailable, not an abort.
+        assert!(matches!(read_candidate(&missing)?, ReadOutcome::Skipped));
         Ok(())
     }
 

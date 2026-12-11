@@ -6,7 +6,7 @@ use std::iter::once;
 
 use memchr::memchr;
 
-use crate::core::error::{DomainError, top_largest};
+use crate::core::error::DomainError;
 use crate::core::path::{NormalizedPath, UnstorablePath, budget_dir_from_bytes};
 use crate::core::policy::{
     MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
@@ -93,7 +93,7 @@ impl SortedFiles {
 
     #[must_use]
     pub(crate) fn path_at(&self, index: usize) -> &str {
-        self.0.path_at(index)
+        self.0.spans[index].path(&self.0.path_arena)
     }
 
     #[must_use]
@@ -107,7 +107,7 @@ impl SortedFiles {
 
     #[must_use]
     pub(crate) fn output_too_large_error(&self) -> DomainError {
-        self.0.output_too_large_error()
+        DomainError::output_too_large(MAX_OUTPUT_SIZE, &largest_files(self.0.iter()))
     }
 }
 
@@ -158,11 +158,6 @@ impl FileStorage {
     }
 
     #[must_use]
-    fn path_at(&self, index: usize) -> &str {
-        self.spans[index].path(&self.path_arena)
-    }
-
-    #[must_use]
     const fn total_bytes(&self) -> usize {
         self.path_arena.len() + self.content_arena.len()
     }
@@ -202,11 +197,6 @@ impl FileStorage {
             content: span.content(&self.content_arena),
         })
     }
-
-    #[must_use]
-    fn output_too_large_error(&self) -> DomainError {
-        DomainError::output_too_large(MAX_OUTPUT_SIZE, &largest_files(self.iter()))
-    }
 }
 
 fn arena_u32(value: usize) -> u32 {
@@ -228,6 +218,35 @@ impl<'a> FromIterator<FileRecord<'a>> for FileStorage {
 #[must_use]
 fn cmp_path(a: &str, b: &str) -> Ordering {
     a.split('/').cmp(b.split('/'))
+}
+
+/// Selects up to `limit` entries with the largest counts, tie-breaking equal counts with `tie_break`.
+///
+/// Uses linear insertion into a sorted `Vec` (`O(N * limit)` worst case), assuming a small
+/// diagnostic `limit` (such as overflow error reporting) rather than large-`K` selection.
+#[must_use]
+fn top_largest<'a>(
+    entries: impl IntoIterator<Item = (&'a str, usize)>,
+    limit: usize,
+    tie_break: impl Fn(&str, &str) -> Ordering,
+) -> Vec<(&'a str, usize)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let cmp =
+        |a: (&'a str, usize), b: (&'a str, usize)| b.1.cmp(&a.1).then_with(|| tie_break(a.0, b.0));
+    let mut top: Vec<(&'a str, usize)> = Vec::with_capacity(limit);
+    for item in entries {
+        if top.len() == limit && cmp(top[limit - 1], item).is_le() {
+            continue;
+        }
+        let pos = top.partition_point(|&existing| cmp(existing, item).is_le());
+        if top.len() == limit {
+            top.pop();
+        }
+        top.insert(pos, item);
+    }
+    top
 }
 
 /// Diagnostic ranking for digest size: selects up to `OVERFLOW_LARGEST_FILES` largest files.
@@ -838,6 +857,58 @@ mod tests {
 
     fn sorted_from(paths: &[&str]) -> Result<SortedFiles, DomainError> {
         SortedFiles::from_file_records(paths.iter().map(|&path| FileRecord { path, content: "x" }))
+    }
+
+    #[test]
+    fn top_largest_selects_and_truncates_across_boundary_sizes() {
+        type Entry<'a> = (&'a str, usize);
+        type TopCase<'a> = (&'a [Entry<'a>], usize, &'a [Entry<'a>]);
+        let less = [("a", 1), ("b", 3)];
+        let exact = [("a", 1), ("b", 3), ("c", 2)];
+        let more = [("a", 1), ("b", 5), ("c", 2), ("d", 5), ("e", 3)];
+        let tie_evict = [("m", 5), ("z", 5), ("a", 5), ("c", 5), ("b", 5)];
+        let cases: [TopCase<'_>; 7] = [
+            (&[], 0, &[]),
+            (&more, 0, &[]),
+            (&[], 3, &[]),
+            (&less, 3, &[("b", 3), ("a", 1)]),
+            (&exact, 3, &[("b", 3), ("c", 2), ("a", 1)]),
+            (&more, 3, &[("b", 5), ("d", 5), ("e", 3)]),
+            (&tie_evict, 2, &[("a", 5), ("b", 5)]),
+        ];
+        for (entries, limit, expected) in cases {
+            let got = top_largest(entries.iter().copied(), limit, str::cmp);
+            assert_eq!(got, expected, "limit={limit}");
+        }
+    }
+
+    #[test]
+    fn top_largest_uses_caller_tie_break() {
+        let entries = [("src/", 4), ("src-test/", 4)];
+        let by_component = |a: &str, b: &str| a.split('/').cmp(b.split('/'));
+
+        // Byte order puts '-' (0x2D) before '/' (0x2F); component order has "src" < "src-test".
+        let by_byte = top_largest(entries, 2, str::cmp);
+        assert_eq!(by_byte, [("src-test/", 4), ("src/", 4)]);
+        let by_comp = top_largest(entries, 2, by_component);
+        assert_eq!(by_comp, [("src/", 4), ("src-test/", 4)]);
+        assert_eq!(top_largest(entries, 1, str::cmp), [("src-test/", 4)]);
+        assert_eq!(top_largest(entries, 1, by_component), [("src/", 4)]);
+    }
+
+    #[test]
+    fn sorted_files_path_at_and_output_too_large_error() -> Result<(), DomainError> {
+        let files = sorted_from(&["z/file.rs", "a/file.rs", "m/file.rs"])?;
+        assert_eq!(files.path_at(0), "a/file.rs");
+        assert_eq!(files.path_at(1), "m/file.rs");
+        assert_eq!(files.path_at(2), "z/file.rs");
+
+        let err = files.output_too_large_error();
+        assert!(matches!(
+            &err,
+            DomainError::OutputTooLarge(details) if details.limit == MAX_OUTPUT_SIZE
+        ));
+        Ok(())
     }
 
     #[test]

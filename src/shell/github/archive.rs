@@ -175,13 +175,6 @@ impl StreamMeter {
         }
     }
 
-    const fn active_total(&self) -> Result<u64, Overrun> {
-        match self.active() {
-            Ok((_, total)) => Ok(total),
-            Err(overrun) => Err(overrun),
-        }
-    }
-
     /// Maps a failure while streaming the archive to a run error. A limit overrun is a policy violation
     /// (for a header, the entry's path is never parsed, so it cannot be counted as skipped). Any other
     /// `io::Error` here comes from the network body, gzip, or tar decoding, so it never surfaces as a
@@ -249,7 +242,10 @@ impl<R: Read> Read for Metered<'_, R> {
 /// them without reading the underlying stream. Sparse entries are never read before this call.
 fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Result<(), IngestError> {
     let sparse = entry.header().entry_type() == EntryType::GNUSparse;
-    let before = meter.active_total().map_err(Overrun::into_error)?;
+    let before = meter
+        .active()
+        .map(|(_, total)| total)
+        .map_err(Overrun::into_error)?;
     if sparse && entry.size() > ARCHIVE_MAX_DECOMPRESSED_BYTES - before {
         return Err(meter.fail(Overrun::Decompressed).into_error());
     }
@@ -257,7 +253,11 @@ fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Resul
         io::copy(entry, &mut io::sink()).map_err(|err: io::Error| meter.stream_error(&err))?;
     if sparse {
         // Physical data was already charged by Metered; charge only the synthesized holes.
-        let physical = meter.active_total().map_err(Overrun::into_error)? - before;
+        let physical = meter
+            .active()
+            .map(|(_, total)| total)
+            .map_err(Overrun::into_error)?
+            - before;
         meter
             .record(drained - physical)
             .map_err(Overrun::into_error)?;
@@ -606,7 +606,8 @@ mod tests {
                     total,
                 });
             }
-            drain_entry(&mut entry, &meter).map(|()| meter.active_total().unwrap())
+            drain_entry(&mut entry, &meter)
+                .map(|()| meter.active().map(|(_, total)| total).unwrap())
         };
 
         assert_eq!(run(None).unwrap(), 512 + hole + 1);

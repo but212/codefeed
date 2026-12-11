@@ -147,32 +147,31 @@ pub(crate) fn api_error(
     }
 }
 
-/// Cause of a transient GitHub request retry formatted by [`retry_warning`].
-#[derive(Clone, Copy)]
-pub(crate) enum RetryReason<'a> {
-    HttpStatus(u16),
-    Transport(&'a str),
-}
-
-/// Warning printed before retrying a transient GitHub failure.
+/// Warning printed before retrying a transient GitHub HTTP failure.
 #[must_use]
-pub(crate) fn retry_warning(
-    reason: RetryReason<'_>,
+pub(crate) fn retry_warning_http(
+    status: u16,
     attempt: usize,
     url: &str,
     delay: Duration,
 ) -> String {
-    match reason {
-        RetryReason::HttpStatus(status) => format!(
-            "warning: GitHub HTTP status {status} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
-        ),
-        RetryReason::Transport(error_text) => {
-            let err = ErrorDetail::new(error_text);
-            format!(
-                "warning: GitHub transport error: {err} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
-            )
-        }
-    }
+    format!(
+        "warning: GitHub HTTP status {status} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+    )
+}
+
+/// Warning printed before retrying a transient GitHub transport failure.
+#[must_use]
+pub(crate) fn retry_warning_transport(
+    error_text: &str,
+    attempt: usize,
+    url: &str,
+    delay: Duration,
+) -> String {
+    let err = ErrorDetail::new(error_text);
+    format!(
+        "warning: GitHub transport error: {err} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+    )
 }
 
 /// Returns `true` if HTTP status code is transient/retryable (HTTP 429, 5xx, or rate-limited 403).
@@ -585,23 +584,13 @@ mod tests {
     fn retry_messages_match_attempt_delay_and_transport_text() {
         let url = "https://api.github.com/repos/o/r/tarball";
         assert_eq!(
-            retry_warning(
-                RetryReason::HttpStatus(503),
-                1,
-                url,
-                Duration::from_millis(250)
-            ),
+            retry_warning_http(503, 1, url, Duration::from_millis(250)),
             format!(
                 "warning: GitHub HTTP status 503 on attempt 1/{MAX_ATTEMPTS} for {url}; retrying in 250ms"
             )
         );
         assert_eq!(
-            retry_warning(
-                RetryReason::Transport("connection\treset\nby peer"),
-                2,
-                url,
-                Duration::from_secs(1)
-            ),
+            retry_warning_transport("connection\treset\nby peer", 2, url, Duration::from_secs(1)),
             format!(
                 "warning: GitHub transport error: connection reset by peer on attempt 2/{MAX_ATTEMPTS} for {url}; retrying in 1s"
             )

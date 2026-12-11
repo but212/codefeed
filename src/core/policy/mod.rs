@@ -106,9 +106,9 @@ pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 /// Bytes of a non-success GitHub API response body kept for the error message.
 pub(crate) const GITHUB_ERROR_BODY_BYTES: u64 = 4 * 1024;
 /// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
-/// sender, which bounds the file bodies held at once to this value plus two (security §5, §8).
+/// sender, which bounds the file bodies held at once to this value plus two.
 pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;
-/// Maximum local read workers. Fewer available cores use fewer workers (security §8).
+/// Maximum local read workers. Fewer available cores use fewer workers.
 pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
 
 /// Maximum duration in seconds allowed for whole-archive Tarball transfer.
@@ -163,61 +163,6 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    const SPEC: &str = include_str!("../../../docs/security_and_filtering.md");
-
-    /// Text between two headings of the specification.
-    fn section(from: &str, to: &str) -> &'static str {
-        let rest = &SPEC[SPEC.find(from).expect("heading exists")..];
-        &rest[..rest.find(to).expect("next heading exists")]
-    }
-
-    /// The code spans of `text`, sorted.
-    fn code_spans(text: &str) -> Vec<&str> {
-        let mut spans: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
-        spans.sort_unstable();
-        spans
-    }
-
-    /// The code spans of the list that follows `label` on its bullet, up to the first `. Matches`.
-    fn bullet_list(section: &'static str, label: &str) -> Vec<&'static str> {
-        let line = section
-            .lines()
-            .find(|line| line.starts_with(label))
-            .expect("bullet exists");
-        let list = line.split_once(":** ").expect("bullet has a list").1;
-        code_spans(list.split(". Matches").next().expect("split yields a part"))
-    }
-
-    fn sorted(list: &[&'static str]) -> Vec<&'static str> {
-        let mut list = list.to_vec();
-        list.sort_unstable();
-        list
-    }
-
-    #[test]
-    fn lists_match_security_specification() {
-        let mut noise: Vec<&str> = section("### 3.2", "### 3.3")
-            .lines()
-            .filter(|line| line.starts_with("| `"))
-            .flat_map(code_spans)
-            .collect();
-        noise.sort_unstable();
-        assert_eq!(noise, sorted(NOISE), "§ 3.2 noise lockfiles");
-
-        let sensitive = section("### 3.3", "### 3.4");
-        assert_eq!(
-            bullet_list(sensitive, "- **Prefixes"),
-            sorted(SENSITIVE_PREFIXES),
-            "§ 3.3 prefixes"
-        );
-        assert_eq!(
-            bullet_list(sensitive, "- **Extensions"),
-            sorted(SENSITIVE_EXTENSIONS),
-            "§ 3.3 extensions"
-        );
-    }
 
     #[test]
     fn is_ignored_filename_applies_each_rule() {
@@ -274,151 +219,5 @@ mod tests {
         assert!(!is_hidden_segment(b"src"));
         assert!(!is_hidden_segment(b""));
         assert!(!is_hidden_segment(b"file.txt"));
-    }
-
-    fn format_with_commas(mut n: u64) -> String {
-        if n == 0 {
-            return "0".to_string();
-        }
-        let mut parts = Vec::new();
-        while n > 0 {
-            let rem = n % 1000;
-            n /= 1000;
-            if n > 0 {
-                parts.push(format!("{rem:03}"));
-            } else {
-                parts.push(format!("{rem}"));
-            }
-        }
-        parts.reverse();
-        parts.join(",")
-    }
-
-    fn parse_limits_table(spec: &str) -> HashMap<&str, &str> {
-        let sec8_start = spec
-            .split("## 8. Limit Values")
-            .nth(1)
-            .expect("security_and_filtering.md must contain '## 8. Limit Values'");
-        let sec8_body = sec8_start.split("\n## ").next().unwrap_or(sec8_start);
-
-        let mut table = HashMap::new();
-        for line in sec8_body.lines().filter(|line| line.starts_with("| `")) {
-            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
-            assert!(
-                cols.len() >= 4,
-                "table row does not have at least 4 pipe-delimited columns: {line}"
-            );
-            let constant = cols[1].trim_matches('`');
-            let value = cols[2];
-            let previous = table.insert(constant, value);
-            assert!(
-                previous.is_none(),
-                "duplicate constant row detected in table: {constant}"
-            );
-        }
-        table
-    }
-
-    #[test]
-    fn limit_constants_match_security_specification_table() {
-        let table = parse_limits_table(SPEC);
-
-        let expected = [
-            (
-                "MAX_FILE_SIZE",
-                format!("{} MiB", MAX_FILE_SIZE / (1024 * 1024)),
-            ),
-            (
-                "MAX_PATH_BYTES",
-                format!("{} B", format_with_commas(MAX_PATH_BYTES as u64)),
-            ),
-            ("MAX_PATH_DEPTH", format!("{MAX_PATH_DEPTH} levels")),
-            (
-                "MAX_FILE_COUNT",
-                format!("{} files", format_with_commas(MAX_FILE_COUNT as u64)),
-            ),
-            (
-                "MAX_OUTPUT_SIZE",
-                format!("{} MiB", MAX_OUTPUT_SIZE / (1024 * 1024)),
-            ),
-            (
-                "ARCHIVE_BUFFER_BYTES",
-                format!("{} KiB", ARCHIVE_BUFFER_BYTES / 1024),
-            ),
-            (
-                "ARCHIVE_MAX_HEADER_BYTES",
-                format!("{} KiB", ARCHIVE_MAX_HEADER_BYTES / 1024),
-            ),
-            (
-                "ARCHIVE_MAX_DECOMPRESSED_BYTES",
-                format!("{} MiB", ARCHIVE_MAX_DECOMPRESSED_BYTES / (1024 * 1024)),
-            ),
-            (
-                "MAX_DIR_ENTRIES",
-                format!("{} entries", format_with_commas(MAX_DIR_ENTRIES as u64)),
-            ),
-            (
-                "ARCHIVE_PAX_GLOBAL_BYTES",
-                format!("{} KiB", ARCHIVE_PAX_GLOBAL_BYTES / 1024),
-            ),
-            (
-                "GITHUB_ERROR_BODY_BYTES",
-                format!("{} KiB", GITHUB_ERROR_BODY_BYTES / 1024),
-            ),
-            (
-                "LOCAL_CHANNEL_CAPACITY",
-                format!("{LOCAL_CHANNEL_CAPACITY} messages"),
-            ),
-            ("MAX_LOCAL_WORKERS", format!("{MAX_LOCAL_WORKERS} threads")),
-            ("ARCHIVE_MAX_SECS", format!("{ARCHIVE_MAX_SECS} s")),
-            ("GITHUB_TIMEOUT_SECS", format!("{GITHUB_TIMEOUT_SECS} s")),
-            ("GITHUB_OWNER_MAX_LEN", format!("{GITHUB_OWNER_MAX_LEN} B")),
-            (
-                "GITHUB_MANAGED_SHORTCODE_LEN",
-                format!(
-                    "{}-{} B",
-                    GITHUB_MANAGED_SHORTCODE_LEN.start(),
-                    GITHUB_MANAGED_SHORTCODE_LEN.end()
-                ),
-            ),
-            ("GITHUB_NAME_MAX_LEN", format!("{GITHUB_NAME_MAX_LEN} B")),
-            ("MAX_ATTEMPTS", format!("{MAX_ATTEMPTS} attempts")),
-            (
-                "RETRY_INITIAL_DELAY_MS",
-                format!("{RETRY_INITIAL_DELAY_MS} ms"),
-            ),
-            (
-                "RETRY_MAX_DELAY_MS",
-                format!("{} ms", format_with_commas(RETRY_MAX_DELAY_MS)),
-            ),
-            (
-                "ASCII_BYTES_PER_TOKEN",
-                format!("{ASCII_BYTES_PER_TOKEN} B"),
-            ),
-            (
-                "OVERFLOW_LARGEST_FILES",
-                format!("{OVERFLOW_LARGEST_FILES} files"),
-            ),
-            (
-                "OVERFLOW_LARGEST_DIRECTORIES",
-                format!("{OVERFLOW_LARGEST_DIRECTORIES} directories"),
-            ),
-        ];
-
-        assert_eq!(
-            table.len(),
-            expected.len(),
-            "number of rows in sec 8 table must match the number of expected constants"
-        );
-
-        for (constant_name, expected_value) in &expected {
-            let actual_value = table.get(constant_name).unwrap_or_else(|| {
-                panic!("security §8 table missing entry for {constant_name}");
-            });
-            assert_eq!(
-                *actual_value, expected_value,
-                "mismatch for {constant_name}: code has {expected_value}, but docs §8 has {actual_value}"
-            );
-        }
     }
 }

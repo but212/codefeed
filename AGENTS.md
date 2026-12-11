@@ -14,8 +14,8 @@ Review relevant owners before editing and update all coupled targets in the same
 
 | Domain / Change | Canonical Owner & Coupled Targets |
 | :--- | :--- |
-| Limits, exclusions, path rules | `src/core/policy/`, `src/core/path.rs` ↔ [`docs/security_and_filtering.md`](docs/security_and_filtering.md) (§ 2, § 3.2–3.3, § 8) |
-| Security, filesystem, network | [`docs/security_and_filtering.md`](docs/security_and_filtering.md) (§ 5–6) |
+| Limits, exclusions, path rules | `src/core/policy/`, `src/core/path.rs` ↔ [`context.md`](context.md) (§ 3.2, § 4) |
+| Security, filesystem, network | [`SECURITY.md`](SECURITY.md) (threat model), [`context.md`](context.md) (§ 3.2) |
 | Domain terms & invariants (`I-xx`) | [`context.md`](context.md) |
 | Rust rules & `core`/`shell` boundary | [`docs/coding_convention.md`](docs/coding_convention.md) |
 | CLI flags, exit codes, output | `src/core/cli.rs`, `src/shell/cli.rs` (`run_cli`), `src/core/render.rs`, `tests/cli.rs` ↔ [`README.md`](README.md) |
