@@ -1,12 +1,15 @@
 //! GitHub HTTP execution: TLS, authentication, retries, and response error handling.
 
+use std::env;
 use std::io::Read;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ureq::config::RedirectAuthHeaders;
+use ureq::http::{HeaderMap, HeaderValue, Response};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::WithoutBody;
-use ureq::{Agent, RequestBuilder};
+use ureq::{Agent, Body, RequestBuilder};
 use zeroize::Zeroizing;
 
 use crate::core::error::ErrorDetail;
@@ -40,7 +43,7 @@ fn build_agent() -> Agent {
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
-    let auth_header = resolve_token_with(|k| std::env::var(k).ok());
+    let auth_header = resolve_token_with(|k| env::var(k).ok());
     let mut attempt_state = AttemptState::new();
     let policy = RequestPolicy::new(url, auth_header.as_ref());
     loop {
@@ -55,7 +58,7 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
             Transition::Retry { next, delay } => {
                 attempt_state = next;
                 attempt.warn(next.retry_count(), url, delay);
-                std::thread::sleep(delay);
+                thread::sleep(delay);
             }
             Transition::Fail => return Err(attempt.into_error(policy.auth())),
         }
@@ -97,7 +100,7 @@ impl<'a> RequestPolicy<'a> {
 
 enum Attempt {
     Status {
-        response: ureq::http::Response<ureq::Body>,
+        response: Response<Body>,
         rate_limit: RateLimitHeaders,
     },
     Transport(ureq::Error),
@@ -105,7 +108,7 @@ enum Attempt {
 
 impl Attempt {
     /// Wraps a call that did not succeed: `Ok` is a non-2xx response, `Err` a transport failure.
-    fn from_result(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Self {
+    fn from_result(result: Result<Response<Body>, ureq::Error>) -> Self {
         match result {
             Ok(response) => {
                 let rate_limit = read_rate_limit_headers(response.headers(), unix_now_secs());
@@ -178,8 +181,8 @@ const fn is_retryable_transport(error: &ureq::Error) -> bool {
 }
 
 /// Reads raw rate-limit header bytes from the HTTP response for core parsing.
-fn read_rate_limit_headers(headers: &ureq::http::HeaderMap, now_secs: u64) -> RateLimitHeaders {
-    let raw = |name: &str| headers.get(name).map(ureq::http::HeaderValue::as_bytes);
+fn read_rate_limit_headers(headers: &HeaderMap, now_secs: u64) -> RateLimitHeaders {
+    let raw = |name: &str| headers.get(name).map(HeaderValue::as_bytes);
     RateLimitHeaders::parse(
         raw("retry-after"),
         raw("x-ratelimit-remaining"),
@@ -190,8 +193,8 @@ fn read_rate_limit_headers(headers: &ureq::http::HeaderMap, now_secs: u64) -> Ra
 
 /// Current Unix time in seconds. A clock before the epoch maps to `u64::MAX`, so no reset is ever in the future.
 fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(u64::MAX, |now| now.as_secs())
 }
 
@@ -274,7 +277,7 @@ mod tests {
     }
 
     #[test]
-    fn server_error_is_retried_until_success() {
+    fn transient_failures_are_retried_until_success() {
         let reset = (unix_now_secs() + 2400).to_string();
         // (case, first response): each failure is retried once and the second attempt succeeds.
         let cases = [
@@ -288,6 +291,11 @@ mod tests {
             (
                 "500",
                 b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".to_vec(),
+            ),
+            (
+                // An empty response closes the socket before any status line.
+                "dropped connection",
+                Vec::new(),
             ),
         ];
         for (case, failure) in cases {
@@ -413,22 +421,16 @@ mod tests {
     }
 
     #[test]
-    fn dropped_connection_is_retried_as_transport_error() {
-        let server = MockServer::spawn(2, |index, _req, _port| match index {
-            // An empty response closes the socket before any status line.
-            0 => Vec::new(),
-            _ => {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsuccess".to_vec()
-            }
-        });
-
-        let url = server.url("/test");
-        let mut reader = stream_url(&url).expect("retry after a dropped connection succeeds");
-        let mut body = String::new();
-        reader.read_to_string(&mut body).expect("read body");
-        assert_eq!(body, "success");
-
-        assert_eq!(server.join().len(), 2);
+    fn client_bounds_every_pre_response_phase() {
+        let timeouts = build_agent().config().timeouts();
+        let bounded = Some(Duration::from_secs(GITHUB_TIMEOUT_SECS));
+        assert_eq!(timeouts.resolve, bounded);
+        assert_eq!(timeouts.connect, bounded);
+        assert_eq!(timeouts.recv_response, bounded);
+        assert_eq!(
+            timeouts.recv_body,
+            Some(Duration::from_secs(ARCHIVE_MAX_SECS))
+        );
     }
 
     #[test]
@@ -460,19 +462,6 @@ mod tests {
 
         let env = HashMap::new();
         assert_eq!(resolve_token_with(mock_env(env)), None);
-    }
-
-    #[test]
-    fn client_bounds_every_pre_response_phase() {
-        let timeouts = build_agent().config().timeouts();
-        let bounded = Some(Duration::from_secs(GITHUB_TIMEOUT_SECS));
-        assert_eq!(timeouts.resolve, bounded);
-        assert_eq!(timeouts.connect, bounded);
-        assert_eq!(timeouts.recv_response, bounded);
-        assert_eq!(
-            timeouts.recv_body,
-            Some(Duration::from_secs(ARCHIVE_MAX_SECS))
-        );
     }
 
     #[test]

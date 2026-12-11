@@ -1,7 +1,7 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
 use std::fmt::{Display, Formatter};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use crate::core::error::{DomainError, ErrorDetail};
@@ -59,14 +59,14 @@ fn io_error_at(path: &Path, err: &io::Error) -> IngestError {
     sanitized_io_error(err.kind(), format!("{}: {err}", path.display()))
 }
 
-/// Writes one line to a stream. A closed stream is not an error, so the failure is dropped.
-pub(super) fn write_line(mut out: impl io::Write, line: impl Display) {
-    let _ = writeln!(out, "{line}");
+/// Writes one line to stdout. A closed stdout is not an error, so the failure is dropped.
+fn write_stdout_line(line: impl Display) {
+    let _ = writeln!(io::stdout().lock(), "{line}");
 }
 
 /// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
 fn write_stderr_line(line: impl Display) {
-    write_line(std::io::stderr().lock(), line);
+    let _ = writeln!(io::stderr().lock(), "{line}");
 }
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).

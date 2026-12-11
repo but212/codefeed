@@ -1,5 +1,8 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
+use std::ops::Deref;
+use std::str;
+
 use memchr::memchr;
 
 use crate::core::error::DomainError;
@@ -19,7 +22,7 @@ impl NormalizedPath {
     }
 }
 
-impl std::ops::Deref for NormalizedPath {
+impl Deref for NormalizedPath {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -56,7 +59,7 @@ pub(crate) fn budget_dir_from_bytes(bytes: &[u8]) -> &str {
     let Some(slash) = memchr(b'/', bytes) else {
         return "./";
     };
-    let Ok(dir) = std::str::from_utf8(&bytes[..=slash]) else {
+    let Ok(dir) = str::from_utf8(&bytes[..=slash]) else {
         return "./";
     };
     let mut end = MAX_PATH_BYTES.min(dir.len());
@@ -206,7 +209,7 @@ impl DirPrefix {
     fn advance(self, name: &[u8]) -> Self {
         let mut bytes = match self {
             Self::Utf8(mut prefix) => {
-                if let Ok(segment) = std::str::from_utf8(name)
+                if let Ok(segment) = str::from_utf8(name)
                     && prefix.len() + segment.len() < MAX_PATH_BYTES
                 {
                     prefix.push_str(segment);
@@ -302,7 +305,7 @@ pub(crate) fn classify_leaf(
         return None;
     }
 
-    if let (DirPrefix::Utf8(prefix), Ok(segment)) = (&parent.output, std::str::from_utf8(name))
+    if let (DirPrefix::Utf8(prefix), Ok(segment)) = (&parent.output, str::from_utf8(name))
         && prefix.len() + segment.len() <= MAX_PATH_BYTES
     {
         let mut s = String::with_capacity(prefix.len() + segment.len());
@@ -367,23 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_path_segments_drops_empty_and_dot_segments() {
-        let cases: [(&[u8], Option<Candidate>); 5] = [
-            (b"a//b", Some(Candidate::Valid("a/b".into(), ()))),
-            (b"a/./b", Some(Candidate::Valid("a/b".into(), ()))),
-            (b"/", None),
-            (b".", None),
-            (b"a//", Some(Candidate::Valid("a".into(), ()))),
-        ];
-        for (raw, expected) in cases {
-            let actual = classify_path_segments(raw, &ExcludePatterns::default())
-                .expect("within depth limit");
-            assert_eq!(actual, expected, "raw: {raw:?}");
-        }
-    }
-
-    #[test]
-    fn admit_dir_enforces_exclusions_before_depth_limit() {
+    fn admit_dir_enforces_exclusions_before_depth_and_byte_limits() {
         let exclude = ExcludePatterns::new(["build/"]).unwrap();
         let root = AdmittedDir::root();
         assert!(matches!(
@@ -419,16 +406,12 @@ mod tests {
             admit_dir(deep, b"extra", &exclude, "test path"),
             Err(DomainError::InvalidMetadata(_))
         ));
-    }
 
-    #[test]
-    fn dir_prefix_transitions_to_unstorable_past_max_path_bytes() {
-        let exclude = ExcludePatterns::default();
         let long_dir = "d".repeat(MAX_PATH_BYTES);
         let dir = admit_dir(
             AdmittedDir::root(),
             long_dir.as_bytes(),
-            &exclude,
+            &ExcludePatterns::default(),
             "test path",
         )
         .expect("within depth limit")
@@ -653,10 +636,7 @@ mod tests {
             dot_root_err.to_string(),
             "invalid repository metadata: Tar entry root segment cannot be '.'"
         );
-    }
 
-    #[test]
-    fn normalizes_archive_entry_depth_limit() {
         // The limit itself is pinned by `path::classification_corpus_is_stable`; this checks that
         // the archive reports a depth failure as invalid metadata naming the entry kind.
         let excessive_depth_path = format!(
@@ -710,7 +690,7 @@ mod tests {
                     Ok(Some(Candidate::Valid(path, ()))) => {
                         let expected: Vec<&str> = kept
                             .iter()
-                            .map(|seg| std::str::from_utf8(seg).expect("valid candidates are UTF-8"))
+                            .map(|seg| str::from_utf8(seg).expect("valid candidates are UTF-8"))
                             .collect();
                         prop_assert_eq!(&*path, expected.join("/"));
                         prop_assert!(!path.is_empty());

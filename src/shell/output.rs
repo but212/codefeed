@@ -2,8 +2,10 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::mem;
+use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::error::DomainError;
 use crate::core::source::OutputTarget;
@@ -35,12 +37,12 @@ fn has_trailing_directory_syntax(path: &Path) -> bool {
         .filter(|prefix| {
             prefix
                 .last()
-                .is_some_and(|&b| std::path::is_separator(char::from(b)))
+                .is_some_and(|&b| path::is_separator(char::from(b)))
         })
         .unwrap_or(bytes);
     bytes
         .last()
-        .is_some_and(|&b| std::path::is_separator(char::from(b)))
+        .is_some_and(|&b| path::is_separator(char::from(b)))
 }
 
 /// Parent directory of `path`, or `.` when the path is a bare filename.
@@ -117,13 +119,6 @@ fn render_stdout_to<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), IngestErr
     }
 }
 
-/// Returns the elapsed duration since the Unix epoch in nanoseconds.
-fn current_epoch_nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
-}
-
 /// Path of a temporary file, unlinked on drop unless persisted. It holds no handle. The file it was
 /// created with is declared after this guard, so it drops, and closes, first.
 struct TempPath(PathBuf);
@@ -132,7 +127,10 @@ impl TempPath {
     /// Creates `.codefeed.{nanos}.{counter}.tmp` in `parent`. The name does not depend on the target,
     /// so its length stays within the filename limit for any output name.
     fn create(parent: &Path) -> Result<(Self, fs::File), IngestError> {
-        Self::create_internal(parent, current_epoch_nanos(), &TEMP_FILE_COUNTER)
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self::create_internal(parent, timestamp, &TEMP_FILE_COUNTER)
     }
 
     fn create_internal(
@@ -159,8 +157,8 @@ impl TempPath {
     /// On success the guard is forgotten, so the renamed file is never unlinked.
     fn persist(mut self, target: &Path) -> Result<(), IngestError> {
         fs::rename(self.path(), target).map_err(|err| io_error_at(target, &err))?;
-        drop(std::mem::take(&mut self.0));
-        std::mem::forget(self);
+        drop(mem::take(&mut self.0));
+        mem::forget(self);
         Ok(())
     }
 }
@@ -212,7 +210,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     {
         let synced = fs::File::open(parent).and_then(|dir| dir.sync_all());
         if let Some(warning) = sync_warning(parent, synced) {
-            super::write_stderr_line(&warning);
+            crate::shell::write_stderr_line(&warning);
         }
     }
 
@@ -235,6 +233,14 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Err(io::Error::from(io::ErrorKind::BrokenPipe))
         }
+    }
+
+    /// Counts leftover `.codefeed.*` temporary files in `root`.
+    fn temp_file_count(root: &Path) -> io::Result<usize> {
+        Ok(fs::read_dir(root)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
+            .count())
     }
 
     /// Resolves a file target and returns the canonical path it will be written to.
@@ -282,28 +288,18 @@ mod tests {
                 other => panic!("expected IngestError::Io({expected_kind:?}), got {other:?}"),
             }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn resolve_output_target_rejects_path_without_filename() {
-        let mut cases = vec!["", ".", "..", "out/", "out/."];
+        let mut no_filename_cases = vec!["", ".", "..", "out/", "out/."];
         if cfg!(windows) {
-            cases.extend(["out\\", "out\\."]);
+            no_filename_cases.extend(["out\\", "out\\."]);
         }
-        for raw in cases {
+        for raw in no_filename_cases {
             let err = resolve_output_target(&OutputTarget::File(PathBuf::from(raw))).unwrap_err();
             assert!(
                 matches!(err, IngestError::Domain(DomainError::Usage(ref msg)) if msg.contains("no filename")),
                 "expected no-filename error for {raw:?}, got {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn deliver_to_stdout_handles_empty_slice() -> Result<(), Box<dyn std::error::Error>> {
-        let target = resolve_output_target(&OutputTarget::Stdout)?;
-        deliver(&target, b"")?;
         Ok(())
     }
 
@@ -311,6 +307,10 @@ mod tests {
     fn render_stdout_to_ignores_broken_pipe_and_reports_other_errors() {
         let mut writer = BrokenPipeWriter;
         assert!(render_stdout_to(&mut writer, b"test content").is_ok());
+
+        let mut empty_sink = Vec::new();
+        assert!(render_stdout_to(&mut empty_sink, b"").is_ok());
+        assert!(empty_sink.is_empty());
 
         let mut written = [0; 3];
         // A fixed-size slice accepts the prefix, then returns zero for the remaining bytes.
@@ -465,12 +465,9 @@ mod tests {
             panic!("intentional panic during atomic write");
         });
         assert!(panic_result.is_err(), "operation should have panicked");
-        let temp_count_after_panic = fs::read_dir(&root)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
-            .count();
         assert_eq!(
-            temp_count_after_panic, 0,
+            temp_file_count(&root)?,
+            0,
             "temporary file should be cleaned up on panic unwinding"
         );
         Ok(())
@@ -488,12 +485,9 @@ mod tests {
             "write_atomic on directory target must fail"
         );
 
-        let temp_count = fs::read_dir(&root)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
-            .count();
         assert_eq!(
-            temp_count, 0,
+            temp_file_count(&root)?,
+            0,
             "temporary file must be unlinked on write_atomic failure"
         );
 
@@ -505,6 +499,25 @@ mod tests {
             err.to_string().contains("missing"),
             "unexpected message: {err}"
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let loop_a = root.join("loop_a");
+            let loop_b = root.join("loop_b");
+            symlink(&loop_b, &loop_a)?;
+            symlink(&loop_a, &loop_b)?;
+
+            let result = write_atomic(&loop_a, b"");
+            assert!(result.is_err(), "write_atomic on symlink loop must fail");
+
+            assert_eq!(
+                temp_file_count(&root)?,
+                0,
+                "temporary file must be unlinked when write_atomic fails during metadata check"
+            );
+        }
         Ok(())
     }
 
@@ -545,32 +558,6 @@ mod tests {
             "permissions must remain 0600 after overwrite"
         );
         assert_eq!(fs::read_to_string(&output)?, "overwritten content");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_atomic_cleans_up_temp_file_on_metadata_error() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("create_metadata_error")?;
-        let loop_a = root.join("loop_a");
-        let loop_b = root.join("loop_b");
-        symlink(&loop_b, &loop_a)?;
-        symlink(&loop_a, &loop_b)?;
-
-        let result = write_atomic(&loop_a, b"");
-        assert!(result.is_err(), "write_atomic on symlink loop must fail");
-
-        let temp_count = fs::read_dir(&root)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
-            .count();
-        assert_eq!(
-            temp_count, 0,
-            "temporary file must be unlinked when write_atomic fails during metadata check"
-        );
         Ok(())
     }
 

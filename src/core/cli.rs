@@ -1,9 +1,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::core::error::{DomainError, ErrorDetail};
+use crate::core::error::DomainError;
 use crate::core::policy::ExcludePatterns;
-use crate::core::source::{DigestFormat, IngestReport, OutputTarget, RunConfig, Source};
+use crate::core::source::{DigestFormat, OutputTarget, RunConfig, Source};
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...";
 
@@ -11,19 +11,6 @@ pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--r
 pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 const STDOUT_ARG: &str = "-";
-
-/// One-line summary of a finished run, naming where the digest went.
-#[must_use]
-pub(crate) fn completion_message(report: &IngestReport) -> String {
-    let included = report.included_files;
-    let skipped = report.skipped_files;
-    let tokens = report.estimated_tokens;
-    let destination = match &report.output {
-        OutputTarget::File(path) => ErrorDetail::new(path.to_string_lossy()).into_inner(),
-        OutputTarget::Stdout => "to stdout".to_string(),
-    };
-    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
-}
 
 /// Action determined by parsing command-line arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -308,44 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn completion_message_names_destination() {
-        // The summary line is a README contract. The destination is echoed to the terminal,
-        // so control characters in it must not reach the output.
-        let cases = [
-            (
-                OutputTarget::File(PathBuf::from("digest.txt")),
-                10,
-                2,
-                1500,
-                "Wrote digest.txt (10 files, 2 skipped, ~1500 tokens)",
-            ),
-            (
-                OutputTarget::Stdout,
-                5,
-                0,
-                300,
-                "Wrote to stdout (5 files, 0 skipped, ~300 tokens)",
-            ),
-            (
-                OutputTarget::File(PathBuf::from("a\x1b[2J\nb.txt")),
-                1,
-                0,
-                1,
-                "Wrote a\u{FFFD}[2J b.txt (1 files, 0 skipped, ~1 tokens)",
-            ),
-        ];
-        for (output, included_files, skipped_files, estimated_tokens, expected) in cases {
-            let report = IngestReport {
-                output,
-                included_files,
-                skipped_files,
-                estimated_tokens,
-            };
-            assert_eq!(completion_message(&report), expected);
-        }
-    }
-
-    #[test]
     fn cli_parses_valid_invocations() {
         let standard_cases: [&[&str]; 3] = [
             &["codefeed", ".", "--format", "xml", "--output", "-"],
@@ -491,6 +440,11 @@ mod tests {
                 None,
             ),
             (
+                &["codefeed", ".", "-x", "-foo"],
+                "a value is required for '-x'",
+                None,
+            ),
+            (
                 &["codefeed", ".", "--output"],
                 "a value is required for '--output'",
                 None,
@@ -522,11 +476,6 @@ mod tests {
             ),
             (
                 &["codefeed", ".", "-x"],
-                "a value is required for '-x'",
-                None,
-            ),
-            (
-                &["codefeed", ".", "-x", "-foo"],
                 "a value is required for '-x'",
                 None,
             ),
@@ -676,7 +625,7 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
-    fn cli_non_utf8_flag_value_is_a_usage_error() {
+    fn cli_handles_non_utf8_arguments() {
         const GH: &str = "https://github.com/owner/repo";
         let cases = [
             (".", "-f", "invalid value '\u{FFFD}' for '--format"),
@@ -695,11 +644,7 @@ mod tests {
                 assert!(err.to_string().contains(fragment), "{flag}: {err}");
             }
         }
-    }
 
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn cli_output_non_utf8_dash_path_inline_vs_separate() {
         let mut path = OsString::from("-notes-");
         path.push(non_utf8_os_value());
 
@@ -719,11 +664,7 @@ mod tests {
             &path,
         ];
         assert!(matches!(parse(args), Err(DomainError::Usage(_))));
-    }
 
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn cli_non_utf8_source_is_a_local_path() {
         for prefix in ["", "-", "--unknown="] {
             let mut raw_source = OsString::from(prefix);
             raw_source.push(non_utf8_os_value());

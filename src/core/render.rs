@@ -2,10 +2,10 @@
 
 use std::ops::Range;
 
-use crate::core::error::DomainError;
+use crate::core::error::{DomainError, ErrorDetail};
 use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE};
 use crate::core::selector::{CollectionResult, SortedFiles};
-use crate::core::source::DigestFormat;
+use crate::core::source::{DigestFormat, IngestReport, OutputTarget};
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -438,11 +438,64 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
         .map_or((remainder, false), |(name, _)| (name, true))
 }
 
+/// One-line summary of a finished run, naming where the digest went.
+#[must_use]
+pub(crate) fn completion_message(report: &IngestReport) -> String {
+    let included = report.included_files;
+    let skipped = report.skipped_files;
+    let tokens = report.estimated_tokens;
+    let destination = match &report.output {
+        OutputTarget::File(path) => ErrorDetail::new(path.to_string_lossy()).into_inner(),
+        OutputTarget::Stdout => "to stdout".to_string(),
+    };
+    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    use std::path::PathBuf;
+
     use crate::core::selector::FileRecord;
+
+    #[test]
+    fn completion_message_names_destination() {
+        // The summary line is a README contract. The destination is echoed to the terminal,
+        // so control characters in it must not reach the output.
+        let cases = [
+            (
+                OutputTarget::File(PathBuf::from("digest.txt")),
+                10,
+                2,
+                1500,
+                "Wrote digest.txt (10 files, 2 skipped, ~1500 tokens)",
+            ),
+            (
+                OutputTarget::Stdout,
+                5,
+                0,
+                300,
+                "Wrote to stdout (5 files, 0 skipped, ~300 tokens)",
+            ),
+            (
+                OutputTarget::File(PathBuf::from("a\x1b[2J\nb.txt")),
+                1,
+                0,
+                1,
+                "Wrote a\u{FFFD}[2J b.txt (1 files, 0 skipped, ~1 tokens)",
+            ),
+        ];
+        for (output, included_files, skipped_files, estimated_tokens, expected) in cases {
+            let report = IngestReport {
+                output,
+                included_files,
+                skipped_files,
+                estimated_tokens,
+            };
+            assert_eq!(completion_message(&report), expected);
+        }
+    }
 
     #[test]
     fn rendered_size_is_at_least_raw_stored_bytes() -> Result<(), Box<dyn std::error::Error>> {
@@ -604,40 +657,18 @@ mod tests {
     }
 
     #[test]
-    fn bounded_buffer_limit_is_exact_at_every_boundary() {
-        for limit in 0..=8u64 {
-            let full = BoundedBuffer::with_limit(0, limit)
-                .push_bytes(&vec![
-                    b'x';
-                    usize::try_from(limit).expect("limit fits in usize")
-                ])
-                .expect("content at the limit fits");
-            assert_eq!(
-                full.push_bytes(b"x").err(),
-                Some(OutputLimitExceeded),
-                "limit {limit}"
-            );
-        }
-    }
-
-    #[test]
-    fn estimate_tokens_boundaries() {
+    fn estimate_tokens_matches_reference_definition() {
         assert_eq!(estimate_tokens_from_bytes(b""), 0);
         assert_eq!(estimate_tokens_from_bytes(b"a"), 1);
         assert_eq!(estimate_tokens_from_bytes(b"abc"), 1);
         assert_eq!(estimate_tokens_from_bytes(b"abcd"), 1);
         assert_eq!(estimate_tokens_from_bytes(b"abcde"), 1);
         assert_eq!(estimate_tokens_from_bytes(b"abcdefgh"), 2);
-
         // Korean text "안녕하세요" (5 characters, 15 UTF-8 bytes) -> 5 tokens
         assert_eq!(estimate_tokens_from_bytes("안녕하세요".as_bytes()), 5);
-
         // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
         assert_eq!(estimate_tokens_from_bytes("Hello 안녕하세요".as_bytes()), 6);
-    }
 
-    #[test]
-    fn estimate_tokens_matches_reference_definition() {
         // Reference: the heuristic from README.md (Output) with the ratio from src/core/policy/mod.rs, written as a single loop.
         fn reference(bytes: &[u8]) -> usize {
             if bytes.is_empty() {

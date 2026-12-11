@@ -1,6 +1,7 @@
 //! User exclusion patterns (`--exclude`) and `.gitignore` rule compilation.
 
 use std::path::Path;
+use std::str;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -161,7 +162,7 @@ impl ExcludePatterns {
 /// Invalid UTF-8, unsupported POSIX named character classes, and rule-set compilation failures
 /// return an error message. POSIX classes are rejected before other invalid globs are skipped.
 pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, String> {
-    let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
+    let text = str::from_utf8(bytes).map_err(|err| err.to_string())?;
     // Matches `ignore::gitignore`: every leading BOM on the first line is stripped.
     let text = text.trim_start_matches('\u{feff}');
     let mut builder = GitignoreBuilder::new(dir);
@@ -207,7 +208,7 @@ fn push_match_segment(mut prefix: String, segment: &[u8]) -> String {
     if !prefix.is_empty() {
         prefix.push('/');
     }
-    if let Ok(name) = std::str::from_utf8(segment)
+    if let Ok(name) = str::from_utf8(segment)
         && !name.contains('\\')
     {
         prefix.push_str(name);
@@ -418,17 +419,6 @@ mod tests {
     }
 
     #[test]
-    fn new_accepts_gitignore_syntax() {
-        for pattern in ["*.log", "/top", "build/", "!keep.log", "-foo", "\\#literal"] {
-            assert!(ExcludePatterns::new([pattern]).is_ok(), "{pattern}");
-        }
-        assert_eq!(
-            ExcludePatterns::default(),
-            ExcludePatterns::new(Vec::<String>::new()).unwrap()
-        );
-    }
-
-    #[test]
     fn matching_rules_match_gitignore_semantics() {
         type MatchingCase<'a> = (&'a [&'a str], &'a [&'a [u8]], bool, bool);
         let cases: &[MatchingCase<'_>] = &[
@@ -436,6 +426,8 @@ mod tests {
             (&["*.log "], &[b"a.log"], false, true),
             (&["a\\ "], &[b"a "], false, true),
             (&["a\\ "], &[b"a"], false, false),
+            (&["-foo"], &[b"-foo"], false, true),
+            (&["\\#literal"], &[b"#literal"], false, true),
             // Empty set excludes nothing.
             (&[], &[b"a", b"b.txt"], false, false),
             (&[], &[b"build"], true, false),
@@ -495,6 +487,13 @@ mod tests {
                 "patterns={pats:?}, is_dir={is_dir}"
             );
         }
+
+        assert_eq!(
+            ExcludePatterns::default(),
+            ExcludePatterns::new(Vec::<String>::new()).unwrap()
+        );
+        assert_eq!(patterns(&["a", "b"]), patterns(&["a", "b"]));
+        assert_ne!(patterns(&["a"]), patterns(&["a", "b"]));
     }
 
     #[test]
@@ -525,12 +524,6 @@ mod tests {
         let head = "a".repeat(MAX_PATH_BYTES + 1);
         let long: [&[u8]; 2] = [head.as_bytes(), b"file.txt"];
         assert!(ex.excludes(&long, false));
-    }
-
-    #[test]
-    fn equality_compares_patterns() {
-        assert_eq!(patterns(&["a", "b"]), patterns(&["a", "b"]));
-        assert_ne!(patterns(&["a"]), patterns(&["a", "b"]));
     }
 
     #[test]

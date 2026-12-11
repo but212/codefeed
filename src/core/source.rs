@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::fmt::{self, Display, Formatter};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::core::error::DomainError;
@@ -37,7 +40,7 @@ impl GithubName {
     }
 }
 
-impl std::ops::Deref for GithubName {
+impl Deref for GithubName {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -45,8 +48,8 @@ impl std::ops::Deref for GithubName {
     }
 }
 
-impl std::fmt::Display for GithubName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for GithubName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
 }
@@ -101,7 +104,7 @@ impl GithubOwner {
     }
 }
 
-impl std::ops::Deref for GithubOwner {
+impl Deref for GithubOwner {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -109,8 +112,8 @@ impl std::ops::Deref for GithubOwner {
     }
 }
 
-impl std::fmt::Display for GithubOwner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for GithubOwner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -131,7 +134,7 @@ fn parse_github_url(value: &str) -> Result<Option<Source>, DomainError> {
         ));
     }
     // A drive-absolute Windows path can begin with a letter followed by `://`.
-    if cfg!(windows) && std::path::Path::new(value).is_absolute() {
+    if cfg!(windows) && Path::new(value).is_absolute() {
         return Ok(None);
     }
     let Some((scheme, remainder)) = value.split_once("://") else {
@@ -235,7 +238,7 @@ impl GitRef {
     }
 }
 
-impl std::ops::Deref for GitRef {
+impl Deref for GitRef {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -291,7 +294,7 @@ impl Source {
     }
 
     /// Parses an OS-native string argument into a [`Source`].
-    pub(super) fn parse_os(value: &std::ffi::OsStr) -> Result<Self, DomainError> {
+    pub(super) fn parse_os(value: &OsStr) -> Result<Self, DomainError> {
         // URL syntax and accepted identifiers are ASCII. Keep the original OS string for local paths.
         let remote = parse_github_url(&value.to_string_lossy())?;
         Ok(remote.unwrap_or_else(|| Self::Local(value.into())))
@@ -696,14 +699,13 @@ mod tests {
                 "expected error for: {owner}/{repo}"
             );
         }
-    }
 
-    #[test]
-    fn validates_managed_user_repository_owner() -> Result<(), DomainError> {
         for owner in ["mona-cat_oct", "mona-cat_octo", "mona-cat_octo1234"] {
-            let source = Source::github(owner, "project", None)?;
+            let source = Source::github(owner, "project", None).unwrap();
             assert_eq!(
-                format!("https://github.com/{owner}/project").parse::<Source>()?,
+                format!("https://github.com/{owner}/project")
+                    .parse::<Source>()
+                    .unwrap(),
                 source
             );
         }
@@ -725,7 +727,6 @@ mod tests {
                 "{owner}"
             );
         }
-        Ok(())
     }
 
     #[test]

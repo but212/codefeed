@@ -1,7 +1,6 @@
 //! Test fixtures and temporary directory guard for shell unit tests.
 
 use std::error::Error;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -15,9 +14,7 @@ mod temp_dir;
 use temp_dir::TempDirGuard;
 
 pub(super) fn temp_dir(label: &str) -> Result<TempDirGuard, Box<dyn Error>> {
-    // Canonicalize so shell tests comparing resolved paths start from a real root.
-    let parent = fs::canonicalize(std::env::temp_dir())?;
-    Ok(TempDirGuard::create_in(&parent, label)?)
+    Ok(TempDirGuard::new(label)?)
 }
 
 /// Builds a gzipped tarball by letting `fill` append entries, for cases that need raw entry headers.

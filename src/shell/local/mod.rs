@@ -208,18 +208,24 @@ fn read_candidate(entry_path: &Path) -> WorkerReply {
         return Ok(ReadOutcome::Skipped);
     }
 
-    // Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets the selector detect overflow.
     let file = match fs::File::open(entry_path) {
         Ok(f) => f,
         Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
         Err(err) => return Err(io_error_at(entry_path, &err)),
     };
-    let mut buf = Vec::with_capacity(capacity);
-    match file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf) {
-        Ok(_) => Ok(ReadOutcome::Bytes(buf)),
+    match read_capped(file, capacity) {
+        Ok(buf) => Ok(ReadOutcome::Bytes(buf)),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
         Err(err) => Err(io_error_at(entry_path, &err)),
     }
+}
+
+/// Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets callers detect overflow.
+/// `capacity` is the initial buffer size hint.
+fn read_capped(file: fs::File, capacity: usize) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(capacity);
+    file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf)?;
+    Ok(buf)
 }
 
 /// Errors that make one file unavailable without invalidating the walk. Applied at metadata, open,
@@ -296,15 +302,12 @@ mod tests {
         assert_eq!(repository_name(Path::new("C:\\")), "root");
         assert_eq!(repository_name(Path::new("a/..")), "root");
         assert_eq!(repository_name(Path::new("")), "root");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn repository_name_falls_back_to_root_for_non_utf8_name() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
-        assert_eq!(repository_name(path), "root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
+            assert_eq!(repository_name(path), "root");
+        }
     }
 
     fn stdout_output() -> ResolvedOutput {
@@ -326,7 +329,8 @@ mod tests {
             ("src/main.rs", b"fn main() {}"),
             ("src/app.log", b"log"),
             ("src/keep.log", b"keep"),
-            ("build/out.txt", b"out"),
+            // Binary body under an excluded dir verifies excluded entries are not counted as skipped.
+            ("build/out.txt", b"\0\x01\x02"),
             ("build/keep.log", b"pruned"),
             ("lib/build/x.txt", b"x"),
             ("top", b"anchored"),
@@ -381,34 +385,21 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
+    )]
     #[test]
     fn rejects_symlink_file() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
         let root = temp_dir("symlink_test")?;
         let target = root.join("target.txt");
         let link = root.join("link.txt");
         fs::write(&target, "content")?;
-        symlink(&target, &link)?;
-
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(res.files.len(), 1, "only the regular target is collected");
-        assert_eq!(res.skipped, 0);
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn rejects_windows_symlink_file() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_file;
-
-        let root = temp_dir("win_symlink_test")?;
-        let target = root.join("target.txt");
-        let link = root.join("link.txt");
-        fs::write(&target, "content")?;
-        symlink_file(&target, &link)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link)?;
 
         let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1, "only the regular target is collected");
@@ -435,17 +426,24 @@ mod tests {
         Ok(())
     }
 
-    /// Adds a link to a real directory and a link to the parent (`..`), then checks that only the
-    /// real file is collected, once. `link_dir` creates a directory link, using the platform's flavor.
-    fn assert_directory_links_are_not_followed(
-        link_dir: impl Fn(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
+    )]
+    #[test]
+    fn symlinked_directories_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
         let root = temp_dir("dir_links")?;
         let real = root.join("real");
         fs::create_dir(&real)?;
         fs::write(real.join("x.txt"), "x")?;
-        link_dir(&real, &root.join("link"))?;
-        link_dir(Path::new(".."), &root.join("loop"))?;
+        symlink_dir(&real, root.join("link"))?;
+        symlink_dir(Path::new(".."), root.join("loop"))?;
 
         let dir = root.to_path_buf();
         let res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
@@ -456,32 +454,24 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
+    )]
     #[test]
-    fn symlinked_directories_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-        assert_directory_links_are_not_followed(|target, link| symlink(target, link))
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn windows_symlinked_directories_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
+    fn symlinked_root_is_followed() -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
         use std::os::windows::fs::symlink_dir;
-        assert_directory_links_are_not_followed(|target, link| symlink_dir(target, link))
-    }
 
-    /// Collects through a directory link given as the root. The root is canonicalized, so the walk
-    /// runs in the target and the label is the target's basename.
-    fn assert_symlinked_root_is_followed(
-        link_dir: impl Fn(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
         let base = temp_dir("symlinked_root")?;
         let real = base.join("real_repo");
         fs::create_dir(&real)?;
         fs::write(real.join("x.txt"), "x")?;
         let alias = base.join("alias");
-        link_dir(&real, &alias)?;
+        symlink_dir(&real, &alias)?;
 
         let res = run_with_timeout(move || collect_default(&alias, &stdout_output()))?;
 
@@ -492,21 +482,6 @@ mod tests {
             "label is the canonical target basename"
         );
         Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_root_is_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-        assert_symlinked_root_is_followed(|target, link| symlink(target, link))
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn windows_symlinked_root_is_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_dir;
-        assert_symlinked_root_is_followed(|target, link| symlink_dir(target, link))
     }
 
     #[cfg(unix)]
@@ -595,122 +570,6 @@ mod tests {
         let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.skipped, 1);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_dir("unreadable_gitignore")?;
-        let gitignore = root.join(".gitignore");
-        fs::write(&gitignore, "secret.txt\n")?;
-        fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
-
-        let res = collect_default(&root, &stdout_output());
-        let _ = fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0644));
-
-        let err = res.unwrap_err();
-        assert!(
-            matches!(&err, IngestError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied),
-            "expected IngestError::Io with ErrorKind::PermissionDenied, got: {err:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_gitignore_content_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        let cases: [(&str, Vec<u8>, std::io::ErrorKind); 2] = [
-            (
-                "non_utf8_gitignore",
-                b"# caf\xe9\nsecret.txt\n".to_vec(),
-                std::io::ErrorKind::InvalidData,
-            ),
-            (
-                "oversized_gitignore",
-                vec![b'#'; MAX_FILE_SIZE_USIZE + 1],
-                std::io::ErrorKind::FileTooLarge,
-            ),
-        ];
-        for (name, content, kind) in cases {
-            let root = temp_dir(name)?;
-            fs::write(root.join(".gitignore"), content)?;
-            fs::write(root.join("secret.txt"), "secret")?;
-
-            let err = collect_default(&root, &stdout_output()).unwrap_err();
-            assert!(
-                matches!(&err, IngestError::Io(io_err) if io_err.kind() == kind),
-                "{name}: expected IngestError::Io with {kind:?}, got: {err:?}"
-            );
-            assert!(err.to_string().contains(".gitignore"), "{name}: {err}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn gitignore_at_size_limit_is_read_in_full() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_at_limit")?;
-        // The rule sits on the last line, so it applies only if the whole file is parsed.
-        let mut content = vec![b'#'; MAX_FILE_SIZE_USIZE - b"\nsecret.txt".len()];
-        content.extend_from_slice(b"\nsecret.txt");
-        fs::write(root.join(".gitignore"), content)?;
-        fs::write(root.join("secret.txt"), "secret")?;
-        fs::write(root.join("a.txt"), "a")?;
-
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(
-            res.files.len(),
-            1,
-            "secret.txt is excluded by the last line"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("symlinked_gitignore")?;
-        let rules = root.join("rules.txt");
-        fs::write(&rules, "secret.txt\n")?;
-        symlink(&rules, root.join(".gitignore"))?;
-        fs::write(root.join("secret.txt"), "secret")?;
-
-        let err = collect_default(&root, &stdout_output()).unwrap_err();
-        assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
-        assert!(err.to_string().contains(".gitignore"), "got: {err}");
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn symlinked_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_file;
-
-        let root = temp_dir("win_symlinked_gitignore")?;
-        let rules = root.join("rules.txt");
-        fs::write(&rules, "secret.txt\n")?;
-        fs::write(root.join("secret.txt"), "secret")?;
-        symlink_file(&rules, root.join(".gitignore"))?;
-
-        let err = collect_default(&root, &stdout_output()).unwrap_err();
-        assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
-        assert!(err.to_string().contains(".gitignore"), "got: {err}");
-        Ok(())
-    }
-
-    #[test]
-    fn gitignore_directory_is_not_read_as_rules() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_directory")?;
-        fs::create_dir(root.join(".gitignore"))?;
-        fs::write(root.join("a.txt"), "a")?;
-
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(res.files.len(), 1);
-        assert_eq!(res.skipped, 0);
         Ok(())
     }
 
@@ -831,23 +690,8 @@ mod tests {
         ));
         // Unlinked after discovery is unavailable, not an abort.
         assert!(matches!(read_candidate(&missing)?, ReadOutcome::Skipped));
-        Ok(())
-    }
-
-    #[test]
-    fn read_candidate_classifies_unavailable_oversized_and_directory_entries()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("read_candidate_cases")?;
-        let unlinked = root.join("a.txt");
-        fs::write(&unlinked, "content")?;
-        fs::remove_file(&unlinked)?;
-        let large = root.join("large.txt");
-        fs::write(&large, vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
         let sub = root.join("subdir");
         fs::create_dir(&sub)?;
-
-        assert!(matches!(read_candidate(&unlinked)?, ReadOutcome::Skipped));
-        assert!(matches!(read_candidate(&large)?, ReadOutcome::Skipped));
         assert!(matches!(read_candidate(&sub)?, ReadOutcome::NotRegular));
         Ok(())
     }

@@ -1,4 +1,5 @@
-use std::fmt::{Display, Formatter};
+use std::fmt::{self, Display, Formatter};
+use std::ops::Deref;
 
 /// Error text that may echo user input or a remote payload. It holds no control character (I-04):
 /// the only constructor sanitizes, so every error that stores one renders safely.
@@ -41,7 +42,7 @@ impl ErrorDetail {
     }
 }
 
-impl std::ops::Deref for ErrorDetail {
+impl Deref for ErrorDetail {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -56,7 +57,7 @@ impl PartialEq<str> for ErrorDetail {
 }
 
 impl Display for ErrorDetail {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
@@ -145,7 +146,7 @@ fn sanitized_counts(entries: &[(&str, usize)]) -> Vec<(ErrorDetail, usize)> {
 }
 
 impl Display for DomainError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Usage(message) => write!(f, "{message}"),
             Self::CandidateLimitExceeded(err) => {
@@ -182,7 +183,7 @@ impl Display for DomainError {
 }
 
 /// Formats `bytes` as a human-readable size (B/KiB/MiB, one decimal, exact ties rounded to even).
-fn fmt_size(f: &mut impl std::fmt::Write, bytes: usize) -> std::fmt::Result {
+fn fmt_size(f: &mut impl fmt::Write, bytes: usize) -> fmt::Result {
     const KIB: u128 = 1024;
     const MIB: u128 = 1024 * 1024;
 
@@ -214,14 +215,6 @@ impl std::error::Error for DomainError {}
 mod tests {
     use super::*;
     use crate::core::policy::{MAX_FILE_COUNT, MAX_OUTPUT_SIZE};
-
-    #[test]
-    fn output_too_large_message_derives_from_payload_limit() {
-        assert_eq!(
-            DomainError::output_too_large(7 * 1024 * 1024, &[]).to_string(),
-            "digest exceeds the 7 MiB output limit"
-        );
-    }
 
     #[test]
     fn format_size_boundary_cases() {
@@ -297,7 +290,7 @@ mod tests {
     }
 
     impl std::fmt::Write for FailingSink {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
             self.remaining = self.remaining.checked_sub(s.len()).ok_or(std::fmt::Error)?;
             Ok(())
         }
@@ -334,6 +327,11 @@ mod tests {
 
     #[test]
     fn overflow_diagnostics_sanitize_control_characters() {
+        assert_eq!(
+            DomainError::output_too_large(7 * 1024 * 1024, &[]).to_string(),
+            "digest exceeds the 7 MiB output limit"
+        );
+
         let candidates =
             DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &[("d\x1b]0;t\x07/", 3)])
                 .to_string();

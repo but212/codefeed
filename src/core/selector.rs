@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
+use std::str;
 
 use memchr::memchr;
 
@@ -267,7 +268,7 @@ fn classify_content(bytes: &[u8]) -> Option<&str> {
     if bytes.len() > MAX_FILE_SIZE_USIZE || memchr(0, bytes).is_some() {
         return None;
     }
-    std::str::from_utf8(bytes).ok()
+    str::from_utf8(bytes).ok()
 }
 
 /// Diagnostic ranking for candidate count overflow: selects up to `OVERFLOW_LARGEST_DIRECTORIES`
@@ -606,11 +607,7 @@ mod tests {
             assert_eq!(collection.files.len(), included, "{label}");
             assert_eq!(collection.skipped, skipped, "{label}");
         }
-        Ok(())
-    }
 
-    #[test]
-    fn finish_counts_skipped_across_mixed_observations() -> Result<(), DomainError> {
         let empty = Selector::new().finish("test".into(), None)?;
         assert_eq!(empty.files.len(), 0);
         assert_eq!(empty.skipped, 0);
@@ -880,18 +877,19 @@ mod tests {
             let got = top_largest(entries.iter().copied(), limit, str::cmp);
             assert_eq!(got, expected, "limit={limit}");
         }
-    }
 
-    #[test]
-    fn top_largest_uses_caller_tie_break() {
         let entries = [("src/", 4), ("src-test/", 4)];
         let by_component = |a: &str, b: &str| a.split('/').cmp(b.split('/'));
 
         // Byte order puts '-' (0x2D) before '/' (0x2F); component order has "src" < "src-test".
-        let by_byte = top_largest(entries, 2, str::cmp);
-        assert_eq!(by_byte, [("src-test/", 4), ("src/", 4)]);
-        let by_comp = top_largest(entries, 2, by_component);
-        assert_eq!(by_comp, [("src/", 4), ("src-test/", 4)]);
+        assert_eq!(
+            top_largest(entries, 2, str::cmp),
+            [("src-test/", 4), ("src/", 4)]
+        );
+        assert_eq!(
+            top_largest(entries, 2, by_component),
+            [("src/", 4), ("src-test/", 4)]
+        );
         assert_eq!(top_largest(entries, 1, str::cmp), [("src-test/", 4)]);
         assert_eq!(top_largest(entries, 1, by_component), [("src/", 4)]);
     }

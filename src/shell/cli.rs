@@ -2,9 +2,10 @@
 
 use std::fmt::Display;
 
-use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
+use crate::core::cli::{CliAction, HELP, VERSION, parse};
+use crate::core::render::completion_message;
 use crate::core::source::OutputTarget;
-use crate::shell::{ingest, write_line, write_stderr_line};
+use crate::shell::{ingest, write_stderr_line, write_stdout_line};
 
 /// Executes the command-line interface entry point.
 ///
@@ -42,11 +43,6 @@ where
         OutputTarget::Stdout => write_stderr_line(&message),
     }
     0
-}
-
-/// Writes one line to stdout. A closed stdout is not an error, so the failure is dropped.
-fn write_stdout_line(line: &str) {
-    write_line(std::io::stdout().lock(), line);
 }
 
 /// Writes one `error:` line to stderr and returns the failure exit code.

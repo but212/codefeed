@@ -4,7 +4,7 @@
 //! both validate the file and compile its rules. No later step reads it again.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec;
@@ -14,9 +14,9 @@ use ignore::gitignore::Gitignore;
 use crate::core::error::DomainError;
 use crate::core::path::{AdmittedDir, Candidate, admit_dir, classify_leaf};
 use crate::core::policy::{
-    ExcludePatterns, MAX_DIR_ENTRIES, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, compile_gitignore,
-    is_hidden_segment,
+    ExcludePatterns, MAX_DIR_ENTRIES, MAX_FILE_SIZE_USIZE, compile_gitignore, is_hidden_segment,
 };
+use crate::shell::local::read_capped;
 use crate::shell::{IngestError, io_error_at, sanitized_io_error};
 
 /// Depth-first walk in file-name order. The frames are the directories on the current path, innermost last.
@@ -171,10 +171,7 @@ fn read_rules(dir: &Path) -> Result<Gitignore, IngestError> {
         ));
     }
     let file = fs::File::open(&gitignore).map_err(|err| io_error_at(&gitignore, &err))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_SIZE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|err| io_error_at(&gitignore, &err))?;
+    let bytes = read_capped(file, 0).map_err(|err| io_error_at(&gitignore, &err))?;
     if bytes.len() > MAX_FILE_SIZE_USIZE {
         return Err(sanitized_io_error(
             io::ErrorKind::FileTooLarge,
@@ -521,6 +518,98 @@ mod tests {
             matches!(&err, Some(IngestError::Domain(DomainError::InvalidMetadata(msg))) if msg.contains("exceeds")),
             "expected directory entry limit failure, got: {err:?}"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("unreadable_gitignore")?;
+        let gitignore = root.join(".gitignore");
+        fs::write(&gitignore, "secret.txt\n")?;
+        fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
+
+        let res = read_rules(&root);
+        let _ = fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0644));
+
+        let err = res.unwrap_err();
+        assert!(
+            matches!(&err, IngestError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
+            "expected IngestError::Io with ErrorKind::PermissionDenied, got: {err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_gitignore_content_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
+        let cases: [(&str, Vec<u8>, io::ErrorKind); 2] = [
+            (
+                "non_utf8_gitignore",
+                b"# caf\xe9\nsecret.txt\n".to_vec(),
+                io::ErrorKind::InvalidData,
+            ),
+            (
+                "oversized_gitignore",
+                vec![b'#'; MAX_FILE_SIZE_USIZE + 1],
+                io::ErrorKind::FileTooLarge,
+            ),
+        ];
+        for (name, content, kind) in cases {
+            let root = temp_dir(name)?;
+            fs::write(root.join(".gitignore"), content)?;
+
+            let err = read_rules(&root).unwrap_err();
+            assert!(
+                matches!(&err, IngestError::Io(io_err) if io_err.kind() == kind),
+                "{name}: expected IngestError::Io with {kind:?}, got: {err:?}"
+            );
+            assert!(err.to_string().contains(".gitignore"), "{name}: {err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gitignore_at_size_limit_is_read_in_full() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("gitignore_at_limit")?;
+        // The rule sits on the last line, so it applies only if the whole file is parsed.
+        let mut content = vec![b'#'; MAX_FILE_SIZE_USIZE - b"\nsecret.txt".len()];
+        content.extend_from_slice(b"\nsecret.txt");
+        fs::write(root.join(".gitignore"), content)?;
+
+        let rules = read_rules(&root)?;
+        assert!(rules.matched(root.join("secret.txt"), false).is_ignore());
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
+    )]
+    #[test]
+    fn symlinked_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("symlinked_gitignore")?;
+        let rules = root.join("rules.txt");
+        fs::write(&rules, "secret.txt\n")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&rules, root.join(".gitignore"))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&rules, root.join(".gitignore"))?;
+
+        let err = read_rules(&root).unwrap_err();
+        assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
+        assert!(err.to_string().contains(".gitignore"), "got: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn gitignore_directory_is_not_read_as_rules() -> Result<(), Box<dyn std::error::Error>> {
+        let root = temp_dir("gitignore_directory")?;
+        fs::create_dir(root.join(".gitignore"))?;
+
+        assert!(read_rules(&root)?.is_empty());
         Ok(())
     }
 

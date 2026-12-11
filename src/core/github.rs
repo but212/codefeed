@@ -3,8 +3,10 @@
 
 use std::fmt::{Display, Formatter, Result, Write as _};
 use std::num::IntErrorKind;
+use std::str;
 use std::time::{Duration, UNIX_EPOCH};
 
+use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
 use crate::core::error::ErrorDetail;
@@ -62,7 +64,7 @@ pub(crate) fn tarball_url(
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
 pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
-    std::str::from_utf8(bytes).ok()?.lines().find_map(|line| {
+    str::from_utf8(bytes).ok()?.lines().find_map(|line| {
         let trimmed = line.trim_ascii();
         let payload = match trimmed.split_once(' ') {
             Some((len, rest)) if len.bytes().all(|b| b.is_ascii_digit()) => rest,
@@ -241,9 +243,9 @@ impl RateLimitHeaders {
         reset: Option<&[u8]>,
         now_secs: u64,
     ) -> Self {
-        let retry_text = retry_after.and_then(|b| std::str::from_utf8(b).ok());
+        let retry_text = retry_after.and_then(|b| str::from_utf8(b).ok());
         let delay = retry_text
-            .and_then(|v| httpdate::parse_http_date(v.trim()).ok())
+            .and_then(|v| parse_http_date(v.trim()).ok())
             .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
             .map(|d| wait_until(d.as_secs(), now_secs))
             .or_else(|| {
@@ -256,11 +258,11 @@ impl RateLimitHeaders {
         }
 
         let quota_exhausted = remaining
-            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|b| str::from_utf8(b).ok())
             .is_some_and(|v| v.trim() == "0");
         if quota_exhausted {
             let retry_after = reset
-                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|b| str::from_utf8(b).ok())
                 .and_then(parse_saturating_u64)
                 .map(|secs| wait_until(secs, now_secs));
             Self::Limited { retry_after }
@@ -499,6 +501,7 @@ mod tests {
     #[test]
     fn api_error_message_keeps_literal_contract_text() {
         // Literal anchors for the oracle in `api_error_message_is_exact_for_every_http_status_code_and_auth`.
+        assert_eq!(TOKEN_ENV_VARS, ["GITHUB_TOKEN", "GH_TOKEN"]);
         const TOKEN_HINT: &str =
             "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
         let err = api_error(
@@ -533,15 +536,6 @@ mod tests {
                 format!("HTTP 404: x (retry available in {expected_secs}s)"),
                 "retry {retry:?}"
             );
-        }
-    }
-
-    #[test]
-    fn token_hint_names_every_token_env_var_in_lookup_order() {
-        assert_eq!(TOKEN_ENV_VARS, ["GITHUB_TOKEN", "GH_TOKEN"]);
-        let message = api_error(403, b"x", None, Auth::Anonymous).to_string();
-        for var in TOKEN_ENV_VARS {
-            assert!(message.contains(var), "{var} missing from: {message}");
         }
     }
 
@@ -753,27 +747,7 @@ mod tests {
                 "retry-after={retry_after:?} remaining={remaining:?} reset={reset:?} now={now}"
             );
         }
-    }
 
-    #[test]
-    fn equivalent_rate_limit_signals_parse_to_the_same_facts() {
-        let parse = RateLimitHeaders::parse;
-        assert_eq!(
-            parse(Some(b"soon"), None, None, 100),
-            parse(None, Some(b"0"), None, 100)
-        );
-        assert_eq!(
-            parse(Some(b"2"), None, None, 100),
-            parse(None, Some(b"0"), Some(b"102"), 100)
-        );
-        assert_eq!(
-            parse(Some(b"0"), None, None, 100),
-            parse(None, Some(b"0"), Some(b"100"), 100)
-        );
-    }
-
-    #[test]
-    fn overflowing_retry_after_seconds_exceed_the_retry_cap() {
         for value in [
             &b"18446744073709551616"[..],
             &b"999999999999999999999999999999"[..],
@@ -793,6 +767,20 @@ mod tests {
                 "{value:?}"
             );
         }
+
+        let parse = RateLimitHeaders::parse;
+        assert_eq!(
+            parse(Some(b"soon"), None, None, 100),
+            parse(None, Some(b"0"), None, 100)
+        );
+        assert_eq!(
+            parse(Some(b"2"), None, None, 100),
+            parse(None, Some(b"0"), Some(b"102"), 100)
+        );
+        assert_eq!(
+            parse(Some(b"0"), None, None, 100),
+            parse(None, Some(b"0"), Some(b"100"), 100)
+        );
     }
 
     #[test]

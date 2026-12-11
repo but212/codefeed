@@ -1,15 +1,18 @@
-use std::process::{Command, Stdio};
+use std::env;
+use std::error::Error;
+use std::fs;
+use std::io;
+use std::process::{Command, Output, Stdio};
 
 #[path = "../src/shell/testing/temp_dir.rs"]
 mod temp_dir;
 use temp_dir::TempDirGuard;
 
-// CLI integration tests only pass the fixture path to the child process and do not compare canonicalized paths.
 fn temp_dir(label: &str) -> TempDirGuard {
-    TempDirGuard::create_in(&std::env::temp_dir(), label).expect("create CLI fixture directory")
+    TempDirGuard::new(label).expect("create CLI fixture directory")
 }
 
-fn run(args: &[&str]) -> std::process::Output {
+fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codefeed"))
         .args(args)
         .output()
@@ -62,9 +65,9 @@ fn invalid_invocation_exits_one_with_an_error_line() {
 }
 
 #[test]
-fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn std::error::Error>> {
+fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
     let root = temp_dir("default_and_stdout");
-    std::fs::write(root.join("visible.txt"), "visible")?;
+    fs::write(root.join("visible.txt"), "visible")?;
 
     let dash_output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
         .current_dir(&root)
@@ -98,13 +101,13 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn std::error
         file_stdout.contains("Wrote digest.txt (1 files, 0 skipped, ~"),
         "stdout: {file_stdout}"
     );
-    assert_eq!(std::fs::read(root.join("digest.txt"))?, dash_output.stdout);
+    assert_eq!(fs::read(root.join("digest.txt"))?, dash_output.stdout);
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn std::error::Error>> {
+fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn Error>> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
@@ -121,8 +124,8 @@ fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn std::
         let source = OsStr::from_bytes(&source);
         let explicit_source = OsStr::from_bytes(&explicit_source);
         let directory = root.join(explicit_source);
-        std::fs::create_dir_all(&directory)?;
-        std::fs::write(directory.join("visible.txt"), "visible")?;
+        fs::create_dir_all(&directory)?;
+        fs::write(directory.join("visible.txt"), "visible")?;
 
         let ambiguous = Command::new(env!("CARGO_BIN_EXE_codefeed"))
             .current_dir(&root)
@@ -172,17 +175,17 @@ fn help_after_non_utf8_source_exits_successfully() {
 }
 
 #[test]
-fn text_and_xml_stdout_bytes_are_stable() -> Result<(), Box<dyn std::error::Error>> {
+fn text_and_xml_stdout_bytes_are_stable() -> Result<(), Box<dyn Error>> {
     let temp = temp_dir("golden");
     let root = temp.join("fixture");
-    std::fs::create_dir_all(root.join("src/nested/deep"))?;
-    std::fs::create_dir_all(root.join("bin"))?;
-    std::fs::write(root.join("README.md"), "# fixture\n")?;
-    std::fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
-    std::fs::write(root.join("src/nested/deep/mod.rs"), "pub mod deep;\n")?;
-    std::fs::write(root.join("bin/tool.bin"), [0u8, 1, 2])?;
-    std::fs::write(root.join(".hidden"), "secret\n")?;
-    std::fs::write(root.join("Cargo.lock"), "[lockfile]\n")?;
+    fs::create_dir_all(root.join("src/nested/deep"))?;
+    fs::create_dir_all(root.join("bin"))?;
+    fs::write(root.join("README.md"), "# fixture\n")?;
+    fs::write(root.join("src/lib.rs"), "pub fn lib() {}\n")?;
+    fs::write(root.join("src/nested/deep/mod.rs"), "pub mod deep;\n")?;
+    fs::write(root.join("bin/tool.bin"), [0u8, 1, 2])?;
+    fs::write(root.join(".hidden"), "secret\n")?;
+    fs::write(root.join("Cargo.lock"), "[lockfile]\n")?;
     let root = root.to_str().expect("UTF-8 temp path");
 
     let expected_text = r"Repository: fixture
@@ -253,14 +256,14 @@ pub mod deep;
 #[test]
 fn closed_output_pipes_do_not_panic() {
     let fixture = temp_dir("closed_pipe");
-    std::fs::write(fixture.join("a.txt"), "hello\n").expect("fixture should be written");
+    fs::write(fixture.join("a.txt"), "hello\n").expect("fixture should be written");
     let fixture_arg = fixture.to_str().expect("temp path should be UTF-8");
 
     // The read ends are dropped before spawn, so every child write sees a broken pipe.
     let cases: [(&[&str], i32); 2] = [(&[fixture_arg, "-o", "-"], 0), (&["--bogus"], 1)];
     for (args, expected_code) in cases {
-        let (stdout_reader, stdout_writer) = std::io::pipe().expect("stdout pipe");
-        let (stderr_reader, stderr_writer) = std::io::pipe().expect("stderr pipe");
+        let (stdout_reader, stdout_writer) = io::pipe().expect("stdout pipe");
+        let (stderr_reader, stderr_writer) = io::pipe().expect("stderr pipe");
         drop(stdout_reader);
         drop(stderr_reader);
         let status = Command::new(env!("CARGO_BIN_EXE_codefeed"))
