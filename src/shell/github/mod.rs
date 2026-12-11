@@ -34,7 +34,7 @@ mod tests {
     use tar::EntryType;
 
     #[test]
-    fn collect_fetches_and_parses_remote_tarball() {
+    fn collect_handles_remote_tarball_errors_and_stream_drops() {
         let gz_basic = gzip_tarball(&[("repo-root/file.txt", b"hello github", EntryType::Regular)]);
         let gz_pax = gzip_tarball(&[
             (
@@ -45,9 +45,21 @@ mod tests {
             ("repo-root/src/main.rs", b"fn main() {}", EntryType::Regular),
             ("repo-root/app.log", b"ignored log", EntryType::Regular),
         ]);
-        let server = MockServer::spawn(2, move |index, _req, _port| match index {
+        let truncated = gz_basic[..16].to_vec();
+        let server = MockServer::spawn(4, move |index, _req, _port| match index {
             0 => tarball_response(&gz_basic),
-            _ => tarball_response(&gz_pax),
+            1 => tarball_response(&gz_pax),
+            2 => {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                    .to_vec()
+            }
+            _ => {
+                let mut response =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"
+                        .to_vec();
+                response.extend_from_slice(&truncated);
+                response
+            }
         });
 
         let owner = GithubOwner::new("test-owner").unwrap();
@@ -79,22 +91,7 @@ mod tests {
         let pax_files: Vec<_> = with_pax.files.iter().map(|file| file.path).collect();
         assert_eq!(pax_files, ["src/main.rs"]);
 
-        let requests = server.join();
-        assert_eq!(requests.len(), 2);
-        assert!(requests[0].contains("/repos/test-owner/test-repo/tarball/main"));
-        assert!(requests[1].contains("/repos/test-owner/test-repo/tarball/feature%2Fx"));
-    }
-
-    #[test]
-    fn collect_reports_remote_error_status() {
-        let server = MockServer::spawn(1, |_index, _req, _port| {
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-                .to_vec()
-        });
-
-        let owner = GithubOwner::new("test-owner").unwrap();
-        let repo = GithubName::new("test-repo").unwrap();
-        let Err(err) = collect(
+        let Err(api_err) = collect(
             &server.url(""),
             &owner,
             &repo,
@@ -103,40 +100,26 @@ mod tests {
         ) else {
             panic!("expected 404 to fail collection");
         };
-        assert!(matches!(err, IngestError::Api(_)), "{err}");
-        let requests = server.join();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(
-            requests[0].split_ascii_whitespace().nth(1),
-            Some("/repos/test-owner/test-repo/tarball")
-        );
-    }
+        assert!(matches!(api_err, IngestError::Api(_)), "{api_err}");
 
-    #[test]
-    fn stream_drop_mid_body_is_http() {
-        let gz_bytes = gzip_tarball(&[("repo-root/file.txt", &b"hello"[..], EntryType::Regular)]);
-        let truncated = gz_bytes[..16].to_vec();
-
-        let server = MockServer::spawn(1, move |_index, _req, _port| {
-            let mut response =
-                b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n".to_vec();
-            response.extend_from_slice(&truncated);
-            response
-        });
-
-        let owner = GithubOwner::new("test-owner").unwrap();
-        let repo = GithubName::new("test-repo").unwrap();
-        let Err(err) = collect(
+        let Err(http_err) = collect(
             &server.url(""),
             &owner,
             &repo,
             None,
             &ExcludePatterns::default(),
         ) else {
-            panic!("expected error");
+            panic!("expected mid-body stream drop to fail");
         };
-        assert!(matches!(err, IngestError::Http(_)), "{err}");
+        assert!(matches!(http_err, IngestError::Http(_)), "{http_err}");
 
-        server.join();
+        let requests = server.join();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].contains("/repos/test-owner/test-repo/tarball/main"));
+        assert!(requests[1].contains("/repos/test-owner/test-repo/tarball/feature%2Fx"));
+        assert_eq!(
+            requests[2].split_ascii_whitespace().nth(1),
+            Some("/repos/test-owner/test-repo/tarball")
+        );
     }
 }

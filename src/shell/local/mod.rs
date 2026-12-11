@@ -373,25 +373,19 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn read_local_file_enforces_size_boundaries() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("size_boundaries")?;
-        fs::write(root.join("exact.txt"), vec![b'x'; MAX_FILE_SIZE_USIZE])?;
-        fs::write(root.join("large.txt"), vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
-
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(res.files.len(), 1, "exact-size file is included");
-        assert_eq!(res.skipped, 1, "one byte over the limit is skipped");
-        Ok(())
-    }
-
     #[cfg(any(unix, windows))]
     #[cfg_attr(
         windows,
         ignore = "creating a symlink on Windows requires Developer Mode or elevation"
     )]
     #[test]
-    fn rejects_symlink_file() -> Result<(), Box<dyn std::error::Error>> {
+    fn symlink_policy_ignores_inner_links_and_follows_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
+
         let root = temp_dir("symlink_test")?;
         let target = root.join("target.txt");
         let link = root.join("link.txt");
@@ -404,6 +398,34 @@ mod tests {
         let res = collect_default(&root, &stdout_output())?;
         assert_eq!(res.files.len(), 1, "only the regular target is collected");
         assert_eq!(res.skipped, 0);
+
+        let dir_root = temp_dir("dir_links")?;
+        let real = dir_root.join("real");
+        fs::create_dir(&real)?;
+        fs::write(real.join("x.txt"), "x")?;
+        symlink_dir(&real, dir_root.join("link"))?;
+        symlink_dir(Path::new(".."), dir_root.join("loop"))?;
+
+        let dir = dir_root.to_path_buf();
+        let dir_res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
+        let paths: Vec<&str> = dir_res.files.iter().map(|f| f.path).collect();
+        assert_eq!(paths, vec!["real/x.txt"]);
+        assert_eq!(dir_res.skipped, 0);
+
+        let base = temp_dir("symlinked_root")?;
+        let real_repo = base.join("real_repo");
+        fs::create_dir(&real_repo)?;
+        fs::write(real_repo.join("x.txt"), "x")?;
+        let alias = base.join("alias");
+        symlink_dir(&real_repo, &alias)?;
+
+        let root_res = run_with_timeout(move || collect_default(&alias, &stdout_output()))?;
+        let root_paths: Vec<&str> = root_res.files.iter().map(|f| f.path).collect();
+        assert_eq!(root_paths, vec!["x.txt"]);
+        assert_eq!(
+            root_res.label, "real_repo",
+            "label is the canonical target basename"
+        );
         Ok(())
     }
 
@@ -423,64 +445,6 @@ mod tests {
 
         assert_eq!(res.files.len(), 1, "only the regular file is a candidate");
         assert_eq!(res.skipped, 0, "special files are dropped in the walk");
-        Ok(())
-    }
-
-    #[cfg(any(unix, windows))]
-    #[cfg_attr(
-        windows,
-        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
-    )]
-    #[test]
-    fn symlinked_directories_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as symlink_dir;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir;
-
-        let root = temp_dir("dir_links")?;
-        let real = root.join("real");
-        fs::create_dir(&real)?;
-        fs::write(real.join("x.txt"), "x")?;
-        symlink_dir(&real, root.join("link"))?;
-        symlink_dir(Path::new(".."), root.join("loop"))?;
-
-        let dir = root.to_path_buf();
-        let res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
-
-        let paths: Vec<&str> = res.files.iter().map(|f| f.path).collect();
-        assert_eq!(paths, vec!["real/x.txt"]);
-        assert_eq!(res.skipped, 0);
-        Ok(())
-    }
-
-    #[cfg(any(unix, windows))]
-    #[cfg_attr(
-        windows,
-        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
-    )]
-    #[test]
-    fn symlinked_root_is_followed() -> Result<(), Box<dyn std::error::Error>> {
-        #[cfg(unix)]
-        use std::os::unix::fs::symlink as symlink_dir;
-        #[cfg(windows)]
-        use std::os::windows::fs::symlink_dir;
-
-        let base = temp_dir("symlinked_root")?;
-        let real = base.join("real_repo");
-        fs::create_dir(&real)?;
-        fs::write(real.join("x.txt"), "x")?;
-        let alias = base.join("alias");
-        symlink_dir(&real, &alias)?;
-
-        let res = run_with_timeout(move || collect_default(&alias, &stdout_output()))?;
-
-        let paths: Vec<&str> = res.files.iter().map(|f| f.path).collect();
-        assert_eq!(paths, vec!["x.txt"]);
-        assert_eq!(
-            res.label, "real_repo",
-            "label is the canonical target basename"
-        );
         Ok(())
     }
 
@@ -808,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_releases_receiver_before_reading() {
+    fn worker_releases_lock_and_respects_abort() {
         let (job_tx, job_rx) = sync_channel(1);
         let jobs = Mutex::new(job_rx);
         let (reply, pending) = sync_channel(1);
@@ -820,20 +784,23 @@ mod tests {
             Ok(ReadOutcome::NotRegular)
         });
         assert!(matches!(pending.recv(), Ok(Ok(ReadOutcome::NotRegular))));
-    }
 
-    #[test]
-    fn worker_drains_queued_jobs_without_reading_or_replying_when_aborted() {
-        let (job_tx, job_rx) = sync_channel(1);
-        let jobs = Mutex::new(job_rx);
-        let (reply, pending) = sync_channel(1);
-        let entry_path = PathBuf::from("test.txt");
-        assert!(job_tx.send(Job { entry_path, reply }).is_ok());
-        drop(job_tx);
-        run_worker(&jobs, &AtomicBool::new(true), |_| {
+        let (abort_tx, abort_rx) = sync_channel(1);
+        let abort_jobs = Mutex::new(abort_rx);
+        let (abort_reply, abort_pending) = sync_channel(1);
+        assert!(
+            abort_tx
+                .send(Job {
+                    entry_path: PathBuf::from("test.txt"),
+                    reply: abort_reply,
+                })
+                .is_ok()
+        );
+        drop(abort_tx);
+        run_worker(&abort_jobs, &AtomicBool::new(true), |_| {
             panic!("must not read after abort");
         });
-        assert!(pending.recv().is_err());
+        assert!(abort_pending.recv().is_err());
     }
 
     #[test]

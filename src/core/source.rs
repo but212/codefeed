@@ -441,13 +441,9 @@ mod tests {
         assert!(
             matches!(GitRef::new(".."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
         );
-    }
 
-    #[test]
-    fn git_ref_releases_large_buffer_when_trimming() {
         let mut padded = String::from("  main");
         padded.push_str(&" ".repeat(64 * 1024));
-
         let reference = GitRef::new(padded).unwrap();
         assert_eq!(&*reference, "main");
         assert_eq!(reference.0.capacity(), String::from("main").capacity());
@@ -646,6 +642,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "combined identifier validation and alphabet table"
+    )]
     fn source_github_constructor_validates_identifiers() {
         let valid = Source::github("rust-lang", "cargo", None).unwrap();
         assert_eq!(
@@ -727,10 +727,7 @@ mod tests {
                 "{owner}"
             );
         }
-    }
 
-    #[test]
-    fn github_name_accepts_exactly_the_name_alphabet() {
         for byte in 0..128u8 {
             let c = char::from(byte);
             let in_alphabet = c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
@@ -745,7 +742,7 @@ mod tests {
                 "single {c:?}"
             );
         }
-        assert!(!GithubName::new("a\u{e9}").is_ok());
+        assert!(GithubName::new("a\u{e9}").is_err());
 
         for accepted in [
             "a",
@@ -762,7 +759,7 @@ mod tests {
             assert!(GithubName::new(accepted).is_ok(), "{accepted:?}");
         }
         for rejected in ["", ".", "..", ".git", &"x".repeat(GITHUB_NAME_MAX_LEN + 1)] {
-            assert!(!GithubName::new(rejected).is_ok(), "{rejected:?}");
+            assert!(GithubName::new(rejected).is_err(), "{rejected:?}");
         }
     }
 }

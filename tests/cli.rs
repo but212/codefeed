@@ -50,18 +50,33 @@ fn help_and_version_exit_successfully_without_ingesting() {
 
 #[test]
 fn invalid_invocation_exits_one_with_an_error_line() {
-    let output = run(&[".", "--unknown"]);
-    assert_eq!(output.status.code(), Some(1), "output: {output:?}");
-    assert!(output.stdout.is_empty(), "output: {output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("error: unknown option: --unknown"),
-        "stderr: {stderr}"
-    );
-    assert!(
-        !stderr.contains("error: invalid source: unknown option"),
-        "stderr: {stderr}"
-    );
+    let root = temp_dir("missing_source");
+    let missing = root.join("does_not_exist");
+    let missing_arg = missing.to_str().expect("temp path should be UTF-8");
+
+    for (args, expected_stderr, forbidden_stderr) in [
+        (
+            &[".", "--unknown"][..],
+            "error: unknown option: --unknown",
+            Some("error: invalid source: unknown option"),
+        ),
+        (&[missing_arg][..], "error: ", None),
+    ] {
+        let output = run(args);
+        assert_eq!(output.status.code(), Some(1), "args: {args:?}, {output:?}");
+        assert!(output.stdout.is_empty(), "args: {args:?}, {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_stderr),
+            "args: {args:?}, stderr: {stderr}"
+        );
+        if let Some(forbidden) = forbidden_stderr {
+            assert!(
+                !stderr.contains(forbidden),
+                "args: {args:?}, stderr: {stderr}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -150,6 +165,29 @@ fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn Error
         );
         assert!(String::from_utf8_lossy(&explicit.stdout).contains("FILE: visible.txt"));
     }
+    Ok(())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[test]
+fn accepts_non_utf8_local_source_and_output_paths() -> Result<(), Box<dyn Error>> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let parent = temp_dir("non_utf8");
+    let source = parent.join(OsString::from_vec(b"source-\xff".to_vec()));
+    let output_path = source.join("digest.txt");
+    fs::create_dir_all(&source)?;
+    fs::write(source.join("visible.txt"), "visible")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
+        .arg(&source)
+        .arg("--output")
+        .arg(&output_path)
+        .output()?;
+
+    assert!(output.status.success(), "output: {output:?}");
+    assert!(output_path.is_file());
     Ok(())
 }
 

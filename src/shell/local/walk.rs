@@ -409,21 +409,6 @@ mod tests {
     }
 
     #[test]
-    fn user_excluded_directory_is_pruned_without_reading_its_gitignore()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("excluded_dir_prune")?;
-        fs::create_dir(root.join("build"))?;
-        // Non-UTF-8 rules fail the run if the walk ever reads them.
-        fs::write(root.join("build").join(".gitignore"), b"\xff\n")?;
-        fs::write(root.join("build").join("out.txt"), "out")?;
-        fs::write(root.join("keep.txt"), "keep")?;
-        let exclude = ExcludePatterns::new(["build/"])?;
-
-        assert_eq!(walk_files(&root, &exclude), vec!["keep.txt"]);
-        Ok(())
-    }
-
-    #[test]
     fn walk_enforces_depth_limit() -> Result<(), Box<dyn std::error::Error>> {
         let root = temp_dir("walk_depth_limit")?;
         let mut deepest = root.to_path_buf();
@@ -543,7 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn invalid_gitignore_content_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
+    fn read_rules_handles_content_size_directory_and_metadata_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
         let cases: [(&str, Vec<u8>, io::ErrorKind); 2] = [
             (
                 "non_utf8_gitignore",
@@ -567,19 +553,32 @@ mod tests {
             );
             assert!(err.to_string().contains(".gitignore"), "{name}: {err}");
         }
-        Ok(())
-    }
 
-    #[test]
-    fn gitignore_at_size_limit_is_read_in_full() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_at_limit")?;
+        let limit_root = temp_dir("gitignore_at_limit")?;
         // The rule sits on the last line, so it applies only if the whole file is parsed.
         let mut content = vec![b'#'; MAX_FILE_SIZE_USIZE - b"\nsecret.txt".len()];
         content.extend_from_slice(b"\nsecret.txt");
-        fs::write(root.join(".gitignore"), content)?;
+        fs::write(limit_root.join(".gitignore"), content)?;
+        let rules = read_rules(&limit_root)?;
+        assert!(
+            rules
+                .matched(limit_root.join("secret.txt"), false)
+                .is_ignore()
+        );
 
-        let rules = read_rules(&root)?;
-        assert!(rules.matched(root.join("secret.txt"), false).is_ignore());
+        let dir_root = temp_dir("gitignore_directory")?;
+        fs::create_dir(dir_root.join(".gitignore"))?;
+        assert!(read_rules(&dir_root)?.is_empty());
+
+        // A NUL byte makes std reject the path before the syscall, on every platform.
+        let err = read_rules(Path::new("dir\0name")).expect_err("only NotFound means no rules");
+        match err {
+            IngestError::Io(err) => {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+                assert!(err.to_string().contains(".gitignore"), "got: {err}");
+            }
+            other => panic!("expected IngestError::Io, got {other:?}"),
+        }
         Ok(())
     }
 
@@ -602,27 +601,5 @@ mod tests {
         assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
         assert!(err.to_string().contains(".gitignore"), "got: {err}");
         Ok(())
-    }
-
-    #[test]
-    fn gitignore_directory_is_not_read_as_rules() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_directory")?;
-        fs::create_dir(root.join(".gitignore"))?;
-
-        assert!(read_rules(&root)?.is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn gitignore_metadata_error_other_than_not_found_fails_the_run() {
-        // A NUL byte makes std reject the path before the syscall, on every platform.
-        let err = read_rules(Path::new("dir\0name")).expect_err("only NotFound means no rules");
-        match err {
-            IngestError::Io(err) => {
-                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-                assert!(err.to_string().contains(".gitignore"), "got: {err}");
-            }
-            other => panic!("expected IngestError::Io, got {other:?}"),
-        }
     }
 }

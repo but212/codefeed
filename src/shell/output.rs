@@ -356,35 +356,33 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn resolve_output_target_resolves_symlinked_parent() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("output_symlink_parent")?;
-        let real_dir = root.join("real");
-        fs::create_dir_all(&real_dir)?;
-        let link_dir = root.join("link");
-        symlink(&real_dir, &link_dir)?;
-
-        let output_via_link = link_dir.join("digest.txt");
-        let output_via_real = real_dir.join("digest.txt");
-        fs::write(&output_via_real, "test")?;
-
-        let resolved = resolve_file(output_via_link)?;
-        let canonical_real = fs::canonicalize(&output_via_real)?;
-        assert_eq!(resolved, canonical_real);
-        Ok(())
-    }
-
     #[cfg(any(unix, windows))]
     #[cfg_attr(
         windows,
         ignore = "creating a symlink on Windows requires Developer Mode or elevation"
     )]
     #[test]
-    fn resolve_output_target_preserves_symlink_leaf_and_protects_target()
+    fn resolve_output_target_resolves_parent_and_preserves_symlink_leaf()
     -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let root = temp_dir("output_symlink_parent")?;
+            let real_dir = root.join("real");
+            fs::create_dir_all(&real_dir)?;
+            let link_dir = root.join("link");
+            symlink(&real_dir, &link_dir)?;
+
+            let output_via_link = link_dir.join("digest.txt");
+            let output_via_real = real_dir.join("digest.txt");
+            fs::write(&output_via_real, "test")?;
+
+            let resolved = resolve_file(output_via_link)?;
+            let canonical_real = fs::canonicalize(&output_via_real)?;
+            assert_eq!(resolved, canonical_real);
+        }
+
         let root = temp_dir("output_symlink_leaf")?;
         let src_file = root.join("lib.rs");
         fs::write(&src_file, "original content")?;
@@ -421,28 +419,6 @@ mod tests {
         let long_output = root.join("a".repeat(244));
         write_atomic(&long_output, b"new")?;
         assert_eq!(fs::read(&long_output)?, b"new");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn preserves_previous_output_on_atomic_failure() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_dir("atomic_failure")?;
-        let output = root.join("digest.txt");
-        fs::write(&output, "previous")?;
-        // A read-only directory rejects the temporary file, so the write fails before the rename.
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
-
-        let result = write_atomic(&output, b"new");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-
-        assert!(
-            result.is_err(),
-            "write into a read-only directory must fail"
-        );
-        assert_eq!(fs::read_to_string(&output)?, "previous");
         Ok(())
     }
 
@@ -502,6 +478,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             use std::os::unix::fs::symlink;
 
             let loop_a = root.join("loop_a");
@@ -517,6 +494,21 @@ mod tests {
                 0,
                 "temporary file must be unlinked when write_atomic fails during metadata check"
             );
+
+            let ro_root = temp_dir("atomic_failure")?;
+            let ro_output = ro_root.join("digest.txt");
+            fs::write(&ro_output, "previous")?;
+            // A read-only directory rejects the temporary file, so the write fails before the rename.
+            fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o500))?;
+
+            let ro_result = write_atomic(&ro_output, b"new");
+            fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o700))?;
+
+            assert!(
+                ro_result.is_err(),
+                "write into a read-only directory must fail"
+            );
+            assert_eq!(fs::read_to_string(&ro_output)?, "previous");
         }
         Ok(())
     }

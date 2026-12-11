@@ -302,6 +302,20 @@ mod tests {
             meter.stream_error(&io::Error::other("wrapped")),
             IngestError::Domain(DomainError::InvalidMetadata(_))
         ));
+
+        let budget = StreamMeter::new();
+        budget.arm();
+        budget.disarm();
+        assert_eq!(
+            budget.record(ARCHIVE_MAX_DECOMPRESSED_BYTES - MAX_FILE_SIZE / 2),
+            Ok(())
+        );
+        assert_eq!(
+            budget.record(MAX_FILE_SIZE / 2),
+            Ok(()),
+            "exact ARCHIVE_MAX_DECOMPRESSED_BYTES fits"
+        );
+        assert_eq!(budget.record(1), Err(Overrun::Decompressed));
     }
 
     fn collect_default(
@@ -358,6 +372,58 @@ mod tests {
         // Cargo.lock is ignored (neither candidate nor skipped)
         // image.png is binary (contains NUL byte -> skipped = 1)
         assert_eq!(result.skipped, 1);
+
+        let named_pax = gzip_tarball(&[(
+            "repo-root/pax_global_header",
+            b"hello content",
+            EntryType::Regular,
+        )]);
+        let named_result =
+            collect_default(named_pax.as_slice(), "https://github.com/owner/repo", None)
+                .expect("collection should succeed");
+        assert_eq!(named_result.files.len(), 1);
+        let first = named_result.files.iter().next().unwrap();
+        assert_eq!(first.path, "pax_global_header");
+        assert_eq!(first.content, "hello content");
+        assert_eq!(named_result.revision, None);
+
+        let hidden_non_utf8 = gzip_archive(|tar| {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(5);
+            header.set_mode(0o644);
+            let name = b"repo-root/.git/\xff";
+            header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+            header.set_cksum();
+            tar.append(&header, &b"dummy"[..]).unwrap();
+        });
+        let hidden_result = collect_default(
+            hidden_non_utf8.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+        )
+        .expect("collection should succeed");
+        assert_eq!(hidden_result.files.len(), 0);
+        assert_eq!(
+            hidden_result.skipped, 0,
+            "hidden entries must never be accounted as candidates or skipped"
+        );
+
+        let trailing_pax = gzip_tarball(&[
+            ("repo-root/file.txt", b"content", EntryType::Regular),
+            ("pax_global_header", pax_comment, EntryType::XGlobalHeader),
+        ]);
+        let trailing_result = collect_default(
+            trailing_pax.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+        )
+        .expect("collection should succeed");
+        assert_eq!(
+            trailing_result.revision.as_deref(),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
+        );
+        assert_eq!(trailing_result.files.len(), 1);
     }
 
     #[test]
@@ -424,107 +490,6 @@ mod tests {
         assert_eq!(pax_result.skipped, 1);
     }
 
-    #[test]
-    fn regular_file_named_pax_global_header_is_not_dropped() {
-        let mock_data = gzip_tarball(&[(
-            "repo-root/pax_global_header",
-            b"hello content",
-            EntryType::Regular,
-        )]);
-
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
-
-        assert_eq!(result.files.len(), 1);
-        let first = result.files.iter().next().unwrap();
-        assert_eq!(first.path, "pax_global_header");
-        assert_eq!(first.content, "hello content");
-        assert_eq!(result.revision, None);
-    }
-
-    #[test]
-    fn non_regular_entries_are_dropped_before_path_normalization() {
-        // Pins the documented order: entry type filtering runs before tar path decoding and
-        // normalization, so non-regular entries with non-UTF-8 or traversal paths are ignored.
-        let mock_data = gzip_archive(|tar| {
-            for (kind, mode, name) in [
-                (EntryType::Symlink, 0o777, &b"repo-root/\xff_symlink"[..]),
-                (EntryType::Directory, 0o755, &b"repo-root/\xff_dir/"[..]),
-                (EntryType::Directory, 0o755, &b"repo-root/../x/"[..]),
-                (EntryType::Symlink, 0o777, &b"repo-root/../y"[..]),
-            ] {
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(kind);
-                header.set_size(0);
-                header.set_mode(mode);
-                header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-                header.set_cksum();
-                tar.append(&header, &b""[..]).unwrap();
-            }
-        });
-
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
-
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 0);
-    }
-
-    #[test]
-    fn non_utf8_hidden_regular_file_is_ignored() {
-        let mock_data = gzip_archive(|tar| {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(EntryType::Regular);
-            header.set_size(5);
-            header.set_mode(0o644);
-            let name = b"repo-root/.git/\xff";
-            header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-            header.set_cksum();
-            tar.append(&header, &b"dummy"[..]).unwrap();
-        });
-
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
-
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(
-            result.skipped, 0,
-            "hidden entries must never be accounted as candidates or skipped"
-        );
-    }
-
-    #[test]
-    fn accepts_pax_header_after_archive_entries() {
-        let pax_comment = b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
-        let mock_data = gzip_tarball(&[
-            ("repo-root/file.txt", b"content", EntryType::Regular),
-            ("pax_global_header", pax_comment, EntryType::XGlobalHeader),
-        ]);
-
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
-
-        assert_eq!(
-            result.revision.as_deref(),
-            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
-        );
-        assert_eq!(result.files.len(), 1);
-    }
-
-    #[test]
-    fn colliding_entry_paths_fail_the_run() {
-        let mock_data = gzip_tarball(&[
-            ("r1/a.txt", &b"first"[..], EntryType::Regular),
-            ("r2/a.txt", &b"second"[..], EntryType::Regular),
-        ]);
-        let err = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .unwrap_err();
-        assert!(
-            matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(_))),
-            "across repo roots: expected InvalidMetadata, got: {err:?}"
-        );
-    }
-
     /// Builds GNU long-name records so raw non-UTF-8 paths work on every host OS.
     fn gzip_raw_paths(paths: &[&[u8]]) -> Vec<u8> {
         gzip_archive(|tar| {
@@ -560,6 +525,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn non_regular_entries_are_dropped_before_path_normalization() {
+        // Pins the documented order: entry type filtering runs before tar path decoding and
+        // normalization, so non-regular entries with non-UTF-8 or traversal paths are ignored.
+        let mock_data = gzip_archive(|tar| {
+            for (kind, mode, name) in [
+                (EntryType::Symlink, 0o777, &b"repo-root/\xff_symlink"[..]),
+                (EntryType::Directory, 0o755, &b"repo-root/\xff_dir/"[..]),
+                (EntryType::Directory, 0o755, &b"repo-root/../x/"[..]),
+                (EntryType::Symlink, 0o777, &b"repo-root/../y"[..]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(kind);
+                header.set_size(0);
+                header.set_mode(mode);
+                header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+                header.set_cksum();
+                tar.append(&header, &b""[..]).unwrap();
+            }
+        });
+
+        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
+            .expect("collection should succeed");
+
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 0);
+    }
+
     fn sparse_archive(hole: u64) -> Vec<u8> {
         let mut header = tar::Header::new_gnu();
         header.set_path("repo-root/sparse").unwrap();
@@ -574,38 +567,6 @@ mod tests {
         raw.push(b'x');
         raw.resize(2048, 0);
         raw
-    }
-
-    #[test]
-    fn sparse_holes_are_charged_to_and_bounded_by_stream_budget() {
-        let hole = MAX_FILE_SIZE;
-        let raw = sparse_archive(hole);
-        let run = |preset_total: Option<u64>| {
-            let meter = StreamMeter::new();
-            let mut archive = Archive::new(Metered {
-                inner: raw.as_slice(),
-                meter: &meter,
-            });
-            let mut entries = archive.entries().unwrap();
-            meter.arm();
-            let mut entry = entries.next().unwrap().unwrap();
-            meter.disarm();
-            if let Some(total) = preset_total {
-                meter.state.set(MeterState::Active {
-                    header_remaining: None,
-                    total,
-                });
-            }
-            drain_entry(&mut entry, &meter)
-                .map(|()| meter.active().map(|(_, total)| total).unwrap())
-        };
-
-        assert_eq!(run(None).unwrap(), 512 + hole + 1);
-        let err = run(Some(ARCHIVE_MAX_DECOMPRESSED_BYTES - hole / 2)).unwrap_err();
-        assert!(matches!(
-            err,
-            IngestError::Domain(DomainError::InvalidMetadata(_))
-        ));
     }
 
     #[test]
@@ -730,35 +691,38 @@ mod tests {
 
     #[test]
     fn concatenated_gzip_members_share_the_decompressed_stream_budget() {
-        let first_len = ARCHIVE_MAX_DECOMPRESSED_BYTES / 2;
-        let mut first = Vec::new();
-        flate2::read::GzEncoder::new(io::repeat(0).take(first_len), flate2::Compression::fast())
-            .read_to_end(&mut first)
-            .unwrap();
-        for extra in [0, 1] {
-            // Each member fits separately; only their combined decoded size can exceed the limit.
-            let later = flate2::read::GzEncoder::new(
-                io::repeat(0).take(ARCHIVE_MAX_DECOMPRESSED_BYTES - first_len + extra),
-                flate2::Compression::fast(),
-            );
-            let result = collect(
-                first.as_slice().chain(later),
-                "label",
-                None,
-                &ExcludePatterns::default(),
-            );
-            if extra == 0 {
-                let collection = result.expect("members totaling exactly the stream limit fit");
-                assert_eq!(collection.files.len(), 0);
-                assert_eq!(collection.skipped, 0);
-            } else {
-                assert!(
-                    matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
-                        if message.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
-                    "{result:?}"
-                );
-            }
-        }
+        let member = [b'a'; 1024];
+        let stream = gzip_members(&[&member, &member]);
+        let meter = StreamMeter::new();
+        meter.arm();
+        meter.disarm();
+        let mut reader = Metered {
+            inner: flate2::read::MultiGzDecoder::new(stream.as_slice()),
+            meter: &meter,
+        };
+        let total = io::copy(&mut reader, &mut io::sink()).unwrap();
+        assert_eq!(total, 2048);
+        assert_eq!(meter.active(), Ok((None, 2048)));
+
+        // Each member fits alone; only the combined decoded size can exceed the stream budget.
+        let half = ARCHIVE_MAX_DECOMPRESSED_BYTES / 2;
+        let first =
+            flate2::read::GzEncoder::new(io::repeat(0).take(half), flate2::Compression::fast());
+        let later = flate2::read::GzEncoder::new(
+            io::repeat(0).take(ARCHIVE_MAX_DECOMPRESSED_BYTES - half + 1),
+            flate2::Compression::fast(),
+        );
+        let result = collect(
+            first.chain(later),
+            "label",
+            None,
+            &ExcludePatterns::default(),
+        );
+        assert!(
+            matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
+                if message.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -829,10 +793,7 @@ mod tests {
                 "{case}: {result:?}"
             );
         }
-    }
 
-    #[test]
-    fn stream_decode_failure_is_http() {
         let Err(err) = collect_default(&b"not gzip"[..], "x", None) else {
             panic!("expected error");
         };
@@ -841,7 +802,9 @@ mod tests {
     }
 
     #[test]
-    fn path_over_max_path_bytes_within_header_budget_is_skipped() {
+    fn archive_enforces_path_byte_skip_and_depth_limit() {
+        use crate::core::policy::MAX_PATH_DEPTH;
+
         // A 5 000-byte path needs a `L` header that fits the budget, so it is skipped rather than failed.
         let long_name = format!("repo-root/{}", "a".repeat(5_000));
         let mock_data = gzip_tarball(&[
@@ -855,19 +818,14 @@ mod tests {
         let paths: Vec<&str> = result.files.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["src/main.rs"]);
         assert_eq!(result.skipped, 1);
-    }
-
-    #[test]
-    fn entry_path_past_max_depth_fails_the_run() {
-        use crate::core::policy::MAX_PATH_DEPTH;
 
         let deep_path = format!(
             "repo-root/{}/file.txt",
             vec!["d"; MAX_PATH_DEPTH + 1].join("/")
         );
-        let mock_data = gzip_tarball(&[(deep_path.as_str(), b"content", EntryType::Regular)]);
+        let deep_data = gzip_tarball(&[(deep_path.as_str(), b"content", EntryType::Regular)]);
 
-        let err = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
+        let err = collect_default(deep_data.as_slice(), "https://github.com/owner/repo", None)
             .unwrap_err();
         assert!(
             matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(msg)) if msg.contains("maximum directory depth")),

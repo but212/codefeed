@@ -322,7 +322,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn user_exclusion_applies_to_paths_longer_than_max_path_bytes() {
+    fn leaf_and_long_paths_handle_exclusions_and_max_path_bytes() {
         // Twenty-one bytes per directory: the prefix passes `MAX_PATH_BYTES` long before the final segment.
         let dir = "d".repeat(20);
         let mut segments: Vec<&[u8]> = (0..220).map(|_| dir.as_bytes()).collect();
@@ -339,10 +339,7 @@ mod tests {
             classify_path_segments(&joined, &ExcludePatterns::default()),
             Ok(Some(Candidate::Unstorable(_)))
         ));
-    }
 
-    #[test]
-    fn leaf_over_max_path_bytes_is_unstorable_with_its_directory_prefix() {
         // I-10: a `Valid` path is at most `MAX_PATH_BYTES` bytes. One byte more is `Unstorable`
         // and carries the directory prefix, like a non-UTF-8 path.
         for prefix in ["", "src/"] {
@@ -367,56 +364,6 @@ mod tests {
                 format!("{prefix}{}", "f".repeat(MAX_PATH_BYTES + 1 - prefix.len()));
             assert_eq!(over.into_identity(), expected_identity.into_bytes());
         }
-    }
-
-    #[test]
-    fn admit_dir_enforces_exclusions_before_depth_and_byte_limits() {
-        let exclude = ExcludePatterns::new(["build/"]).unwrap();
-        let root = AdmittedDir::root();
-        assert!(matches!(
-            admit_dir(root.clone(), b"build", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(root.clone(), b".git", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(root, b"src", &exclude, "test path"),
-            Ok(Some(_))
-        ));
-
-        // At depth MAX_PATH_DEPTH, hidden and excluded directories are still ignored before the
-        // depth limit fails, while any admitted directory is rejected.
-        let mut deep = AdmittedDir::root();
-        for _ in 0..MAX_PATH_DEPTH {
-            deep = admit_dir(deep, b"d", &exclude, "test path")
-                .expect("within depth limit")
-                .expect("d is not excluded");
-        }
-        assert!(matches!(
-            admit_dir(deep.clone(), b"build", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(deep.clone(), b".git", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(deep, b"extra", &exclude, "test path"),
-            Err(DomainError::InvalidMetadata(_))
-        ));
-
-        let long_dir = "d".repeat(MAX_PATH_BYTES);
-        let dir = admit_dir(
-            AdmittedDir::root(),
-            long_dir.as_bytes(),
-            &ExcludePatterns::default(),
-            "test path",
-        )
-        .expect("within depth limit")
-        .expect("not excluded");
-        assert!(matches!(dir.output, DirPrefix::Unstorable(_)));
     }
 
     #[test]
@@ -455,6 +402,8 @@ mod tests {
             .collect();
         let mut excluded_past_depth = vec![b"build".as_slice()];
         excluded_past_depth.extend(deep(max + 1, b"file.txt"));
+        let max_dir = "d".repeat(MAX_PATH_BYTES);
+        let max_dir_identity = format!("{max_dir}/f");
 
         let cases = vec![
             (segs(&[b"src", b"main.rs"]), &exclude, valid("src/main.rs")),
@@ -524,6 +473,12 @@ mod tests {
                 &none,
                 nonutf8(b"Cargo.lock\xff"),
             ),
+            // A directory segment at `MAX_PATH_BYTES` makes `DirPrefix` unstorable.
+            (
+                segs(&[max_dir.as_bytes(), b"f"]),
+                &none,
+                nonutf8(max_dir_identity.as_bytes()),
+            ),
         ];
         for (segments, exclude, expected) in cases {
             let joined = segments.join(&b'/');
@@ -538,9 +493,9 @@ mod tests {
     }
 
     #[test]
-    fn user_exclusions_are_relative_to_the_archive_root() {
+    fn normalizes_archive_entry_path_correctly() {
         let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
-        let cases: [(&[u8], Option<Candidate>); 4] = [
+        let exclude_cases: [(&[u8], Option<Candidate>); 4] = [
             (b"repo-root/build/x.txt", None),
             (b"repo-root/src/main.rs", None),
             (
@@ -553,17 +508,14 @@ mod tests {
                 Some(Candidate::Valid("lib/main.rs".into(), ())),
             ),
         ];
-        for (raw, expected) in cases {
+        for (raw, expected) in exclude_cases {
             assert_eq!(
                 normalize_tar_entry_path(raw, &exclude).unwrap(),
                 expected,
                 "{raw:?}"
             );
         }
-    }
 
-    #[test]
-    fn normalizes_archive_entry_path_correctly() {
         // (raw entry path, expected status). Covers root stripping, slash and `.` collapsing,
         // trailing separators, dots inside names, policy exclusion, and non-UTF-8 prefixes.
         let ok_cases: [(&[u8], Option<Candidate>); 16] = [

@@ -381,20 +381,14 @@ mod tests {
     }
 
     #[test]
-    fn builds_repository_url() {
-        let owner = GithubOwner::new("but212").unwrap();
-        let repo = GithubName::new("codefeed").unwrap();
-        assert_eq!(
-            repository_url(&owner, &repo),
-            "https://github.com/but212/codefeed"
-        );
-    }
-
-    #[test]
-    fn builds_tarball_urls() {
+    fn builds_repository_and_tarball_urls() {
         const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
         let owner = |s: &str| GithubOwner::new(s).unwrap();
         let name = |s: &str| GithubName::new(s).unwrap();
+        assert_eq!(
+            repository_url(&owner("but212"), &name("codefeed")),
+            "https://github.com/but212/codefeed"
+        );
         assert_eq!(
             tarball_url(
                 GITHUB_API_BASE_URL,
@@ -624,7 +618,11 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_http_dates_and_non_utf8_resolve_in_parse() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "combined RateLimitHeaders::parse table"
+    )]
+    fn rate_limit_headers_parse_resolves_quota_and_retry_state() {
         const DATE: u64 = 784_111_777;
         for value in [
             "Sun, 06 Nov 1994 08:49:37 GMT",
@@ -671,20 +669,7 @@ mod tests {
                 "{value:?}"
             );
         }
-    }
 
-    #[test]
-    fn format_bearer_token_trims_and_rejects_blank() {
-        assert_eq!(
-            format_bearer_token("  tok  "),
-            Some(Zeroizing::new("Bearer tok".to_string()))
-        );
-        assert_eq!(format_bearer_token("   "), None);
-        assert_eq!(format_bearer_token(""), None);
-    }
-
-    #[test]
-    fn rate_limit_headers_parse_resolves_quota_and_retry_state() {
         const NOW: u64 = 1_000_000;
         // (retry-after, x-ratelimit-remaining, x-ratelimit-reset, now, expected)
         type Row<'a> = (
@@ -890,6 +875,34 @@ mod tests {
         for (attempt, outcome, expected) in cases {
             let got = AttemptState { attempt }.step(&outcome);
             assert_eq!(got, expected, "attempt={attempt} outcome={outcome:?}");
+        }
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn raw_token() -> impl Strategy<Value = String> {
+            let ws = "[ \t\r\n\x0c]{0,4}";
+            prop_oneof![
+                1 => Just(String::new()),
+                2 => ws,
+                3 => (ws, "[!-~\\u{00A0}]{1,16}", ws)
+                    .prop_map(|(lead, body, trail)| format!("{lead}{body}{trail}")),
+                2 => any::<String>(),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(crate::core::proptest_config())]
+
+            #[test]
+            fn format_bearer_token_trims_ascii_and_rejects_blank(raw in raw_token()) {
+                let trimmed = raw.trim_ascii();
+                let expected = (!trimmed.is_empty())
+                    .then(|| Zeroizing::new(format!("Bearer {trimmed}")));
+                prop_assert_eq!(format_bearer_token(&raw), expected);
+            }
         }
     }
 }

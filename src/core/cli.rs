@@ -341,6 +341,29 @@ mod tests {
             config.source,
             Source::github("a", "b", Some(GitRef::new("--version").unwrap())).unwrap()
         );
+
+        let config = parse_run([
+            "codefeed",
+            ".",
+            "-x",
+            "build/",
+            "--exclude",
+            "*.log",
+            "--exclude=*.tmp",
+            "-x=target",
+        ]);
+        assert_eq!(
+            config.exclude,
+            ExcludePatterns::new(["build/", "*.log", "*.tmp", "target"]).unwrap()
+        );
+
+        let config = parse_run(["codefeed", ".", "--exclude=-foo"]);
+        assert_eq!(config.exclude, ExcludePatterns::new(["-foo"]).unwrap());
+
+        // Only the exclusion flag accumulates: a repeated `--format` keeps its last value.
+        let config = parse_run(["codefeed", ".", "-f", "xml", "-f", "text"]);
+        assert_eq!(config.format, DigestFormat::Text);
+        assert_eq!(config.exclude, ExcludePatterns::default());
     }
 
     #[test]
@@ -554,6 +577,15 @@ mod tests {
             (&["codefeed", "--bogus", "-V"], CliAction::Version),
             // The first of `-h` and `-V` wins.
             (&["codefeed", "-V", "-h"], CliAction::Version),
+            // A separate-token option consumes one token even after an earlier error.
+            (
+                &["codefeed", "--bogus", "--output", "--", "--help"],
+                CliAction::Help,
+            ),
+            (
+                &["codefeed", "--output", "--help", "-V"],
+                CliAction::Version,
+            ),
         ];
         for &(args, ref expected) in action_cases {
             assert_eq!(parse(args.iter().copied()).unwrap(), *expected, "{args:?}");
@@ -569,6 +601,14 @@ mod tests {
                 &["codefeed", "--bogus", "--", "-h"][..],
                 "unknown option: --bogus",
             ),
+            (
+                &["codefeed", "--bogus", "-o", "-h"][..],
+                "unknown option: --bogus",
+            ),
+            (
+                &["codefeed", "--bogus", "--output"][..],
+                "unknown option: --bogus",
+            ),
         ] {
             let err = parse(args.iter().copied()).unwrap_err();
             assert!(err.to_string().contains(fragment), "{args:?}: {err}");
@@ -576,51 +616,6 @@ mod tests {
 
         let config = parse_run(["codefeed", "--", "-V"]);
         assert_eq!(config.source, Source::Local(PathBuf::from("-V")));
-    }
-
-    #[test]
-    fn cli_separate_option_consumes_one_token_even_after_an_error() {
-        assert_eq!(
-            parse(["codefeed", "--bogus", "--output", "--", "--help"]).unwrap(),
-            CliAction::Help
-        );
-        assert_eq!(
-            parse(["codefeed", "--output", "--help", "-V"]).unwrap(),
-            CliAction::Version
-        );
-        for args in [
-            &["codefeed", "--bogus", "-o", "-h"][..],
-            &["codefeed", "--bogus", "--output"][..],
-        ] {
-            let err = parse(args.iter().copied()).unwrap_err();
-            assert!(err.to_string().contains("unknown option: --bogus"));
-        }
-    }
-
-    #[test]
-    fn cli_exclude_patterns_accumulate_in_argument_order() {
-        let config = parse_run([
-            "codefeed",
-            ".",
-            "-x",
-            "build/",
-            "--exclude",
-            "*.log",
-            "--exclude=*.tmp",
-            "-x=target",
-        ]);
-        assert_eq!(
-            config.exclude,
-            ExcludePatterns::new(["build/", "*.log", "*.tmp", "target"]).unwrap()
-        );
-
-        let config = parse_run(["codefeed", ".", "--exclude=-foo"]);
-        assert_eq!(config.exclude, ExcludePatterns::new(["-foo"]).unwrap());
-
-        // Only the exclusion flag accumulates: a repeated `--format` keeps its last value.
-        let config = parse_run(["codefeed", ".", "-f", "xml", "-f", "text"]);
-        assert_eq!(config.format, DigestFormat::Text);
-        assert_eq!(config.exclude, ExcludePatterns::default());
     }
 
     #[cfg(any(unix, windows))]

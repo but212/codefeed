@@ -326,7 +326,6 @@ mod tests {
     use super::*;
     use crate::core::error::ErrorDetail;
     use crate::core::path::{AdmittedDir, admit_dir, classify_leaf};
-    use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
 
     fn patterns(list: &[&str]) -> ExcludePatterns {
         ExcludePatterns::new(list.iter().copied()).expect("patterns are valid")
@@ -391,10 +390,6 @@ mod tests {
                 "{pattern:?}: {err}"
             );
         }
-    }
-
-    #[test]
-    fn posix_character_classes_fail_closed() {
         for pattern in [
             "/config[[:digit:]].txt",
             "/config[[:digit:].txt",
@@ -488,10 +483,12 @@ mod tests {
             );
         }
 
+        assert!(ExcludePatterns::empty().is_empty());
         assert_eq!(
-            ExcludePatterns::default(),
+            ExcludePatterns::empty(),
             ExcludePatterns::new(Vec::<String>::new()).unwrap()
         );
+        assert!(!patterns(&["a"]).is_empty());
         assert_eq!(patterns(&["a", "b"]), patterns(&["a", "b"]));
         assert_ne!(patterns(&["a"]), patterns(&["a", "b"]));
     }
@@ -509,21 +506,6 @@ mod tests {
             assert!(!user.excludes_leaf("", b"notes"));
         }
         assert_eq!(trim_rule_end("notes\\\\  "), "notes\\\\");
-    }
-
-    #[test]
-    fn matching_applies_up_to_depth_limit_regardless_of_byte_length() {
-        let ex = patterns(&["file.txt"]);
-
-        let shallow: Vec<&[u8]> = std::iter::repeat_n(b"d".as_slice(), MAX_PATH_DEPTH)
-            .chain(std::iter::once(b"file.txt".as_slice()))
-            .collect();
-        assert!(ex.excludes(&shallow, false));
-
-        // Byte length does not block matching: a match within depth is found however long the prefix is.
-        let head = "a".repeat(MAX_PATH_BYTES + 1);
-        let long: [&[u8]; 2] = [head.as_bytes(), b"file.txt"];
-        assert!(ex.excludes(&long, false));
     }
 
     #[test]
@@ -656,34 +638,36 @@ mod tests {
                     rejected(&none, &[n.as_bytes()], false)
                 );
             }
-        }
-    }
 
-    #[test]
-    fn excludes_leaf_matches_rules_across_fast_and_fallback_paths() {
-        let sets = [
-            ExcludePatterns::default(),
-            patterns(&["*.log", "/root.txt", "sub/*.tmp", "*\u{FFFD}*"]),
-        ];
-        let cases: &[(&str, &[u8])] = &[
-            ("", b"root.txt"),
-            ("", b"keep.rs"),
-            ("", b"app.log"),
-            ("", b"a\\b.txt"),
-            ("", b"bad\xffname"),
-            ("sub", b"root.txt"),
-            ("sub", b"a.tmp"),
-            ("sub", b"a\\b.txt"),
-            ("sub/deep", b"bad\xff.log"),
-        ];
-        for set in &sets {
-            for &(prefix, segment) in cases {
-                let path = push_match_segment(prefix.to_string(), segment);
-                assert_eq!(
-                    set.excludes_leaf(prefix, segment),
-                    !set.patterns.is_empty() && set.rules.matched(&path, false).is_ignore(),
-                    "prefix={prefix:?}, segment={segment:?}"
+            /// `excludes_leaf` and `advance` match `rules.matched` across empty sets, backslashes,
+            /// and non-UTF-8 bytes (`\xff`).
+            #[test]
+            fn excludes_leaf_and_advance_match_rules_with_special_bytes(
+                use_empty in any::<bool>(),
+                prefix in prop::sample::select(&["", "sub", "sub/deep"][..]),
+                segment in prop::collection::vec(
+                    prop::sample::select(&b"ab.\\rotlgx\xff"[..]),
+                    1..12,
+                ),
+            ) {
+                let set = if use_empty {
+                    ExcludePatterns::default()
+                } else {
+                    patterns(&["*.log", "/root.txt", "sub/*.tmp", "*\u{FFFD}*"])
+                };
+                let path = push_match_segment(prefix.to_string(), &segment);
+                prop_assert_eq!(
+                    set.excludes_leaf(prefix, &segment),
+                    !set.patterns.is_empty() && set.rules.matched(&path, false).is_ignore()
                 );
+                let expected_advance = if set.patterns.is_empty() {
+                    Some(prefix.to_string())
+                } else if set.rules.matched(&path, true).is_ignore() {
+                    None
+                } else {
+                    Some(path)
+                };
+                prop_assert_eq!(set.advance(prefix.to_string(), &segment), expected_advance);
             }
         }
     }
@@ -723,5 +707,22 @@ mod tests {
         assert_eq!(combined.advance(String::new(), b"build"), None);
 
         Ok(())
+    }
+
+    #[test]
+    fn matching_applies_up_to_depth_limit_regardless_of_byte_length() {
+        use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
+
+        let ex = patterns(&["file.txt"]);
+
+        let shallow: Vec<&[u8]> = std::iter::repeat_n(b"d".as_slice(), MAX_PATH_DEPTH)
+            .chain(std::iter::once(b"file.txt".as_slice()))
+            .collect();
+        assert!(ex.excludes(&shallow, false));
+
+        // Byte length does not block matching: a match within depth is found however long the prefix is.
+        let head = "a".repeat(MAX_PATH_BYTES + 1);
+        let long: [&[u8]; 2] = [head.as_bytes(), b"file.txt"];
+        assert!(ex.excludes(&long, false));
     }
 }

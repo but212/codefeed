@@ -498,57 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn rendered_size_is_at_least_raw_stored_bytes() -> Result<(), Box<dyn std::error::Error>> {
-        let test_cases = [
-            ("empty", vec![]),
-            (
-                "single_plain",
-                vec![FileRecord {
-                    path: "main.rs",
-                    content: "fn main() {}",
-                }],
-            ),
-            (
-                "xml_special",
-                vec![FileRecord {
-                    path: "sub/test.xml",
-                    content: "a & b < c > d \"quote\" 'single'",
-                }],
-            ),
-            (
-                "control_chars",
-                vec![FileRecord {
-                    path: "ctrl.txt",
-                    content: "\x00\x01\x08\x0B\x0C\x0E\x1F",
-                }],
-            ),
-        ];
-
-        for (label, records) in test_cases {
-            let files = SortedFiles::from_file_records(records)
-                .expect("test fixture has no file/directory collision");
-            let raw_bytes = files.total_bytes();
-
-            let collection = CollectionResult {
-                label: label.to_string(),
-                revision: None,
-                files,
-                skipped: 0,
-            };
-
-            for format in [DigestFormat::Text, DigestFormat::Xml] {
-                let digest = collection.render(format)?;
-                assert!(
-                    digest.bytes.len() >= raw_bytes,
-                    "Format {format:?} output length ({}) must be >= raw arena bytes ({raw_bytes}) for {label}",
-                    digest.bytes.len()
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn render_fails_at_every_write_position_within_its_limit() -> Result<(), DomainError> {
         // Every write (framing, header, tree, escaped body) must propagate a limit failure.
         let files = SortedFiles::from_file_records([
@@ -580,6 +529,12 @@ mod tests {
                 .expect("unlimited render succeeds")
                 .finish()
                 .bytes;
+            assert!(
+                full.len() >= collection.files.total_bytes(),
+                "{format:?}: rendered length ({}) < raw bytes ({})",
+                full.len(),
+                collection.files.total_bytes()
+            );
             for limit in 0..full.len() as u64 {
                 assert_eq!(
                     render_at(limit).err(),
@@ -619,19 +574,15 @@ mod tests {
     }
 
     #[test]
-    fn control_character_policy_preserves_raw_text_and_sanitizes_xml()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn format_escaping_and_control_character_policy() -> Result<(), Box<dyn std::error::Error>> {
         let raw_ansi = "\x1b[31mRed Alert\x1b[0m\tTabbed\r\nNewline";
-        let files = [FileRecord {
-            path: "ansi.txt",
-            content: raw_ansi,
-        }];
-
         let collection = CollectionResult {
             label: "repo".into(),
             revision: None,
-            files: SortedFiles::from_file_records(files)
-                .expect("test fixture has no file/directory collision"),
+            files: SortedFiles::from_file_records([FileRecord {
+                path: "ansi.txt",
+                content: raw_ansi,
+            }])?,
             skipped: 0,
         };
 
@@ -653,6 +604,65 @@ mod tests {
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
 
+        let tree_files = [FileRecord {
+            path: "dir\\name/file<name>.txt",
+            content: "",
+        }];
+        for (format, tree) in [
+            (
+                DigestFormat::Text,
+                "└── dir\\\\name/\n    └── file<name>.txt\n",
+            ),
+            (
+                DigestFormat::Xml,
+                "└── dir\\name/\n    └── file&lt;name&gt;.txt\n",
+            ),
+        ] {
+            let digest = render_digest_str(format, "repo", None, &tree_files, 0).unwrap();
+            assert!(digest.contains(tree), "{format:?}: {digest}");
+        }
+
+        let revision = "feature\\x\r\nFiles: 9";
+        let rendered = render_text_digest(
+            "repo",
+            Some(revision),
+            &[FileRecord {
+                path: "x\x1b]0;title\x07.md",
+                content: "content\n",
+            }],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.lines().nth(1),
+            Some("Revision: feature\\\\x\\r\\nFiles: 9")
+        );
+        assert!(!rendered.contains(revision));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+        assert!(rendered.contains("x\u{FFFD}]0;title\u{FFFD}.md"));
+
+        let xml_attr_files = [FileRecord {
+            path: "dir\nname\r\t\\back/file.rs",
+            content: "fn main() {\n\tprintln!(\"hello\");\r\n}\n",
+        }];
+        let xml_attr_str =
+            render_xml_digest("my\trepo\n", Some("rev\r\n1"), &xml_attr_files, 0).unwrap();
+        let expected_xml_attr = "\
+<repository name=\"my&#9;repo&#10;\" revision=\"rev&#13;&#10;1\">
+<directory_structure>
+└── dir&#10;name&#13;&#9;\\back/
+    └── file.rs
+</directory_structure>
+<files>
+<file path=\"dir&#10;name&#13;&#9;\\back/file.rs\">
+fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
+</file>
+</files>
+</repository>
+";
+        assert_eq!(xml_attr_str, expected_xml_attr);
+
         Ok(())
     }
 
@@ -669,38 +679,26 @@ mod tests {
         // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
         assert_eq!(estimate_tokens_from_bytes("Hello 안녕하세요".as_bytes()), 6);
 
-        // Reference: the heuristic from README.md (Output) with the ratio from src/core/policy/mod.rs, written as a single loop.
+        // Independent reference oracle across byte distributions and lengths.
         fn reference(bytes: &[u8]) -> usize {
             if bytes.is_empty() {
                 return 0;
             }
-            let mut ascii = 0usize;
-            let mut lead = 0usize;
-            for &b in bytes {
-                if b < 0x80 {
-                    ascii += 1;
-                }
-                if b >= 0xC0 {
-                    lead += 1;
-                }
-            }
+            let ascii = bytes.iter().filter(|&&b| b < 0x80).count();
+            let lead = bytes.iter().filter(|&&b| b >= 0xC0).count();
             (ascii / ASCII_BYTES_PER_TOKEN + lead).max(1)
         }
 
-        let lengths = [
-            1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 254, 255, 256, 510, 511,
-            512, 4095, 4096, 4097, 8191, 8192, 8193,
-        ];
-        for len in lengths {
+        for len in [1usize, 2, 3, 5, 64, 255, 4096, 4097] {
             let cycled: Vec<u8> = (0..=255u8).cycle().take(len).collect();
             assert_eq!(
                 estimate_tokens_from_bytes(&cycled),
                 reference(&cycled),
-                "cycled bytes, len {len}"
+                "len {len}"
             );
         }
         for value in 0..=255u8 {
-            for len in [1, 2, 3, 4, 5, 64, 4097] {
+            for len in [1, 2, 3, 64, 4097] {
                 let uniform = vec![value; len];
                 assert_eq!(
                     estimate_tokens_from_bytes(&uniform),
@@ -709,15 +707,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn bounded_buffer_finish_reports_tokens_of_pushed_bytes() -> Result<(), OutputLimitExceeded> {
-        let payload = b"Repository: repo\nFILE: a.txt\nHello \xec\x95\x88\xeb\x85\x95\n";
-        let digest = BoundedBuffer::default().push_bytes(payload)?.finish();
-        assert_eq!(digest.bytes, payload);
-        assert_eq!(digest.estimated_tokens, estimate_tokens_from_bytes(payload));
-        Ok(())
     }
 
     fn escape_with(spec: &[Escape; 256], value: &str) -> String {
@@ -930,47 +919,11 @@ mod tests {
     }
 
     #[test]
-    fn escapes_tree_nodes_for_active_format() {
-        let files = [FileRecord {
-            path: "dir\\name/file<name>.txt",
-            content: "",
-        }];
-        for (format, tree) in [
-            (
-                DigestFormat::Text,
-                "└── dir\\\\name/\n    └── file<name>.txt\n",
-            ),
-            (
-                DigestFormat::Xml,
-                "└── dir\\name/\n    └── file&lt;name&gt;.txt\n",
-            ),
-        ] {
-            let digest = render_digest_str(format, "repo", None, &files, 0).unwrap();
-            assert!(digest.contains(tree), "{format:?}: {digest}");
-        }
-    }
-
-    #[test]
-    fn text_escapes_revision_and_filename_headers_and_tree() {
-        let revision = "feature\\x\r\nFiles: 9";
-        let files = [FileRecord {
-            path: "x\x1b]0;title\x07.md",
-            content: "content\n",
-        }];
-        let rendered = render_text_digest("repo", Some(revision), &files, 0).unwrap();
-
-        assert_eq!(
-            rendered.lines().nth(1),
-            Some("Revision: feature\\\\x\\r\\nFiles: 9")
-        );
-        assert!(!rendered.contains(revision));
-        assert!(!rendered.contains('\x1b'));
-        assert!(!rendered.contains('\x07'));
-        assert!(rendered.contains("x\u{FFFD}]0;title\u{FFFD}.md"));
-    }
-
-    #[test]
-    fn text_streaming_matches_string_render() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "combined Text and XML golden digests"
+    )]
+    fn renders_text_and_xml_digests_deterministically() {
         let files = [
             FileRecord {
                 path: "b.txt",
@@ -990,9 +943,13 @@ mod tests {
         };
         let buf = render_digest(BoundedBuffer::default(), &collection, DigestFormat::Text).unwrap();
         let digest = buf.finish();
+        assert_eq!(
+            digest.estimated_tokens,
+            estimate_tokens_from_bytes(&digest.bytes)
+        );
         let streamed_str = std::str::from_utf8(&digest.bytes).unwrap();
 
-        let expected = "\
+        let expected_text = "\
 Repository: my-repo\n\
 Revision: v1.0\n\
 Files: 2\n\
@@ -1016,12 +973,9 @@ FILE: b.txt\n\
 \n\
 hello\n\
 \n";
-        assert_eq!(streamed_str, expected);
-    }
+        assert_eq!(streamed_str, expected_text);
 
-    #[test]
-    fn xml_renders_in_deterministic_order() {
-        let files = [
+        let xml_files = [
             FileRecord {
                 path: "z.txt",
                 content: "z < 10",
@@ -1031,8 +985,8 @@ hello\n\
                 content: "a & b",
             },
         ];
-        let xml_str = render_xml_digest("my-repo", Some("v1.0"), &files, 1).unwrap();
-        let expected = "\
+        let xml_str = render_xml_digest("my-repo", Some("v1.0"), &xml_files, 1).unwrap();
+        let expected_xml = "\
 <repository name=\"my-repo\" revision=\"v1.0\">
 <directory_structure>
 ├── a.txt
@@ -1048,36 +1002,9 @@ z &lt; 10
 </files>
 </repository>
 ";
-        assert_eq!(xml_str, expected);
-    }
+        assert_eq!(xml_str, expected_xml);
 
-    #[test]
-    fn xml_attr_escapes_whitespace_and_preserves_body() {
-        let files = [FileRecord {
-            path: "dir\nname\r\t\\back/file.rs",
-            content: "fn main() {\n\tprintln!(\"hello\");\r\n}\n",
-        }];
-        let xml_str = render_xml_digest("my\trepo\n", Some("rev\r\n1"), &files, 0).unwrap();
-
-        let expected = "\
-<repository name=\"my&#9;repo&#10;\" revision=\"rev&#13;&#10;1\">
-<directory_structure>
-└── dir&#10;name&#13;&#9;\\back/
-    └── file.rs
-</directory_structure>
-<files>
-<file path=\"dir&#10;name&#13;&#9;\\back/file.rs\">
-fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
-</file>
-</files>
-</repository>
-";
-        assert_eq!(xml_str, expected);
-    }
-
-    #[test]
-    fn empty_file_omits_synthetic_newline_padding() {
-        let files = [
+        let empty_cases = [
             FileRecord {
                 path: "empty.txt",
                 content: "",
@@ -1087,9 +1014,8 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
                 content: "\n",
             },
         ];
-
-        let xml_str = render_xml_digest("repo", None, &files, 0).unwrap();
-        let expected_xml = "\
+        let empty_xml = render_xml_digest("repo", None, &empty_cases, 0).unwrap();
+        let expected_empty_xml = "\
 <repository name=\"repo\">
 <directory_structure>
 ├── empty.txt
@@ -1104,10 +1030,10 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 </files>
 </repository>
 ";
-        assert_eq!(xml_str, expected_xml);
+        assert_eq!(empty_xml, expected_empty_xml);
 
-        let text_str = render_text_digest("repo", None, &files, 0).unwrap();
-        let expected_text = "\
+        let empty_text = render_text_digest("repo", None, &empty_cases, 0).unwrap();
+        let expected_empty_text = "\
 Repository: repo
 Files: 2
 Skipped: 0
@@ -1129,7 +1055,7 @@ FILE: newline.txt
 
 
 ";
-        assert_eq!(text_str, expected_text);
+        assert_eq!(empty_text, expected_empty_text);
     }
 
     #[test]

@@ -282,6 +282,31 @@ mod tests {
             assert!(!rendered.contains('\n'), "newline leaked: {rendered:?}");
         }
         assert_eq!(DomainError::usage(raw).to_string(), "a\u{FFFD}[2J b");
+
+        assert_eq!(
+            DomainError::output_too_large(7 * 1024 * 1024, &[]).to_string(),
+            "digest exceeds the 7 MiB output limit"
+        );
+
+        let candidates =
+            DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &[("d\x1b]0;t\x07/", 3)])
+                .to_string();
+        assert_eq!(
+            candidates,
+            format!(
+                "repository contains more than {MAX_FILE_COUNT} files\nlargest directories:\n  - d\u{FFFD}]0;t\u{FFFD}/ (3 files)"
+            )
+        );
+
+        let mib = MAX_OUTPUT_SIZE / (1024 * 1024);
+        let output =
+            DomainError::output_too_large(MAX_OUTPUT_SIZE, &[("f\x1b[31m\n.txt", 1)]).to_string();
+        assert_eq!(
+            output,
+            format!(
+                "digest exceeds the {mib} MiB output limit\nlargest files:\n  - f\u{FFFD}[31m .txt (1 B)"
+            )
+        );
     }
 
     /// A formatting sink that rejects any write which would exceed `remaining` bytes.
@@ -323,34 +348,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn overflow_diagnostics_sanitize_control_characters() {
-        assert_eq!(
-            DomainError::output_too_large(7 * 1024 * 1024, &[]).to_string(),
-            "digest exceeds the 7 MiB output limit"
-        );
-
-        let candidates =
-            DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &[("d\x1b]0;t\x07/", 3)])
-                .to_string();
-        assert_eq!(
-            candidates,
-            format!(
-                "repository contains more than {MAX_FILE_COUNT} files\nlargest directories:\n  - d\u{FFFD}]0;t\u{FFFD}/ (3 files)"
-            )
-        );
-
-        let mib = MAX_OUTPUT_SIZE / (1024 * 1024);
-        let output =
-            DomainError::output_too_large(MAX_OUTPUT_SIZE, &[("f\x1b[31m\n.txt", 1)]).to_string();
-        assert_eq!(
-            output,
-            format!(
-                "digest exceeds the {mib} MiB output limit\nlargest files:\n  - f\u{FFFD}[31m .txt (1 B)"
-            )
-        );
     }
 
     mod properties {

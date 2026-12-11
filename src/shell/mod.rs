@@ -254,10 +254,7 @@ mod tests {
         for (error, expected) in cases {
             assert_eq!(error.to_string(), expected);
         }
-    }
 
-    #[test]
-    fn io_error_at_sanitizes_path_with_control_characters() {
         let path = Path::new("test\x1b[31m\nfile\x07.rs");
         let io_err = io::Error::new(io::ErrorKind::NotFound, "not found");
         let err = io_error_at(path, &io_err);
