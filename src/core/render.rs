@@ -21,8 +21,18 @@ fn estimate_tokens_from_bytes(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    let ascii_bytes = bytes.iter().filter(|&&b| b < 0x80).count();
-    let non_ascii_chars = bytes.iter().filter(|&&b| b >= 0xC0).count();
+    let (ascii_bytes, non_ascii_chars) =
+        bytes
+            .iter()
+            .fold((0usize, 0usize), |(ascii, non_ascii), &b| {
+                if b < 0x80 {
+                    (ascii + 1, non_ascii)
+                } else if b >= 0xC0 {
+                    (ascii, non_ascii + 1)
+                } else {
+                    (ascii, non_ascii)
+                }
+            });
 
     let ascii_tokens = ascii_bytes / ASCII_BYTES_PER_TOKEN;
     let total = ascii_tokens + non_ascii_chars;
@@ -64,6 +74,26 @@ impl BoundedBuffer {
 
     fn push_str(self, s: &str) -> Result<Self, OutputLimitExceeded> {
         self.push_bytes(s.as_bytes())
+    }
+
+    fn push_usize(self, mut value: usize) -> Result<Self, OutputLimitExceeded> {
+        let mut buf = [0u8; 20];
+        let mut idx = buf.len();
+        loop {
+            idx -= 1;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "value % 10 is bounded to 0..10"
+            )]
+            {
+                buf[idx] = b'0' + (value % 10) as u8;
+            }
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.push_bytes(&buf[idx..])
     }
 
     fn finish(self) -> RenderedDigest {
@@ -144,9 +174,9 @@ fn render_digest(
                 buf = buf.push_str(NEWLINE)?;
             }
             buf = buf.push_str(FILES_PREFIX)?;
-            buf = buf.push_str(&collection.files.len().to_string())?;
+            buf = buf.push_usize(collection.files.len())?;
             buf = buf.push_str(SKIPPED_PREFIX)?;
-            buf = buf.push_str(&collection.skipped.to_string())?;
+            buf = buf.push_usize(collection.skipped)?;
             buf = buf.push_str(METADATA_SUFFIX)?;
             buf = buf.push_str(DIRECTORY_HEADER)?;
             buf = render_tree(buf, &collection.files, &HEADER_ESCAPE)?;

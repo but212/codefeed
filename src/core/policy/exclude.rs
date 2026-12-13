@@ -77,15 +77,18 @@ impl ExcludePatterns {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let patterns: Vec<String> = patterns
-            .into_iter()
-            .map(|s| {
-                let pattern = s.into();
-                check_one_rule(&pattern, trim_rule_end(&pattern))?;
-                Ok(pattern)
-            })
-            .collect::<Result<_, _>>()?;
-        Self::compile_validated(patterns)
+        let mut validated = Vec::new();
+        let mut builder = user_builder();
+        for s in patterns {
+            let pattern = s.into();
+            let rule = trim_rule_end(&pattern);
+            check_one_rule(&pattern, rule)?;
+            builder
+                .add_line(None, rule)
+                .map_err(|err| invalid_pattern(&pattern, err))?;
+            validated.push(pattern);
+        }
+        build_rules(validated, builder)
     }
 
     /// Combines `self` and `other` in order (`self` rules followed by `other` rules).
@@ -114,20 +117,13 @@ impl ExcludePatterns {
         }
 
         self.patterns.extend(other.patterns);
-        Self::compile_validated(self.patterns)
-    }
-
-    fn compile_validated(patterns: Vec<String>) -> Result<Self, DomainError> {
         let mut builder = user_builder();
-        for pattern in &patterns {
+        for pattern in &self.patterns {
             builder
                 .add_line(None, trim_rule_end(pattern))
                 .map_err(|err| invalid_pattern(pattern, err))?;
         }
-        let rules = builder
-            .build()
-            .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))?;
-        Ok(Self { patterns, rules })
+        build_rules(self.patterns, builder)
     }
 
     /// Advances `prefix` by `segment` and checks user exclusion patterns.
@@ -306,6 +302,16 @@ fn user_builder() -> GitignoreBuilder {
     let mut builder = GitignoreBuilder::new("");
     builder.allow_unclosed_class(false);
     builder
+}
+
+fn build_rules(
+    patterns: Vec<String>,
+    builder: GitignoreBuilder,
+) -> Result<ExcludePatterns, DomainError> {
+    let rules = builder
+        .build()
+        .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))?;
+    Ok(ExcludePatterns { patterns, rules })
 }
 
 fn no_rule(pattern: &str) -> DomainError {

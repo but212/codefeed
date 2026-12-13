@@ -109,7 +109,7 @@ impl Frame {
     fn enter(dir: &Path, admitted: AdmittedDir) -> Result<Self, IngestError> {
         let rules = read_rules(dir)?;
         let mut entries = list_dir(dir)?;
-        entries.sort_by_key(fs::DirEntry::file_name);
+        entries.sort_by_cached_key(fs::DirEntry::file_name);
         Ok(Self {
             entries: entries.into_iter(),
             rules,
@@ -170,8 +170,9 @@ fn read_rules(dir: &Path) -> Result<Gitignore, IngestError> {
             format!("{}: not a regular file", gitignore.display()),
         ));
     }
+    let capacity = usize::try_from(meta.len()).map_or(0, |len| len.min(MAX_FILE_SIZE_USIZE));
     let file = fs::File::open(&gitignore).map_err(|err| io_error_at(&gitignore, &err))?;
-    let bytes = read_capped(file, 0).map_err(|err| io_error_at(&gitignore, &err))?;
+    let bytes = read_capped(file, capacity).map_err(|err| io_error_at(&gitignore, &err))?;
     if bytes.len() > MAX_FILE_SIZE_USIZE {
         return Err(sanitized_io_error(
             io::ErrorKind::FileTooLarge,
