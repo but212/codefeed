@@ -221,7 +221,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
 mod tests {
     use super::*;
 
-    use crate::shell::testing::temp_dir;
+    use crate::shell::testing::TempDirGuard;
 
     /// Writer whose every operation reports a closed pipe.
     struct BrokenPipeWriter;
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn resolve_output_target_rejects_invalid_paths() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("output_invalid_paths")?;
+        let root = TempDirGuard::new("output_invalid_paths")?;
         let existing_dir = root.join("existing_subdir");
         fs::create_dir(&existing_dir)?;
         let file_parent = root.join("file.txt");
@@ -325,7 +325,7 @@ mod tests {
     fn resolve_output_target_handles_stdout_and_file() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(resolve_output_target(&OutputTarget::Stdout)?.file(), None);
 
-        let root = temp_dir("output_target_test")?;
+        let root = TempDirGuard::new("output_target_test")?;
         let output = root.join("digest.txt");
         let resolved = resolve_output_target(&OutputTarget::File(output.clone()))?;
         assert_eq!(resolved.file(), Some(output.as_path()));
@@ -368,7 +368,7 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            let root = temp_dir("output_symlink_parent")?;
+            let root = TempDirGuard::new("output_symlink_parent")?;
             let real_dir = root.join("real");
             fs::create_dir_all(&real_dir)?;
             let link_dir = root.join("link");
@@ -383,7 +383,7 @@ mod tests {
             assert_eq!(resolved, canonical_real);
         }
 
-        let root = temp_dir("output_symlink_leaf")?;
+        let root = TempDirGuard::new("output_symlink_leaf")?;
         let src_file = root.join("lib.rs");
         fs::write(&src_file, "original content")?;
         let out_link = root.join("out.txt");
@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn atomic_write_ignores_stale_temporary_file_and_accepts_long_name()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("atomic")?;
+        let root = TempDirGuard::new("atomic")?;
         let output = root.join("digest.txt");
         fs::write(root.join(".codefeed.123.0.tmp"), "stale")?;
         write_atomic(&output, b"new")?;
@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn temp_path_cleans_up_on_scope_exit_and_panic() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("temp_path_cleanup")?;
+        let root = TempDirGuard::new("temp_path_cleanup")?;
         let temp_path = {
             let (temp, _file) = TempPath::create(&root)?;
             assert!(temp.path().exists());
@@ -451,7 +451,7 @@ mod tests {
 
     #[test]
     fn write_atomic_fails_cleans_up_and_names_path() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("output_dir_test")?;
+        let root = TempDirGuard::new("output_dir_test")?;
         let existing_dir = root.join("existing_subdir");
         fs::create_dir(&existing_dir)?;
 
@@ -495,7 +495,7 @@ mod tests {
                 "temporary file must be unlinked when write_atomic fails during metadata check"
             );
 
-            let ro_root = temp_dir("atomic_failure")?;
+            let ro_root = TempDirGuard::new("atomic_failure")?;
             let ro_output = ro_root.join("digest.txt");
             fs::write(&ro_output, "previous")?;
             // A read-only directory rejects the temporary file, so the write fails before the rename.
@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn temp_path_create_retries_on_collision() -> Result<(), Box<dyn std::error::Error>> {
-        let temp = temp_dir("atomic_collision")?;
+        let temp = TempDirGuard::new("atomic_collision")?;
         let timestamp = 999_999_999;
         let counter = AtomicU64::new(0);
         let colliding_path = temp.join(format!(".codefeed.{timestamp}.0.tmp"));
@@ -535,7 +535,7 @@ mod tests {
     fn unix_atomic_write_preserves_target_permissions() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = temp_dir("output_permissions_test")?;
+        let root = TempDirGuard::new("output_permissions_test")?;
         let output = root.join("restricted.txt");
 
         fs::write(&output, "initial content")?;

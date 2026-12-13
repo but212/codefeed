@@ -10,7 +10,7 @@ use crate::core::policy::{
     ExcludePatterns, MAX_PATH_BYTES, MAX_PATH_DEPTH, is_hidden_segment, is_ignored_filename,
 };
 
-/// Non-empty, normalized slash-separated relative UTF-8 path of at most `MAX_PATH_BYTES` bytes (I-10).
+/// Non-empty, normalized slash-separated relative UTF-8 path of at most `MAX_PATH_BYTES` bytes (I-03).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NormalizedPath(String);
 
@@ -30,30 +30,8 @@ impl Deref for NormalizedPath {
     }
 }
 
-#[cfg(test)]
-impl From<&str> for NormalizedPath {
-    fn from(s: &str) -> Self {
-        Self::from(s.to_string())
-    }
-}
-
-#[cfg(test)]
-impl From<String> for NormalizedPath {
-    fn from(s: String) -> Self {
-        assert!(
-            !s.is_empty() && s.split('/').all(|segment| !segment.is_empty()),
-            "NormalizedPath requires non-empty segments and no trailing slash"
-        );
-        assert!(
-            s.len() <= MAX_PATH_BYTES,
-            "NormalizedPath requires at most MAX_PATH_BYTES bytes"
-        );
-        Self(s)
-    }
-}
-
 /// Returns the first path segment including `/`, capped at `MAX_PATH_BYTES` on a UTF-8
-/// character boundary (I-05), or `"./"` for root-level or non-UTF-8-first-segment entries (I-02).
+/// character boundary, or `"./"` for root-level or non-UTF-8-first-segment entries (I-03).
 #[must_use]
 pub(crate) fn budget_dir_from_bytes(bytes: &[u8]) -> &str {
     let Some(slash) = memchr(b'/', bytes) else {
@@ -69,7 +47,7 @@ pub(crate) fn budget_dir_from_bytes(bytes: &[u8]) -> &str {
     &dir[..end]
 }
 
-/// Candidate path outcome from classification, optionally carrying a read body (I-11).
+/// Candidate path outcome from classification, optionally carrying a read body (I-03).
 ///
 /// An entry is either a storable path (with `()` at classification, a local path for dispatch, or a worker reply receiver in local pipeline slots)
 /// or an unstorable candidate carrying its valid directory prefix and raw byte identity.
@@ -100,13 +78,6 @@ impl UnstorablePath {
     #[must_use]
     pub(crate) fn into_identity(self) -> Vec<u8> {
         self.0
-    }
-}
-
-#[cfg(test)]
-impl From<&[u8]> for UnstorablePath {
-    fn from(identity: &[u8]) -> Self {
-        Self(identity.to_vec())
     }
 }
 
@@ -334,13 +305,13 @@ mod tests {
             classify_path_segments(&joined, &exclude),
             Ok(None)
         ));
-        // Without the exclusion the path is over `MAX_PATH_BYTES`, so it is unstorable (I-10).
+        // Without the exclusion the path is over `MAX_PATH_BYTES`, so it is unstorable (I-03).
         assert!(matches!(
             classify_path_segments(&joined, &ExcludePatterns::default()),
             Ok(Some(Candidate::Unstorable(_)))
         ));
 
-        // I-10: a `Valid` path is at most `MAX_PATH_BYTES` bytes. One byte more is `Unstorable`
+        // I-03: a `Valid` path is at most `MAX_PATH_BYTES` bytes. One byte more is `Unstorable`
         // and carries the directory prefix, like a non-UTF-8 path.
         for prefix in ["", "src/"] {
             let classify = |total: usize| {
@@ -379,10 +350,13 @@ mod tests {
                 .chain(std::iter::once(tail))
                 .collect()
         }
-        let valid =
-            |p: &str| -> Result<Option<Candidate>, ()> { Ok(Some(Candidate::Valid(p.into(), ()))) };
+        let valid = |p: &str| -> Result<Option<Candidate>, ()> {
+            Ok(Some(Candidate::Valid(NormalizedPath(p.into()), ())))
+        };
         let nonutf8 = |identity: &[u8]| -> Result<Option<Candidate>, ()> {
-            Ok(Some(Candidate::Unstorable(identity.into())))
+            Ok(Some(Candidate::Unstorable(UnstorablePath(
+                identity.to_vec(),
+            ))))
         };
         let ignored = || -> Result<Option<Candidate>, ()> { Ok(None) };
         let depth_err = || -> Result<Option<Candidate>, ()> { Err(()) };
@@ -488,10 +462,6 @@ mod tests {
         }
     }
 
-    fn normalize(raw: &[u8]) -> Result<Option<Candidate>, DomainError> {
-        normalize_tar_entry_path(raw, &ExcludePatterns::default())
-    }
-
     #[test]
     fn normalizes_archive_entry_path_correctly() {
         let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
@@ -500,12 +470,12 @@ mod tests {
             (b"repo-root/src/main.rs", None),
             (
                 b"repo-root/lib/src/x.rs",
-                Some(Candidate::Valid("lib/src/x.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("lib/src/x.rs".into()), ())),
             ),
             // The root directory itself is never matched, so the `repo-root` pattern keeps nothing out.
             (
                 b"repo-root/lib/main.rs",
-                Some(Candidate::Valid("lib/main.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("lib/main.rs".into()), ())),
             ),
         ];
         for (raw, expected) in exclude_cases {
@@ -521,35 +491,38 @@ mod tests {
         let ok_cases: [(&[u8], Option<Candidate>); 16] = [
             (
                 b"but212-codefeed-c1863c8/src/main.rs",
-                Some(Candidate::Valid("src/main.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("src/main.rs".into()), ())),
             ),
             (
                 b"repo-root//src/main.rs",
-                Some(Candidate::Valid("src/main.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("src/main.rs".into()), ())),
             ),
             (
                 b"repo-root///deep//nested/./file.txt",
-                Some(Candidate::Valid("deep/nested/file.txt".into(), ())),
+                Some(Candidate::Valid(
+                    NormalizedPath("deep/nested/file.txt".into()),
+                    (),
+                )),
             ),
             (
                 b"repo-root/././a.rs",
-                Some(Candidate::Valid("a.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("a.rs".into()), ())),
             ),
             (
                 b"repo-root/src/a.rs/",
-                Some(Candidate::Valid("src/a.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("src/a.rs".into()), ())),
             ),
             (
                 b"repo-root/src/a.rs///",
-                Some(Candidate::Valid("src/a.rs".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("src/a.rs".into()), ())),
             ),
             (
                 b"repo-root/a..b.txt",
-                Some(Candidate::Valid("a..b.txt".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("a..b.txt".into()), ())),
             ),
             (
                 b"repo-root/dir../x",
-                Some(Candidate::Valid("dir../x".into(), ())),
+                Some(Candidate::Valid(NormalizedPath("dir../x".into()), ())),
             ),
             (b"but212-codefeed-c1863c8/", None),
             (b"but212-codefeed-c1863c8///", None),
@@ -562,11 +535,16 @@ mod tests {
             (b"repo-root/Cargo.lock", None),
             (
                 b"repo-root/\xff\xfe",
-                Some(Candidate::Unstorable(b"\xff\xfe".as_slice().into())),
+                Some(Candidate::Unstorable(UnstorablePath(b"\xff\xfe".to_vec()))),
             ),
         ];
+        let default_exclude = ExcludePatterns::default();
         for (raw, expected) in ok_cases {
-            assert_eq!(normalize(raw).unwrap(), expected, "{raw:?}");
+            assert_eq!(
+                normalize_tar_entry_path(raw, &default_exclude).unwrap(),
+                expected,
+                "{raw:?}"
+            );
         }
 
         // Rejected: path traversal (`..`, `.` root) and embedded NUL
@@ -580,10 +558,13 @@ mod tests {
             b"repo-root\0/src/main.rs",
         ];
         for raw in err_cases {
-            assert!(normalize(raw).is_err(), "{raw:?}");
+            assert!(
+                normalize_tar_entry_path(raw, &default_exclude).is_err(),
+                "{raw:?}"
+            );
         }
 
-        let dot_root_err = normalize(b"./etc/passwd").unwrap_err();
+        let dot_root_err = normalize_tar_entry_path(b"./etc/passwd", &default_exclude).unwrap_err();
         assert_eq!(
             dot_root_err.to_string(),
             "invalid repository metadata: Tar entry root segment cannot be '.'"
@@ -595,7 +576,7 @@ mod tests {
             "repo-root/{}/file.txt",
             vec!["d"; MAX_PATH_DEPTH + 1].join("/")
         );
-        let err = normalize(excessive_depth_path.as_bytes())
+        let err = normalize_tar_entry_path(excessive_depth_path.as_bytes(), &default_exclude)
             .expect_err("one level past the limit must be rejected");
         assert!(
             err.to_string()

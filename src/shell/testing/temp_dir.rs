@@ -14,10 +14,7 @@ pub(crate) struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     /// Creates a guard under the canonicalized system temp dir so resolved-path comparisons start from a real root.
     pub(crate) fn new(label: &str) -> io::Result<Self> {
-        Self::create_in(&fs::canonicalize(std::env::temp_dir())?, label)
-    }
-
-    pub(super) fn create_in(parent: &Path, label: &str) -> io::Result<Self> {
+        let parent = fs::canonicalize(std::env::temp_dir())?;
         let pid = std::process::id();
         loop {
             let counter = COUNTER.fetch_add(1, Ordering::Relaxed);

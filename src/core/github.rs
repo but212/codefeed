@@ -533,19 +533,18 @@ mod tests {
         }
     }
 
-    /// Exact message the contract requires. Only an anonymous 403 or 429 carries the token hint.
-    fn expected_message(status: u16, auth: Auth, detail: &str, retry: &str) -> String {
-        const TOKEN_HINT: &str =
-            "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
-        if auth == Auth::Anonymous && matches!(status, 403 | 429) {
-            format!("HTTP {status}: {detail}{retry} {TOKEN_HINT}")
-        } else {
-            format!("HTTP {status}: {detail}{retry}")
-        }
-    }
-
     #[test]
     fn api_error_message_is_exact_for_every_http_status_code_and_auth() {
+        // Exact message the contract requires. Only an anonymous 403 or 429 carries the token hint.
+        let expected_message = |status: u16, auth: Auth, detail: &str, retry: &str| -> String {
+            const TOKEN_HINT: &str =
+                "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
+            if auth == Auth::Anonymous && matches!(status, 403 | 429) {
+                format!("HTTP {status}: {detail}{retry} {TOKEN_HINT}")
+            } else {
+                format!("HTTP {status}: {detail}{retry}")
+            }
+        };
         for auth in [Auth::Anonymous, Auth::Token] {
             for status in 100..=599_u16 {
                 let err = api_error(status, b"x", None, auth);

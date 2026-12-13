@@ -190,52 +190,10 @@ fn read_rules(dir: &Path) -> Result<Gitignore, IngestError> {
 mod tests {
     use super::*;
     use crate::core::policy::MAX_PATH_DEPTH;
-    use crate::shell::testing::temp_dir;
+    use crate::shell::testing::TempDirGuard;
     use ignore::WalkBuilder;
 
     static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
-
-    /// Regular files under `root` as `ignore::WalkBuilder` reports them with the same settings.
-    fn reference_files(root: &Path) -> Vec<String> {
-        WalkBuilder::new(root)
-            .hidden(false)
-            .filter_entry(|entry| {
-                entry.depth() == 0 || !is_hidden_segment(entry.file_name().as_encoded_bytes())
-            })
-            .ignore(false)
-            .git_ignore(true)
-            .git_global(false)
-            .git_exclude(false)
-            .require_git(false)
-            .parents(false)
-            .follow_links(false)
-            .sort_by_file_name(std::cmp::Ord::cmp)
-            .build()
-            .map(|entry| entry.expect("reference walk succeeds"))
-            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
-            .map(|entry| relative_string(root, entry.path()))
-            .collect()
-    }
-
-    fn walk_files(root: &Path, exclude: &ExcludePatterns) -> Vec<String> {
-        Walk::new(root, None, exclude, &NOT_CANCELLED)
-            .expect("walk opens the root")
-            .map(|item| match item.expect("walk succeeds") {
-                Candidate::Valid(relative, path) => {
-                    assert_eq!(&*relative, relative_string(root, &path));
-                    relative.to_string()
-                }
-                Candidate::Unstorable(_) => panic!("fixture paths are storable"),
-            })
-            .collect()
-    }
-
-    fn relative_string(root: &Path, path: &Path) -> String {
-        path.strip_prefix(root)
-            .expect("entry under root")
-            .to_string_lossy()
-            .replace('\\', "/")
-    }
 
     /// Nested rules, negation, anchoring, directory-only patterns, pruning, BOM, and an invalid glob.
     /// `build/` and `sub/cache/` hold non-UTF-8 `.gitignore` files that must never be read.
@@ -350,11 +308,45 @@ mod tests {
 
     #[test]
     fn walk_matches_ignore_crate_reference() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("walk_reference")?;
+        let root = TempDirGuard::new("walk_reference")?;
         write_reference_fixture(&root)?;
 
-        let ours = walk_files(&root, &ExcludePatterns::default());
-        assert_eq!(ours, reference_files(&root));
+        let relative_string = |path: &Path| {
+            path.strip_prefix(&*root)
+                .expect("entry under root")
+                .to_string_lossy()
+                .replace('\\', "/")
+        };
+        let exclude = ExcludePatterns::default();
+        let ours: Vec<String> = Walk::new(&root, None, &exclude, &NOT_CANCELLED)
+            .expect("walk opens the root")
+            .map(|item| match item.expect("walk succeeds") {
+                Candidate::Valid(relative, path) => {
+                    assert_eq!(&*relative, relative_string(&path));
+                    relative.to_string()
+                }
+                Candidate::Unstorable(_) => panic!("fixture paths are storable"),
+            })
+            .collect();
+        let reference: Vec<String> = WalkBuilder::new(&*root)
+            .hidden(false)
+            .filter_entry(|entry| {
+                entry.depth() == 0 || !is_hidden_segment(entry.file_name().as_encoded_bytes())
+            })
+            .ignore(false)
+            .git_ignore(true)
+            .git_global(false)
+            .git_exclude(false)
+            .require_git(false)
+            .parents(false)
+            .follow_links(false)
+            .sort_by_file_name(std::cmp::Ord::cmp)
+            .build()
+            .map(|entry| entry.expect("reference walk succeeds"))
+            .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+            .map(|entry| relative_string(entry.path()))
+            .collect();
+        assert_eq!(ours, reference);
 
         // Equality alone would also hold if both sides were empty, so pin the rules themselves.
         let kept = [
@@ -410,7 +402,7 @@ mod tests {
 
     #[test]
     fn walk_enforces_depth_limit() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("walk_depth_limit")?;
+        let root = TempDirGuard::new("walk_depth_limit")?;
         let mut deepest = root.to_path_buf();
         for _ in 0..MAX_PATH_DEPTH {
             deepest.push("d");
@@ -451,7 +443,7 @@ mod tests {
     #[test]
     fn cancelled_walk_does_not_open_a_directory_after_its_last_candidate()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("walk_cancelled")?;
+        let root = TempDirGuard::new("walk_cancelled")?;
         fs::write(root.join("a.txt"), "first candidate")?;
         fs::create_dir(root.join("z"))?;
         // No more candidates will be yielded. Reading the tail is observable only via this error.
@@ -469,7 +461,7 @@ mod tests {
 
     #[test]
     fn gitignore_is_read_once_per_directory() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_read_once")?;
+        let root = TempDirGuard::new("gitignore_read_once")?;
         fs::create_dir(root.join("sub"))?;
         fs::write(root.join("sub").join(".gitignore"), "two.txt\n")?;
         fs::write(root.join("sub").join("one.txt"), "one")?;
@@ -492,7 +484,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::core::policy::MAX_DIR_ENTRIES;
 
-        let root = temp_dir("walk_dir_entry_limit")?;
+        let root = TempDirGuard::new("walk_dir_entry_limit")?;
         // Hidden entries never become candidates, so only the listing limit can stop them.
         for index in 0..=MAX_DIR_ENTRIES {
             fs::write(root.join(format!(".h{index}")), "")?;
@@ -511,7 +503,7 @@ mod tests {
     fn unreadable_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = temp_dir("unreadable_gitignore")?;
+        let root = TempDirGuard::new("unreadable_gitignore")?;
         let gitignore = root.join(".gitignore");
         fs::write(&gitignore, "secret.txt\n")?;
         fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
@@ -543,7 +535,7 @@ mod tests {
             ),
         ];
         for (name, content, kind) in cases {
-            let root = temp_dir(name)?;
+            let root = TempDirGuard::new(name)?;
             fs::write(root.join(".gitignore"), content)?;
 
             let err = read_rules(&root).unwrap_err();
@@ -554,7 +546,7 @@ mod tests {
             assert!(err.to_string().contains(".gitignore"), "{name}: {err}");
         }
 
-        let limit_root = temp_dir("gitignore_at_limit")?;
+        let limit_root = TempDirGuard::new("gitignore_at_limit")?;
         // The rule sits on the last line, so it applies only if the whole file is parsed.
         let mut content = vec![b'#'; MAX_FILE_SIZE_USIZE - b"\nsecret.txt".len()];
         content.extend_from_slice(b"\nsecret.txt");
@@ -566,7 +558,7 @@ mod tests {
                 .is_ignore()
         );
 
-        let dir_root = temp_dir("gitignore_directory")?;
+        let dir_root = TempDirGuard::new("gitignore_directory")?;
         fs::create_dir(dir_root.join(".gitignore"))?;
         assert!(read_rules(&dir_root)?.is_empty());
 
@@ -589,7 +581,7 @@ mod tests {
     )]
     #[test]
     fn symlinked_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("symlinked_gitignore")?;
+        let root = TempDirGuard::new("symlinked_gitignore")?;
         let rules = root.join("rules.txt");
         fs::write(&rules, "secret.txt\n")?;
         #[cfg(unix)]

@@ -93,7 +93,7 @@ pub(in crate::shell) fn collect<R: Read>(
 /// for a transport error once tar or gzip wrap the `io::Error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Overrun {
-    /// One `Entries::next` call read more than `ARCHIVE_MAX_HEADER_BYTES` (I-03).
+    /// One `Entries::next` call read more than `ARCHIVE_MAX_HEADER_BYTES` (I-05).
     Header,
     /// The decompressed stream is longer than `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
     Decompressed,
@@ -128,7 +128,7 @@ enum MeterState {
     Overrun(Overrun),
 }
 
-/// Byte meters on the decompressed stream. The header budget (I-03) is armed before an `Entries::next`
+/// Byte meters on the decompressed stream. The header budget (I-05) is armed before an `Entries::next`
 /// call and disarmed after it, so only the reads tar makes for headers and extension bodies count
 /// against it. The total counts physical reads and reconstructed sparse holes.
 struct StreamMeter {
@@ -318,6 +318,16 @@ mod tests {
         assert_eq!(budget.record(1), Err(Overrun::Decompressed));
     }
 
+    fn gnu_header(kind: EntryType, name: &[u8], size: u64, mode: u32) -> tar::Header {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(size);
+        header.set_mode(mode);
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+        header.set_cksum();
+        header
+    }
+
     fn collect_default(
         reader: &[u8],
         label: &str,
@@ -388,13 +398,7 @@ mod tests {
         assert_eq!(named_result.revision, None);
 
         let hidden_non_utf8 = gzip_archive(|tar| {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(EntryType::Regular);
-            header.set_size(5);
-            header.set_mode(0o644);
-            let name = b"repo-root/.git/\xff";
-            header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-            header.set_cksum();
+            let header = gnu_header(EntryType::Regular, b"repo-root/.git/\xff", 5, 0o644);
             tar.append(&header, &b"dummy"[..]).unwrap();
         });
         let hidden_result = collect_default(
@@ -468,13 +472,7 @@ mod tests {
             )
             .unwrap();
 
-            let mut file_header = tar::Header::new_gnu();
-            file_header.set_entry_type(EntryType::Regular);
-            let name = b"repo-root/pax_large.txt";
-            file_header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-            file_header.set_size(0);
-            file_header.set_mode(0o644);
-            file_header.set_cksum();
+            let file_header = gnu_header(EntryType::Regular, b"repo-root/pax_large.txt", 0, 0o644);
             let large_payload = vec![b'a'; MAX_FILE_SIZE_USIZE + 10];
             tar.append(&file_header, large_payload.as_slice()).unwrap();
         });
@@ -490,34 +488,32 @@ mod tests {
         assert_eq!(pax_result.skipped, 1);
     }
 
-    /// Builds GNU long-name records so raw non-UTF-8 paths work on every host OS.
-    fn gzip_raw_paths(paths: &[&[u8]]) -> Vec<u8> {
-        gzip_archive(|tar| {
-            for &path in paths {
-                let mut long = tar::Header::new_gnu();
-                long.set_entry_type(EntryType::GNULongName);
-                long.set_size(path.len() as u64 + 1);
-                long.set_cksum();
-                tar.append(&long, path.chain(io::repeat(0).take(1)))
-                    .unwrap();
-
-                let mut file = tar::Header::new_gnu();
-                file.set_size(1);
-                file.set_cksum();
-                tar.append_data(&mut file, "repo-root/placeholder", &b"x"[..])
-                    .unwrap();
-            }
-        })
-    }
-
     #[test]
     fn unstorable_paths_forward_to_selector() {
-        let distinct = gzip_raw_paths(&[b"repo/src/\xff/a", b"repo/src/\xff/b"]);
+        let raw_paths = |paths: &[&[u8]]| {
+            gzip_archive(|tar| {
+                for &path in paths {
+                    let mut long = tar::Header::new_gnu();
+                    long.set_entry_type(EntryType::GNULongName);
+                    long.set_size(path.len() as u64 + 1);
+                    long.set_cksum();
+                    tar.append(&long, path.chain(io::repeat(0).take(1)))
+                        .unwrap();
+
+                    let mut file = tar::Header::new_gnu();
+                    file.set_size(1);
+                    file.set_cksum();
+                    tar.append_data(&mut file, "repo-root/placeholder", &b"x"[..])
+                        .unwrap();
+                }
+            })
+        };
+        let distinct = raw_paths(&[b"repo/src/\xff/a", b"repo/src/\xff/b"]);
         let result = collect_default(&distinct, "test", None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 2);
 
-        let duplicate = gzip_raw_paths(&[b"r1/src/\xff/file", b"r2//src/./\xff/file"]);
+        let duplicate = raw_paths(&[b"r1/src/\xff/file", b"r2//src/./\xff/file"]);
         let err = collect_default(&duplicate, "test", None).unwrap_err();
         assert!(
             matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(detail)) if detail.contains("duplicate entry path")),
@@ -536,12 +532,7 @@ mod tests {
                 (EntryType::Directory, 0o755, &b"repo-root/../x/"[..]),
                 (EntryType::Symlink, 0o777, &b"repo-root/../y"[..]),
             ] {
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(kind);
-                header.set_size(0);
-                header.set_mode(mode);
-                header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-                header.set_cksum();
+                let header = gnu_header(kind, name, 0, mode);
                 tar.append(&header, &b""[..]).unwrap();
             }
         });
@@ -553,22 +544,6 @@ mod tests {
         assert_eq!(result.skipped, 0);
     }
 
-    fn sparse_archive(hole: u64) -> Vec<u8> {
-        let mut header = tar::Header::new_gnu();
-        header.set_path("repo-root/sparse").unwrap();
-        header.set_entry_type(EntryType::GNUSparse);
-        header.set_size(1);
-        let gnu = header.as_gnu_mut().unwrap();
-        gnu.set_real_size(hole + 1);
-        gnu.sparse[0].set_offset(hole);
-        gnu.sparse[0].set_length(1);
-        header.set_cksum();
-        let mut raw = header.as_bytes().to_vec();
-        raw.push(b'x');
-        raw.resize(2048, 0);
-        raw
-    }
-
     #[test]
     fn sparse_entries_preserve_following_files_or_fail_before_expansion() {
         for hole in [
@@ -577,8 +552,18 @@ mod tests {
             ARCHIVE_MAX_DECOMPRESSED_BYTES,
             1_u64 << 60,
         ] {
-            let mut raw = sparse_archive(hole);
-            raw.truncate(1024); // Keep the sparse header, physical body, and its padding.
+            let mut header = tar::Header::new_gnu();
+            header.set_path("repo-root/sparse").unwrap();
+            header.set_entry_type(EntryType::GNUSparse);
+            header.set_size(1);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.set_real_size(hole + 1);
+            gnu.sparse[0].set_offset(hole);
+            gnu.sparse[0].set_length(1);
+            header.set_cksum();
+            let mut raw = header.as_bytes().to_vec();
+            raw.push(b'x');
+            raw.resize(1024, 0); // Keep the sparse header, physical body, and its padding.
             let mut tail = tar::Builder::new(Vec::new());
             let mut file = tar::Header::new_gnu();
             file.set_size(2);
@@ -923,39 +908,30 @@ mod tests {
         }
     }
 
-    /// Gzip stream of a tar holding one regular entry, `repo-root/big.txt`, whose body is `body_len` bytes of
-    /// `x`. The decompressed stream is exactly one 512-byte header plus the body, with no padding or end
-    /// blocks. Generated on demand, so a limit-sized archive is never held in memory.
-    fn gzip_single_entry_stream(body_len: u64) -> impl Read {
-        let mut header = tar::Header::new_gnu();
-        header.set_path("repo-root/big.txt").unwrap();
-        header.set_entry_type(EntryType::Regular);
-        header.set_size(body_len);
-        header.set_mode(0o644);
-        header.set_cksum();
-        let raw =
-            io::Cursor::new(header.as_bytes().to_vec()).chain(io::repeat(b'x').take(body_len));
-        flate2::read::GzEncoder::new(raw, flate2::Compression::fast())
-    }
-
-    /// Body length that makes the single-entry stream exactly `extra` bytes past the decompressed limit
-    /// (negative `extra` is short of it). The 512-byte tar header counts toward the limit.
-    fn body_len_for_stream_len(extra: i64) -> u64 {
-        ARCHIVE_MAX_DECOMPRESSED_BYTES
-            .checked_add_signed(extra - 512)
-            .expect("limit exceeds the header length")
-    }
-
     #[test]
     fn decompressed_stream_enforces_limit_at_boundary() {
+        let single_entry_stream = |extra: i64| {
+            let body_len = ARCHIVE_MAX_DECOMPRESSED_BYTES
+                .checked_add_signed(extra - 512)
+                .expect("limit exceeds the header length");
+            let mut header = tar::Header::new_gnu();
+            header.set_path("repo-root/big.txt").unwrap();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(body_len);
+            header.set_mode(0o644);
+            header.set_cksum();
+            let raw =
+                io::Cursor::new(header.as_bytes().to_vec()).chain(io::repeat(b'x').take(body_len));
+            flate2::read::GzEncoder::new(raw, flate2::Compression::fast())
+        };
         // One oversized entry is skipped, but its body is still drained from the stream.
-        let at_limit = gzip_single_entry_stream(body_len_for_stream_len(0));
+        let at_limit = single_entry_stream(0);
         let result = collect(at_limit, "label", None, &ExcludePatterns::default())
             .expect("a stream of exactly the limit is accepted");
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let beyond_limit = gzip_single_entry_stream(body_len_for_stream_len(1));
+        let beyond_limit = single_entry_stream(1);
         let err = collect(beyond_limit, "label", None, &ExcludePatterns::default()).unwrap_err();
         assert!(
             matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(msg)) if msg.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),

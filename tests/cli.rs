@@ -1,19 +1,25 @@
 use std::env;
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 #[path = "../src/shell/testing/temp_dir.rs"]
 mod temp_dir;
 use temp_dir::TempDirGuard;
 
-fn temp_dir(label: &str) -> TempDirGuard {
-    TempDirGuard::new(label).expect("create CLI fixture directory")
-}
-
 fn run(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codefeed"))
+        .args(args)
+        .output()
+        .expect("CLI process should start")
+}
+
+fn run_in(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_codefeed"))
+        .current_dir(dir)
         .args(args)
         .output()
         .expect("CLI process should start")
@@ -28,12 +34,8 @@ fn help_and_version_exit_successfully_without_ingesting() {
         (&[".", "-V"], &expected_version),
     ];
     for (args, expected_stdout) in cases {
-        let dir = temp_dir("meta_action");
-        let output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-            .args(args)
-            .current_dir(&dir)
-            .output()
-            .expect("CLI process should start");
+        let dir = TempDirGuard::new("meta_action").expect("create CLI fixture directory");
+        let output = run_in(&dir, args);
         assert!(
             output.status.success(),
             "args: {args:?}, output: {output:?}"
@@ -50,7 +52,7 @@ fn help_and_version_exit_successfully_without_ingesting() {
 
 #[test]
 fn invalid_invocation_exits_one_with_an_error_line() {
-    let root = temp_dir("missing_source");
+    let root = TempDirGuard::new("missing_source").expect("create CLI fixture directory");
     let missing = root.join("does_not_exist");
     let missing_arg = missing.to_str().expect("temp path should be UTF-8");
 
@@ -81,13 +83,10 @@ fn invalid_invocation_exits_one_with_an_error_line() {
 
 #[test]
 fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
-    let root = temp_dir("default_and_stdout");
+    let root = TempDirGuard::new("default_and_stdout")?;
     fs::write(root.join("visible.txt"), "visible")?;
 
-    let dash_output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-        .current_dir(&root)
-        .args([".", "--output", "-"])
-        .output()?;
+    let dash_output = run_in(&root, [".", "--output", "-"]);
 
     assert!(dash_output.status.success(), "output: {dash_output:?}");
     let dash_stdout = String::from_utf8_lossy(&dash_output.stdout);
@@ -103,10 +102,7 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
     );
     assert!(!root.join("digest.txt").exists(), "no output file expected");
 
-    let file_output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-        .current_dir(&root)
-        .arg(".")
-        .output()?;
+    let file_output = run_in(&root, ["."]);
 
     assert!(file_output.status.success(), "output: {file_output:?}");
     assert!(root.join("digest.txt").is_file());
@@ -123,10 +119,9 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
 #[cfg(unix)]
 #[test]
 fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn Error>> {
-    use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
-    let root = temp_dir("url_like_local_source");
+    let root = TempDirGuard::new("url_like_local_source")?;
     let suffixes: &[&[u8]] = &[
         b"repo",
         // APFS does not allow non-UTF-8 filenames.
@@ -142,11 +137,7 @@ fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn Error
         fs::create_dir_all(&directory)?;
         fs::write(directory.join("visible.txt"), "visible")?;
 
-        let ambiguous = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-            .current_dir(&root)
-            .arg(source)
-            .args(["--output", "-"])
-            .output()?;
+        let ambiguous = run_in(&root, [source, OsStr::new("--output"), OsStr::new("-")]);
         assert_eq!(
             ambiguous.status.code(),
             Some(1),
@@ -154,11 +145,10 @@ fn url_like_local_source_requires_an_explicit_path() -> Result<(), Box<dyn Error
         );
         assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("unsupported source"));
 
-        let explicit = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-            .current_dir(&root)
-            .arg(explicit_source)
-            .args(["--output", "-"])
-            .output()?;
+        let explicit = run_in(
+            &root,
+            [explicit_source, OsStr::new("--output"), OsStr::new("-")],
+        );
         assert!(
             explicit.status.success(),
             "{explicit_source:?}: {explicit:?}"
@@ -174,7 +164,7 @@ fn accepts_non_utf8_local_source_and_output_paths() -> Result<(), Box<dyn Error>
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    let parent = temp_dir("non_utf8");
+    let parent = TempDirGuard::new("non_utf8")?;
     let source = parent.join(OsString::from_vec(b"source-\xff".to_vec()));
     let output_path = source.join("digest.txt");
     fs::create_dir_all(&source)?;
@@ -214,7 +204,7 @@ fn help_after_non_utf8_source_exits_successfully() {
 
 #[test]
 fn text_and_xml_stdout_bytes_are_stable() -> Result<(), Box<dyn Error>> {
-    let temp = temp_dir("golden");
+    let temp = TempDirGuard::new("golden")?;
     let root = temp.join("fixture");
     fs::create_dir_all(root.join("src/nested/deep"))?;
     fs::create_dir_all(root.join("bin"))?;
@@ -293,7 +283,7 @@ pub mod deep;
 
 #[test]
 fn closed_output_pipes_do_not_panic() {
-    let fixture = temp_dir("closed_pipe");
+    let fixture = TempDirGuard::new("closed_pipe").expect("create CLI fixture directory");
     fs::write(fixture.join("a.txt"), "hello\n").expect("fixture should be written");
     let fixture_arg = fixture.to_str().expect("temp path should be UTF-8");
 

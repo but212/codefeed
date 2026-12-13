@@ -65,7 +65,7 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
     }
 }
 
-/// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-07).
+/// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-06).
 enum RequestPolicy<'a> {
     GithubApi(Option<&'a Zeroizing<String>>),
     External,
@@ -216,8 +216,38 @@ mod tests {
 
     use ureq::http::StatusCode;
 
+    use crate::core::github::GithubApiError;
     use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
     use crate::shell::testing::MockServer;
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for (name, value) in headers {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a GithubApiError {
+        let IngestError::Api(api) = err else {
+            panic!("{context}: expected Api error, got {err}");
+        };
+        api
+    }
+
+    fn header_str<'a>(headers: Option<&'a ureq::http::HeaderMap>, name: &str) -> Option<&'a str> {
+        headers
+            .and_then(|h| h.get(name))
+            .and_then(|v| v.to_str().ok())
+    }
 
     #[test]
     fn reads_rate_limit_headers_from_response() {
@@ -247,19 +277,17 @@ mod tests {
             ("Fri, 31 Dec 9999 23:59:59 GMT", "", None, None),
             ("18446744073709551616", "", None, None),
         ] {
-            let body_len = body.len();
             let server = MockServer::spawn(1, move |_index, _req, _port| {
-                format!(
-                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{body}"
+                http_response(
+                    "429 Too Many Requests",
+                    &[("Retry-After", value)],
+                    body.as_bytes(),
                 )
-                .into_bytes()
             });
             let Err(err) = stream_url(&server.url("/test")) else {
                 panic!("{value}: expected the original rate-limit error");
             };
-            let IngestError::Api(api) = &err else {
-                panic!("{value}: a retry lost the original rate-limit response: {err}");
-            };
+            let api = expect_api_error(&err, value);
             assert_eq!(api.status(), 429, "{value}");
             if let Some(exact) = expected_retry_after {
                 assert_eq!(api.retry_after(), Some(exact), "{value}");
@@ -283,14 +311,18 @@ mod tests {
         let cases = [
             (
                 "503 with remaining quota",
-                format!(
-                    "HTTP/1.1 503 Service Unavailable\r\nx-ratelimit-remaining: 59\r\nx-ratelimit-reset: {reset}\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable"
-                )
-                .into_bytes(),
+                http_response(
+                    "503 Service Unavailable",
+                    &[
+                        ("x-ratelimit-remaining", "59"),
+                        ("x-ratelimit-reset", &reset),
+                    ],
+                    b"unavailable",
+                ),
             ),
             (
                 "500",
-                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".to_vec(),
+                http_response("500 Internal Server Error", &[], b"error"),
             ),
             (
                 // An empty response closes the socket before any status line.
@@ -301,8 +333,7 @@ mod tests {
         for (case, failure) in cases {
             let server = MockServer::spawn(2, move |index, _req, _port| match index {
                 0 => failure.clone(),
-                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsuccess"
-                    .to_vec(),
+                _ => http_response("200 OK", &[], b"success"),
             });
 
             let url = server.url("/test");
@@ -327,24 +358,26 @@ mod tests {
         let cases = [
             (
                 "bare 404",
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-                    .to_vec(),
+                http_response("404 Not Found", &[], b"not found"),
                 404,
                 "HTTP 404: not found".to_string(),
             ),
             (
                 "404 with remaining quota",
-                format!(
-                    "HTTP/1.1 404 Not Found\r\nx-ratelimit-remaining: 59\r\nx-ratelimit-reset: {reset}\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-                )
-                .into_bytes(),
+                http_response(
+                    "404 Not Found",
+                    &[
+                        ("x-ratelimit-remaining", "59"),
+                        ("x-ratelimit-reset", &reset),
+                    ],
+                    b"not found",
+                ),
                 404,
                 "HTTP 404: not found".to_string(),
             ),
             (
                 "403 without rate-limit signal",
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
-                    .to_vec(),
+                http_response("403 Forbidden", &[], b"forbidden"),
                 403,
                 format!("HTTP 403: forbidden {token_hint}"),
             ),
@@ -356,9 +389,7 @@ mod tests {
             let Err(err) = stream_url(&url) else {
                 panic!("{case}: expected error");
             };
-            let IngestError::Api(api) = &err else {
-                panic!("{case}: expected Api error, got {err}");
-            };
+            let api = expect_api_error(&err, case);
             assert_eq!(api.status(), status, "{case}");
             assert_eq!(api.retry_after(), None, "{case}");
             assert_eq!(
@@ -383,16 +414,14 @@ mod tests {
     #[test]
     fn retries_up_to_max_budget_and_returns_final_error() {
         let server = MockServer::spawn(MAX_ATTEMPTS, |_index, _req, _port| {
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable".to_vec()
+            http_response("503 Service Unavailable", &[], b"unavailable")
         });
 
         let url = server.url("/test");
         let Err(err) = stream_url(&url) else {
             panic!("expected error");
         };
-        let IngestError::Api(api) = &err else {
-            panic!("expected Api error, got {err}");
-        };
+        let api = expect_api_error(&err, "max budget");
         assert_eq!(api.status(), 503);
         assert_eq!(api.retry_after(), None);
         assert_eq!(err.to_string(), "GitHub API error: HTTP 503: unavailable");
@@ -466,14 +495,13 @@ mod tests {
 
     #[test]
     fn strips_authorization_header_on_redirect() {
-        let server = MockServer::spawn(2, |index, _req, port| {
-            match index {
-                0 => format!(
-                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .into_bytes(),
-                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsuccess".to_vec(),
-            }
+        let server = MockServer::spawn(2, |index, _req, port| match index {
+            0 => http_response(
+                "302 Found",
+                &[("Location", &format!("http://127.0.0.1:{port}/dest"))],
+                b"",
+            ),
+            _ => http_response("200 OK", &[], b"success"),
         });
 
         let agent = build_agent();
@@ -524,15 +552,11 @@ mod tests {
         let api = policy_with(API_URL).apply(agent.get(API_URL));
         let api_headers = api.headers_ref();
         assert_eq!(
-            api_headers
-                .and_then(|h| h.get("Authorization"))
-                .and_then(|v| v.to_str().ok()),
+            header_str(api_headers, "Authorization"),
             Some("Bearer test_token")
         );
         assert_eq!(
-            api_headers
-                .and_then(|h| h.get("X-Github-Api-Version"))
-                .and_then(|v| v.to_str().ok()),
+            header_str(api_headers, "X-Github-Api-Version"),
             Some(GITHUB_API_VERSION)
         );
 
@@ -547,9 +571,7 @@ mod tests {
             None
         );
         assert_eq!(
-            api_no_auth_headers
-                .and_then(|h| h.get("X-Github-Api-Version"))
-                .and_then(|v| v.to_str().ok()),
+            header_str(api_no_auth_headers, "X-Github-Api-Version"),
             Some(GITHUB_API_VERSION)
         );
     }

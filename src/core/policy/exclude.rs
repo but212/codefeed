@@ -327,10 +327,6 @@ mod tests {
     use crate::core::error::ErrorDetail;
     use crate::core::path::{AdmittedDir, admit_dir, classify_leaf};
 
-    fn patterns(list: &[&str]) -> ExcludePatterns {
-        ExcludePatterns::new(list.iter().copied()).expect("patterns are valid")
-    }
-
     /// Whether `patterns` reject the path as the walk and the classifier apply it: a directory is
     /// rejected when admitting it returns `Ok(None)`, and a file when it classifies as `None` (Ignored).
     /// Paths exceeding `MAX_PATH_DEPTH` fail admission with `Err(DomainError)`.
@@ -363,12 +359,11 @@ mod tests {
         false
     }
 
-    impl ExcludePatterns {
-        /// Whether the user patterns exclude the path. It must be rejected with these patterns but not
-        /// with none, so hidden and noise names are never reported as user-excluded.
-        fn excludes(&self, segments: &[&[u8]], is_dir: bool) -> bool {
-            rejected(self, segments, is_dir) && !rejected(&Self::default(), segments, is_dir)
-        }
+    /// Whether the user patterns exclude the path. It must be rejected with these patterns but not
+    /// with none, so hidden and noise names are never reported as user-excluded.
+    fn excludes(patterns: &ExcludePatterns, segments: &[&[u8]], is_dir: bool) -> bool {
+        rejected(patterns, segments, is_dir)
+            && !rejected(&ExcludePatterns::default(), segments, is_dir)
     }
 
     #[test]
@@ -474,10 +469,10 @@ mod tests {
             let ex = if pats.is_empty() {
                 ExcludePatterns::default()
             } else {
-                patterns(pats)
+                ExcludePatterns::new(pats.iter().copied()).expect("patterns are valid")
             };
             assert_eq!(
-                ex.excludes(segments, is_dir),
+                excludes(&ex, segments, is_dir),
                 expected,
                 "patterns={pats:?}, is_dir={is_dir}"
             );
@@ -488,9 +483,15 @@ mod tests {
             ExcludePatterns::empty(),
             ExcludePatterns::new(Vec::<String>::new()).unwrap()
         );
-        assert!(!patterns(&["a"]).is_empty());
-        assert_eq!(patterns(&["a", "b"]), patterns(&["a", "b"]));
-        assert_ne!(patterns(&["a"]), patterns(&["a", "b"]));
+        assert!(!ExcludePatterns::new(["a"]).unwrap().is_empty());
+        assert_eq!(
+            ExcludePatterns::new(["a", "b"]).unwrap(),
+            ExcludePatterns::new(["a", "b"]).unwrap()
+        );
+        assert_ne!(
+            ExcludePatterns::new(["a"]).unwrap(),
+            ExcludePatterns::new(["a", "b"]).unwrap()
+        );
     }
 
     #[test]
@@ -499,7 +500,7 @@ mod tests {
         for pattern in ["notes\\  ", "notes\\ \t "] {
             let name = "notes ";
             let gitignore = compile_gitignore(root, pattern.as_bytes()).unwrap();
-            let user = patterns(&[pattern]);
+            let user = ExcludePatterns::new([pattern]).unwrap();
             assert!(gitignore.matched(root.join(name), false).is_ignore());
             assert!(user.excludes_leaf("", name.as_bytes()));
             assert!(!gitignore.matched(root.join("notes"), false).is_ignore());
@@ -614,7 +615,7 @@ mod tests {
             #[test]
             fn plain_name_excludes_only_that_name(n in name(), other in name()) {
                 prop_assume!(n != other);
-                let set = patterns(&[&n]);
+                let set = ExcludePatterns::new([n.as_str()]).unwrap();
                 let none = ExcludePatterns::default();
                 for is_dir in [false, true] {
                     prop_assert!(rejected(&set, &[n.as_bytes()], is_dir));
@@ -630,7 +631,7 @@ mod tests {
             /// but leaves a file of that name as the empty pattern set classifies it.
             #[test]
             fn trailing_slash_pattern_matches_directories_only(n in name()) {
-                let set = patterns(&[&format!("{n}/")]);
+                let set = ExcludePatterns::new([format!("{n}/")]).unwrap();
                 let none = ExcludePatterns::default();
                 prop_assert!(rejected(&set, &[n.as_bytes()], true));
                 prop_assert_eq!(
@@ -653,7 +654,7 @@ mod tests {
                 let set = if use_empty {
                     ExcludePatterns::default()
                 } else {
-                    patterns(&["*.log", "/root.txt", "sub/*.tmp", "*\u{FFFD}*"])
+                    ExcludePatterns::new(["*.log", "/root.txt", "sub/*.tmp", "*\u{FFFD}*"]).unwrap()
                 };
                 let path = push_match_segment(prefix.to_string(), &segment);
                 prop_assert_eq!(
@@ -692,8 +693,8 @@ mod tests {
         assert!(empty.is_empty());
         assert_eq!(empty, ExcludePatterns::default());
 
-        let first = patterns(&["build/", "*.log"]);
-        let second = patterns(&["!keep.log", "/top"]);
+        let first = ExcludePatterns::new(["build/", "*.log"]).unwrap();
+        let second = ExcludePatterns::new(["!keep.log", "/top"]).unwrap();
         assert!(!first.is_empty());
 
         assert_eq!(ExcludePatterns::empty().try_combine(first.clone())?, first);
@@ -713,16 +714,16 @@ mod tests {
     fn matching_applies_up_to_depth_limit_regardless_of_byte_length() {
         use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
 
-        let ex = patterns(&["file.txt"]);
+        let ex = ExcludePatterns::new(["file.txt"]).unwrap();
 
         let shallow: Vec<&[u8]> = std::iter::repeat_n(b"d".as_slice(), MAX_PATH_DEPTH)
             .chain(std::iter::once(b"file.txt".as_slice()))
             .collect();
-        assert!(ex.excludes(&shallow, false));
+        assert!(excludes(&ex, &shallow, false));
 
         // Byte length does not block matching: a match within depth is found however long the prefix is.
         let head = "a".repeat(MAX_PATH_BYTES + 1);
         let long: [&[u8]; 2] = [head.as_bytes(), b"file.txt"];
-        assert!(ex.excludes(&long, false));
+        assert!(excludes(&ex, &long, false));
     }
 }

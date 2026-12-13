@@ -123,11 +123,11 @@ mod tests {
 
     use crate::core::github::{Auth, api_error};
     use crate::core::source::{DigestFormat, GitRef, OutputTarget};
-    use crate::shell::testing::{MockServer, gzip_tarball, tarball_response, temp_dir};
+    use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
 
     #[test]
     fn ingest_report_output_keeps_the_requested_path() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("report_requested_path")?;
+        let root = TempDirGuard::new("report_requested_path")?;
         fs::write(root.join("main.rs"), "fn main() {}")?;
         // `.` is not normalized away: the report names the destination exactly as requested.
         let requested = root.join(".").join("digest.txt");
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn invalid_gzip_trailers_leave_the_output_untouched() -> Result<(), Box<dyn std::error::Error>>
     {
-        let root = temp_dir("invalid_gzip_trailer")?;
+        let root = TempDirGuard::new("invalid_gzip_trailer")?;
         let output = root.join("digest.txt");
         let intact = gzip_tarball(&[("repo-root/main.rs", b"fn main() {}", EntryType::Regular)]);
         let mut bad_crc = intact.clone();
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn ingest_fails_fast_on_directory_output_target() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("dir_output")?;
+        let root = TempDirGuard::new("dir_output")?;
         let out_dir = root.join("out_dir");
         fs::create_dir(&out_dir)?;
         let missing_source = root.join("does_not_exist");
