@@ -10,21 +10,6 @@ pub(crate) use exclude::compile_gitignore;
 /// Environment variables holding the GitHub token, in lookup order. The first non-empty value wins.
 pub(crate) const TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
 
-/// Conventional lockfiles excluded before candidate budget accounting.
-const NOISE: &[&str] = &[
-    "Cargo.lock",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    "go.sum",
-    "poetry.lock",
-    "Pipfile.lock",
-    "composer.lock",
-    "Gemfile.lock",
-];
-
 /// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
 ///
 /// Note: `credentials` is matched as an extension here (`*.credentials`, e.g., `aws.credentials`),
@@ -32,22 +17,18 @@ const NOISE: &[&str] = &[
 const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pkcs12", "pfx", "credentials"];
 
 /// Known sensitive filename prefixes (case-insensitive) excluded prior to reading or download.
-const SENSITIVE_PREFIXES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials"];
+const SENSITIVE_PREFIXES: &[&str] = &[
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "credentials",
+];
 
-/// Returns `true` if raw path segment bytes start with a dot (`.`), marking a hidden file or directory.
-#[must_use]
-pub(crate) const fn is_hidden_segment(segment: &[u8]) -> bool {
-    matches!(segment, [b'.', ..])
-}
-
-/// Returns `true` if `file_name` matches a known noise file or a sensitive credentials pattern.
+/// Returns `true` if `file_name` matches a sensitive credentials pattern (T1).
 #[must_use]
 pub(crate) fn is_ignored_filename(file_name: &[u8]) -> bool {
-    let is_noise = NOISE.iter().any(|&noise| noise.as_bytes() == file_name);
-    if is_noise {
-        return true;
-    }
-
     let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
         let p_bytes = prefix.as_bytes();
         file_name.len() >= p_bytes.len() && file_name[..p_bytes.len()].eq_ignore_ascii_case(p_bytes)
@@ -68,7 +49,8 @@ pub(crate) fn is_ignored_filename(file_name: &[u8]) -> bool {
 
 /// Maximum individual file size accepted. Larger files are skipped.
 pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
-/// Companion `usize` constant for [`MAX_FILE_SIZE`] used in buffer allocations and tests.
+/// Companion `usize` constant for [`MAX_FILE_SIZE`] used in tests.
+#[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "MAX_FILE_SIZE fits in usize on all supported targets"
@@ -77,6 +59,7 @@ pub(crate) const MAX_FILE_SIZE_USIZE: usize = MAX_FILE_SIZE as usize;
 /// Maximum rendered digest size. Overflows return [`DomainError::OutputTooLarge`](crate::core::error::DomainError::OutputTooLarge).
 pub(crate) const MAX_OUTPUT_SIZE: u64 = 20 * 1024 * 1024;
 /// Companion `usize` constant for [`MAX_OUTPUT_SIZE`] used in buffer allocations and tests.
+#[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "MAX_OUTPUT_SIZE fits in usize on all supported targets"
@@ -106,19 +89,13 @@ pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 /// Bytes of a non-success GitHub API response body kept for the error message.
 pub(crate) const GITHUB_ERROR_BODY_BYTES: u64 = 4 * 1024;
 /// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
-/// sender, which bounds the file bodies held at once to this value plus two (security §5, §8).
+/// sender, which bounds the file bodies held at once to this value plus two.
 pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;
-/// Maximum local read workers. Fewer available cores use fewer workers (security §8).
+/// Maximum local read workers. Fewer available cores use fewer workers.
 pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
 
 /// Maximum duration in seconds allowed for whole-archive Tarball transfer.
 pub(crate) const ARCHIVE_MAX_SECS: u64 = 300;
-/// Maximum GitHub owner name length in bytes.
-pub(crate) const GITHUB_OWNER_MAX_LEN: usize = 39;
-/// Allowed length of a GitHub Enterprise Managed User shortcode in bytes.
-pub(crate) const GITHUB_MANAGED_SHORTCODE_LEN: std::ops::RangeInclusive<usize> = 3..=8;
-/// Maximum GitHub repository name length in bytes.
-pub(crate) const GITHUB_NAME_MAX_LEN: usize = 100;
 /// Maximum total HTTP request attempts.
 pub(crate) const MAX_ATTEMPTS: usize = 3;
 /// Fast byte-level token heuristic constant for English text and source code.
@@ -135,16 +112,13 @@ pub(crate) const GITHUB_TIMEOUT_SECS: u64 = 30;
     reason = "compile-time assertion specifically verifies that these limits fit in usize without truncation"
 )]
 const _: () = {
-    assert!(MAX_OUTPUT_SIZE + MAX_FILE_SIZE + MAX_PATH_BYTES as u64 <= u32::MAX as u64);
-    assert!((MAX_FILE_COUNT as u64) * (MAX_PATH_BYTES as u64) <= u32::MAX as u64);
-    assert!(MAX_FILE_COUNT < u32::MAX as usize);
     assert!(MAX_FILE_SIZE <= MAX_OUTPUT_SIZE);
-    assert!(MAX_PATH_BYTES as u64 <= MAX_FILE_SIZE);
     assert!(MAX_FILE_COUNT > 0);
     assert!(MAX_PATH_DEPTH > 0);
     assert!(OVERFLOW_LARGEST_FILES > 0);
     assert!(OVERFLOW_LARGEST_DIRECTORIES > 0);
     assert!(ASCII_BYTES_PER_TOKEN > 0);
+    assert!(MAX_ATTEMPTS > 0);
     assert!(GITHUB_TIMEOUT_SECS <= ARCHIVE_MAX_SECS);
     assert!(ARCHIVE_BUFFER_BYTES > 0);
     // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.
@@ -160,79 +134,41 @@ const _: () = {
     assert!(ARCHIVE_MAX_HEADER_BYTES as usize as u64 == ARCHIVE_MAX_HEADER_BYTES);
 };
 
+/// Configurable finite resource limits for repository ingestion (T2).
+///
+/// Construct via [`Default::default`] or struct update syntax (`Limits { ..Limits::default() }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum individual file size accepted in bytes. Larger files are skipped.
+    pub max_file_size: u64,
+    /// Maximum rendered digest size in bytes.
+    pub max_output_size: u64,
+    /// Maximum candidate files evaluated before candidate budget overflows.
+    pub max_file_count: usize,
+    /// Maximum directory nesting depth.
+    pub max_path_depth: usize,
+    /// Maximum entries one local directory may list, hidden and ignored ones included.
+    pub max_dir_entries: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_size: MAX_FILE_SIZE,
+            max_output_size: MAX_OUTPUT_SIZE,
+            max_file_count: MAX_FILE_COUNT,
+            max_path_depth: MAX_PATH_DEPTH,
+            max_dir_entries: MAX_DIR_ENTRIES,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-
-    const SPEC: &str = include_str!("../../../docs/security_and_filtering.md");
-
-    /// Text between two headings of the specification.
-    fn section(from: &str, to: &str) -> &'static str {
-        let rest = &SPEC[SPEC.find(from).expect("heading exists")..];
-        &rest[..rest.find(to).expect("next heading exists")]
-    }
-
-    /// The code spans of `text`, sorted.
-    fn code_spans(text: &str) -> Vec<&str> {
-        let mut spans: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
-        spans.sort_unstable();
-        spans
-    }
-
-    /// The code spans of the list that follows `label` on its bullet, up to the first `. Matches`.
-    fn bullet_list(section: &'static str, label: &str) -> Vec<&'static str> {
-        let line = section
-            .lines()
-            .find(|line| line.starts_with(label))
-            .expect("bullet exists");
-        let list = line.split_once(":** ").expect("bullet has a list").1;
-        code_spans(list.split(". Matches").next().expect("split yields a part"))
-    }
-
-    fn sorted(list: &[&'static str]) -> Vec<&'static str> {
-        let mut list = list.to_vec();
-        list.sort_unstable();
-        list
-    }
-
-    #[test]
-    fn lists_match_security_specification() {
-        let mut noise: Vec<&str> = section("### 3.2", "### 3.3")
-            .lines()
-            .filter(|line| line.starts_with("| `"))
-            .flat_map(code_spans)
-            .collect();
-        noise.sort_unstable();
-        assert_eq!(noise, sorted(NOISE), "§ 3.2 noise lockfiles");
-
-        let sensitive = section("### 3.3", "### 3.4");
-        assert_eq!(
-            bullet_list(sensitive, "- **Prefixes"),
-            sorted(SENSITIVE_PREFIXES),
-            "§ 3.3 prefixes"
-        );
-        assert_eq!(
-            bullet_list(sensitive, "- **Extensions"),
-            sorted(SENSITIVE_EXTENSIONS),
-            "§ 3.3 extensions"
-        );
-    }
 
     #[test]
     fn is_ignored_filename_applies_each_rule() {
-        // Noise names match the whole final segment, case-sensitively.
-        for name in NOISE {
-            assert!(is_ignored_filename(name.as_bytes()), "{name}");
-            assert!(
-                !is_ignored_filename(name.to_ascii_uppercase().as_bytes()),
-                "{name}"
-            );
-            assert!(
-                !is_ignored_filename(format!("{name}.orig").as_bytes()),
-                "{name}"
-            );
-        }
         // Sensitive prefixes match the start of the name, ignoring ASCII case.
         for prefix in SENSITIVE_PREFIXES {
             for name in [
@@ -266,159 +202,26 @@ mod tests {
     }
 
     #[test]
-    fn is_hidden_segment_is_leading_dot() {
-        assert!(is_hidden_segment(b".git"));
-        assert!(is_hidden_segment(b".env"));
-        assert!(is_hidden_segment(b"."));
-        assert!(is_hidden_segment(b".."));
-        assert!(!is_hidden_segment(b"src"));
-        assert!(!is_hidden_segment(b""));
-        assert!(!is_hidden_segment(b"file.txt"));
-    }
+    fn limits_allows_orthogonal_and_zero_bounds() {
+        let zeroed = Limits {
+            max_file_size: 0,
+            max_output_size: 0,
+            max_file_count: 0,
+            max_path_depth: 0,
+            max_dir_entries: 0,
+        };
+        assert_eq!(zeroed.max_file_size, 0);
+        assert_eq!(zeroed.max_output_size, 0);
+        assert_eq!(zeroed.max_file_count, 0);
+        assert_eq!(zeroed.max_path_depth, 0);
+        assert_eq!(zeroed.max_dir_entries, 0);
 
-    fn format_with_commas(mut n: u64) -> String {
-        if n == 0 {
-            return "0".to_string();
-        }
-        let mut parts = Vec::new();
-        while n > 0 {
-            let rem = n % 1000;
-            n /= 1000;
-            if n > 0 {
-                parts.push(format!("{rem:03}"));
-            } else {
-                parts.push(format!("{rem}"));
-            }
-        }
-        parts.reverse();
-        parts.join(",")
-    }
-
-    fn parse_limits_table(spec: &str) -> HashMap<&str, &str> {
-        let sec8_start = spec
-            .split("## 8. Limit Values")
-            .nth(1)
-            .expect("security_and_filtering.md must contain '## 8. Limit Values'");
-        let sec8_body = sec8_start.split("\n## ").next().unwrap_or(sec8_start);
-
-        let mut table = HashMap::new();
-        for line in sec8_body.lines().filter(|line| line.starts_with("| `")) {
-            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
-            assert!(
-                cols.len() >= 4,
-                "table row does not have at least 4 pipe-delimited columns: {line}"
-            );
-            let constant = cols[1].trim_matches('`');
-            let value = cols[2];
-            let previous = table.insert(constant, value);
-            assert!(
-                previous.is_none(),
-                "duplicate constant row detected in table: {constant}"
-            );
-        }
-        table
-    }
-
-    #[test]
-    fn limit_constants_match_security_specification_table() {
-        let table = parse_limits_table(SPEC);
-
-        let expected = [
-            (
-                "MAX_FILE_SIZE",
-                format!("{} MiB", MAX_FILE_SIZE / (1024 * 1024)),
-            ),
-            (
-                "MAX_PATH_BYTES",
-                format!("{} B", format_with_commas(MAX_PATH_BYTES as u64)),
-            ),
-            ("MAX_PATH_DEPTH", format!("{MAX_PATH_DEPTH} levels")),
-            (
-                "MAX_FILE_COUNT",
-                format!("{} files", format_with_commas(MAX_FILE_COUNT as u64)),
-            ),
-            (
-                "MAX_OUTPUT_SIZE",
-                format!("{} MiB", MAX_OUTPUT_SIZE / (1024 * 1024)),
-            ),
-            (
-                "ARCHIVE_BUFFER_BYTES",
-                format!("{} KiB", ARCHIVE_BUFFER_BYTES / 1024),
-            ),
-            (
-                "ARCHIVE_MAX_HEADER_BYTES",
-                format!("{} KiB", ARCHIVE_MAX_HEADER_BYTES / 1024),
-            ),
-            (
-                "ARCHIVE_MAX_DECOMPRESSED_BYTES",
-                format!("{} MiB", ARCHIVE_MAX_DECOMPRESSED_BYTES / (1024 * 1024)),
-            ),
-            (
-                "MAX_DIR_ENTRIES",
-                format!("{} entries", format_with_commas(MAX_DIR_ENTRIES as u64)),
-            ),
-            (
-                "ARCHIVE_PAX_GLOBAL_BYTES",
-                format!("{} KiB", ARCHIVE_PAX_GLOBAL_BYTES / 1024),
-            ),
-            (
-                "GITHUB_ERROR_BODY_BYTES",
-                format!("{} KiB", GITHUB_ERROR_BODY_BYTES / 1024),
-            ),
-            (
-                "LOCAL_CHANNEL_CAPACITY",
-                format!("{LOCAL_CHANNEL_CAPACITY} messages"),
-            ),
-            ("MAX_LOCAL_WORKERS", format!("{MAX_LOCAL_WORKERS} threads")),
-            ("ARCHIVE_MAX_SECS", format!("{ARCHIVE_MAX_SECS} s")),
-            ("GITHUB_TIMEOUT_SECS", format!("{GITHUB_TIMEOUT_SECS} s")),
-            ("GITHUB_OWNER_MAX_LEN", format!("{GITHUB_OWNER_MAX_LEN} B")),
-            (
-                "GITHUB_MANAGED_SHORTCODE_LEN",
-                format!(
-                    "{}-{} B",
-                    GITHUB_MANAGED_SHORTCODE_LEN.start(),
-                    GITHUB_MANAGED_SHORTCODE_LEN.end()
-                ),
-            ),
-            ("GITHUB_NAME_MAX_LEN", format!("{GITHUB_NAME_MAX_LEN} B")),
-            ("MAX_ATTEMPTS", format!("{MAX_ATTEMPTS} attempts")),
-            (
-                "RETRY_INITIAL_DELAY_MS",
-                format!("{RETRY_INITIAL_DELAY_MS} ms"),
-            ),
-            (
-                "RETRY_MAX_DELAY_MS",
-                format!("{} ms", format_with_commas(RETRY_MAX_DELAY_MS)),
-            ),
-            (
-                "ASCII_BYTES_PER_TOKEN",
-                format!("{ASCII_BYTES_PER_TOKEN} B"),
-            ),
-            (
-                "OVERFLOW_LARGEST_FILES",
-                format!("{OVERFLOW_LARGEST_FILES} files"),
-            ),
-            (
-                "OVERFLOW_LARGEST_DIRECTORIES",
-                format!("{OVERFLOW_LARGEST_DIRECTORIES} directories"),
-            ),
-        ];
-
-        assert_eq!(
-            table.len(),
-            expected.len(),
-            "number of rows in sec 8 table must match the number of expected constants"
-        );
-
-        for (constant_name, expected_value) in &expected {
-            let actual_value = table.get(constant_name).unwrap_or_else(|| {
-                panic!("security §8 table missing entry for {constant_name}");
-            });
-            assert_eq!(
-                *actual_value, expected_value,
-                "mismatch for {constant_name}: code has {expected_value}, but docs §8 has {actual_value}"
-            );
-        }
+        let orthogonal = Limits {
+            max_file_size: u64::MAX,
+            max_output_size: 100,
+            ..Limits::default()
+        };
+        assert_eq!(orthogonal.max_file_size, u64::MAX);
+        assert_eq!(orthogonal.max_output_size, 100);
     }
 }

@@ -12,7 +12,9 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
-    pub(super) fn create_in(parent: &Path, label: &str) -> io::Result<Self> {
+    /// Creates a guard under the canonicalized system temp dir so resolved-path comparisons start from a real root.
+    pub(crate) fn new(label: &str) -> io::Result<Self> {
+        let parent = fs::canonicalize(std::env::temp_dir())?;
         let pid = std::process::id();
         loop {
             let counter = COUNTER.fetch_add(1, Ordering::Relaxed);

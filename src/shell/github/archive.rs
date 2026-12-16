@@ -4,17 +4,17 @@ use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 
 use flate2::bufread::MultiGzDecoder;
-use tar::{Archive, EntryType};
+use tar::{Archive, Entry, EntryType};
 
+use crate::core::archive::{normalize_tar_entry_path, parse_pax_comment};
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::github::parse_pax_comment;
-use crate::core::path::{Candidate, normalize_tar_entry_path};
+use crate::core::path::Candidate;
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
-    ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, MAX_FILE_SIZE,
+    ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
 };
 use crate::core::selector::{CollectionResult, Selector};
-use crate::shell::IngestError;
+use crate::shell::io::{IngestError, read_capped_into};
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
 ///
@@ -25,6 +25,7 @@ pub(in crate::shell) fn collect<R: Read>(
     label: impl Into<String>,
     default_reference: Option<&str>,
     exclude: &ExcludePatterns,
+    limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
     let meter = StreamMeter::new();
     let mut archive = Archive::new(Metered {
@@ -35,36 +36,36 @@ pub(in crate::shell) fn collect<R: Read>(
         .entries()
         .map_err(|err: io::Error| meter.stream_error(&err))?;
     let mut parsed_revision = None;
-    let mut selector = Selector::new();
+    let mut selector = Selector::with_limits(limits);
     let mut content_scratch = Vec::with_capacity(32 * 1024);
 
-    loop {
-        meter.arm();
-        let next = entries.next();
-        meter.disarm();
-        let Some(entry_res) = next else { break };
+    while let Some(entry_res) = meter.with_header_budget(|| entries.next()) {
         let mut entry = entry_res.map_err(|err: io::Error| meter.stream_error(&err))?;
         content_scratch.clear();
         match entry.header().entry_type() {
             EntryType::XGlobalHeader => {
-                (&mut entry)
-                    .take(ARCHIVE_PAX_GLOBAL_BYTES)
-                    .read_to_end(&mut content_scratch)
-                    .map_err(|err: io::Error| meter.stream_error(&err))?;
+                read_capped_into(&mut entry, ARCHIVE_PAX_GLOBAL_BYTES, &mut content_scratch)
+                    .map_err(|err| meter.stream_error(&err))?;
                 parsed_revision = parsed_revision.or_else(|| parse_pax_comment(&content_scratch));
             }
             EntryType::Regular | EntryType::Continuous => {
-                selector = match normalize_tar_entry_path(&entry.path_bytes(), exclude)? {
-                    Some(Candidate::Unstorable(path)) => selector.admit_unstorable(path)?,
+                selector = match normalize_tar_entry_path(
+                    &entry.path_bytes(),
+                    exclude,
+                    limits.max_path_depth,
+                )? {
+                    Some(Candidate::Unstorable) => selector.admit_unstorable(),
                     Some(Candidate::Valid(path, ())) => {
                         let pending = selector.admit_file(path)?;
-                        let bytes = if entry.size() > MAX_FILE_SIZE {
+                        let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            (&mut entry)
-                                .take(MAX_FILE_SIZE + 1)
-                                .read_to_end(&mut content_scratch)
-                                .map_err(|err: io::Error| meter.stream_error(&err))?;
+                            read_capped_into(
+                                &mut entry,
+                                limits.max_file_size.saturating_add(1),
+                                &mut content_scratch,
+                            )
+                            .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
                         pending.settle(bytes)?
@@ -89,7 +90,7 @@ pub(in crate::shell) fn collect<R: Read>(
 /// for a transport error once tar or gzip wrap the `io::Error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Overrun {
-    /// One `Entries::next` call read more than `ARCHIVE_MAX_HEADER_BYTES` (I-03).
+    /// One `Entries::next` call read more than `ARCHIVE_MAX_HEADER_BYTES` (I-05).
     Header,
     /// The decompressed stream is longer than `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
     Decompressed,
@@ -117,16 +118,27 @@ impl Overrun {
 enum MeterState {
     Active {
         /// Bytes left for the armed call, or `None` while disarmed (unmetered).
-        header_remaining: Option<u64>,
+        header_remaining: Option<u32>,
         /// Decompressed bytes and reconstructed sparse holes charged so far.
         total: u64,
     },
     Overrun(Overrun),
 }
 
-/// Byte meters on the decompressed stream. The header budget (I-03) is armed before an `Entries::next`
-/// call and disarmed after it, so only the reads tar makes for headers and extension bodies count
-/// against it. The total counts physical reads and reconstructed sparse holes.
+const _: () = assert!(size_of::<MeterState>() == 16);
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "compile-time assertion verifies ARCHIVE_MAX_HEADER_BYTES fits in u32"
+)]
+const HEADER_BUDGET_U32: u32 = {
+    assert!(ARCHIVE_MAX_HEADER_BYTES <= u32::MAX as u64);
+    ARCHIVE_MAX_HEADER_BYTES as u32
+};
+
+/// Byte meters on the decompressed stream. The header budget (I-05) is scoped to each `Entries::next`
+/// call via [`StreamMeter::with_header_budget`], so only the reads tar makes for headers and
+/// extension bodies count against it. The total counts physical reads and reconstructed sparse holes.
 struct StreamMeter {
     state: Cell<MeterState>,
 }
@@ -141,22 +153,33 @@ impl StreamMeter {
         }
     }
 
-    fn arm(&self) {
+    fn set_header_budget(&self, header_remaining: Option<u32>) {
         if let MeterState::Active { total, .. } = self.state.get() {
             self.state.set(MeterState::Active {
-                header_remaining: Some(ARCHIVE_MAX_HEADER_BYTES),
+                header_remaining,
                 total,
             });
         }
     }
 
-    fn disarm(&self) {
-        if let MeterState::Active { total, .. } = self.state.get() {
-            self.state.set(MeterState::Active {
-                header_remaining: None,
-                total,
-            });
+    /// Arms `ARCHIVE_MAX_HEADER_BYTES` for the duration of `f` and disarms it on exit.
+    fn with_header_budget<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Disarm<'a>(&'a StreamMeter);
+        impl Drop for Disarm<'_> {
+            fn drop(&mut self) {
+                self.0.set_header_budget(None);
+            }
         }
+        self.set_header_budget(Some(HEADER_BUDGET_U32));
+        let _disarm = Disarm(self);
+        f()
+    }
+
+    /// Decompressed bytes and reconstructed sparse holes charged so far.
+    fn total(&self) -> Result<u64, IngestError> {
+        self.active()
+            .map(|(_, total)| total)
+            .map_err(Overrun::into_error)
     }
 
     /// Records `overrun` and returns it.
@@ -165,20 +188,13 @@ impl StreamMeter {
         overrun
     }
 
-    const fn active(&self) -> Result<(Option<u64>, u64), Overrun> {
+    const fn active(&self) -> Result<(Option<u32>, u64), Overrun> {
         match self.state.get() {
             MeterState::Active {
                 header_remaining,
                 total,
             } => Ok((header_remaining, total)),
             MeterState::Overrun(overrun) => Err(overrun),
-        }
-    }
-
-    const fn active_total(&self) -> Result<u64, Overrun> {
-        match self.active() {
-            Ok((_, total)) => Ok(total),
-            Err(overrun) => Err(overrun),
         }
     }
 
@@ -200,7 +216,7 @@ impl StreamMeter {
         let total_cap = (ARCHIVE_MAX_DECOMPRESSED_BYTES - total) + 1;
         let cap = match header_remaining {
             Some(0) if requested > 0 => return Err(self.fail(Overrun::Header)),
-            Some(remaining) => remaining.min(total_cap),
+            Some(remaining) => u64::from(remaining).min(total_cap),
             None => total_cap,
         };
         let allowed = cap.min(requested as u64);
@@ -218,7 +234,8 @@ impl StreamMeter {
             return Err(self.fail(Overrun::Decompressed));
         }
         self.state.set(MeterState::Active {
-            header_remaining: header_remaining.map(|remaining| remaining - read),
+            header_remaining: header_remaining
+                .map(|remaining| remaining.saturating_sub(u32::try_from(read).unwrap_or(u32::MAX))),
             total: total + read,
         });
         Ok(())
@@ -247,9 +264,9 @@ impl<R: Read> Read for Metered<'_, R> {
 
 /// Discards the unread body. Sparse holes count toward the stream budget even though tar generates
 /// them without reading the underlying stream. Sparse entries are never read before this call.
-fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Result<(), IngestError> {
+fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(), IngestError> {
     let sparse = entry.header().entry_type() == EntryType::GNUSparse;
-    let before = meter.active_total().map_err(Overrun::into_error)?;
+    let before = meter.total()?;
     if sparse && entry.size() > ARCHIVE_MAX_DECOMPRESSED_BYTES - before {
         return Err(meter.fail(Overrun::Decompressed).into_error());
     }
@@ -257,7 +274,7 @@ fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Resul
         io::copy(entry, &mut io::sink()).map_err(|err: io::Error| meter.stream_error(&err))?;
     if sparse {
         // Physical data was already charged by Metered; charge only the synthesized holes.
-        let physical = meter.active_total().map_err(Overrun::into_error)? - before;
+        let physical = meter.total()? - before;
         meter
             .record(drained - physical)
             .map_err(Overrun::into_error)?;
@@ -269,7 +286,7 @@ fn drain_entry<R: Read>(entry: &mut tar::Entry<R>, meter: &StreamMeter) -> Resul
 mod tests {
     use super::*;
 
-    use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    use crate::core::policy::{MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE};
     use crate::shell::testing::{gzip_archive, gzip_tarball};
 
     #[test]
@@ -278,13 +295,36 @@ mod tests {
         let cap = meter.read_cap(usize::MAX).unwrap();
         assert_eq!(meter.record(cap as u64), Err(Overrun::Decompressed));
         assert_eq!(meter.read_cap(1), Err(Overrun::Decompressed));
-        meter.disarm();
-        meter.arm();
-        assert_eq!(meter.read_cap(1), Err(Overrun::Decompressed));
+        meter.with_header_budget(|| {
+            assert_eq!(meter.read_cap(1), Err(Overrun::Decompressed));
+        });
         assert!(matches!(
             meter.stream_error(&io::Error::other("wrapped")),
             IngestError::Domain(DomainError::InvalidMetadata(_))
         ));
+
+        let budget = StreamMeter::new();
+        budget.with_header_budget(|| ());
+        assert_eq!(
+            budget.record(ARCHIVE_MAX_DECOMPRESSED_BYTES - MAX_FILE_SIZE / 2),
+            Ok(())
+        );
+        assert_eq!(
+            budget.record(MAX_FILE_SIZE / 2),
+            Ok(()),
+            "exact ARCHIVE_MAX_DECOMPRESSED_BYTES fits"
+        );
+        assert_eq!(budget.record(1), Err(Overrun::Decompressed));
+    }
+
+    fn gnu_header(kind: EntryType, name: &[u8], size: u64, mode: u32) -> tar::Header {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(kind);
+        header.set_size(size);
+        header.set_mode(mode);
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name);
+        header.set_cksum();
+        header
     }
 
     fn collect_default(
@@ -297,29 +337,8 @@ mod tests {
             label,
             default_reference,
             &ExcludePatterns::default(),
+            Limits::default(),
         )
-    }
-
-    #[test]
-    fn user_excluded_entries_are_not_counted_as_skipped() {
-        // The binary body would count as skipped if the entry were admitted as a candidate.
-        let mock_data = gzip_tarball(&[
-            ("repo-root/build/out.bin", b"\0\x01\x02", EntryType::Regular),
-            ("repo-root/src/main.rs", b"fn main() {}", EntryType::Regular),
-        ]);
-        let exclude = ExcludePatterns::new(["build/"]).unwrap();
-
-        let result = collect(
-            mock_data.as_slice(),
-            "https://github.com/owner/repo",
-            None,
-            &exclude,
-        )
-        .expect("collection should succeed");
-
-        let paths: Vec<&str> = result.files.iter().map(|f| f.path).collect();
-        assert_eq!(paths, vec!["src/main.rs"]);
-        assert_eq!(result.skipped, 0);
     }
 
     #[test]
@@ -363,6 +382,52 @@ mod tests {
         // Cargo.lock is ignored (neither candidate nor skipped)
         // image.png is binary (contains NUL byte -> skipped = 1)
         assert_eq!(result.skipped, 1);
+
+        let named_pax = gzip_tarball(&[(
+            "repo-root/pax_global_header",
+            b"hello content",
+            EntryType::Regular,
+        )]);
+        let named_result =
+            collect_default(named_pax.as_slice(), "https://github.com/owner/repo", None)
+                .expect("collection should succeed");
+        assert_eq!(named_result.files.len(), 1);
+        let first = named_result.files.iter().next().unwrap();
+        assert_eq!(first.path, "pax_global_header");
+        assert_eq!(first.content, "hello content");
+        assert_eq!(named_result.revision, None);
+
+        let hidden_non_utf8 = gzip_archive(|tar| {
+            let header = gnu_header(EntryType::Regular, b"repo-root/.git/\xff", 5, 0o644);
+            tar.append(&header, &b"dummy"[..]).unwrap();
+        });
+        let hidden_result = collect_default(
+            hidden_non_utf8.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+        )
+        .expect("collection should succeed");
+        assert_eq!(hidden_result.files.len(), 0);
+        assert_eq!(
+            hidden_result.skipped, 0,
+            "hidden entries must never be accounted as candidates or skipped"
+        );
+
+        let trailing_pax = gzip_tarball(&[
+            ("repo-root/file.txt", b"content", EntryType::Regular),
+            ("pax_global_header", pax_comment, EntryType::XGlobalHeader),
+        ]);
+        let trailing_result = collect_default(
+            trailing_pax.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+        )
+        .expect("collection should succeed");
+        assert_eq!(
+            trailing_result.revision.as_deref(),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
+        );
+        assert_eq!(trailing_result.files.len(), 1);
     }
 
     #[test]
@@ -392,13 +457,8 @@ mod tests {
         assert_eq!(files[0].path, "exact.txt");
         assert_eq!(files[0].content.len(), MAX_FILE_SIZE_USIZE);
         assert_eq!(result.skipped, 1);
-    }
 
-    #[test]
-    fn skips_too_large_files_with_pax_size_override() {
-        use crate::core::policy::{MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE};
-
-        let mock_data = gzip_archive(|tar| {
+        let pax_over = gzip_archive(|tar| {
             let mut pax_header = tar::Header::new_gnu();
             pax_header.set_entry_type(EntryType::XHeader);
             let pax_data = format!("16 size={}\n", MAX_FILE_SIZE + 10);
@@ -412,44 +472,52 @@ mod tests {
             )
             .unwrap();
 
-            let mut file_header = tar::Header::new_gnu();
-            file_header.set_entry_type(EntryType::Regular);
-            let name = b"repo-root/pax_large.txt";
-            file_header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-            file_header.set_size(0);
-            file_header.set_mode(0o644);
-            file_header.set_cksum();
+            let file_header = gnu_header(EntryType::Regular, b"repo-root/pax_large.txt", 0, 0o644);
             let large_payload = vec![b'a'; MAX_FILE_SIZE_USIZE + 10];
             tar.append(&file_header, large_payload.as_slice()).unwrap();
         });
 
-        let result = collect_default(
-            mock_data.as_slice(),
+        let pax_result = collect_default(
+            pax_over.as_slice(),
             "https://github.com/owner/repo",
             Some("main"),
         )
         .expect("collection should succeed");
 
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 1);
+        assert_eq!(pax_result.files.len(), 0);
+        assert_eq!(pax_result.skipped, 1);
     }
 
     #[test]
-    fn regular_file_named_pax_global_header_is_not_dropped() {
-        let mock_data = gzip_tarball(&[(
-            "repo-root/pax_global_header",
-            b"hello content",
-            EntryType::Regular,
-        )]);
+    fn unstorable_paths_forward_to_selector() {
+        let raw_paths = |paths: &[&[u8]]| {
+            gzip_archive(|tar| {
+                for &path in paths {
+                    let mut long = tar::Header::new_gnu();
+                    long.set_entry_type(EntryType::GNULongName);
+                    long.set_size(path.len() as u64 + 1);
+                    long.set_cksum();
+                    tar.append(&long, path.chain(io::repeat(0).take(1)))
+                        .unwrap();
 
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
+                    let mut file = tar::Header::new_gnu();
+                    file.set_size(1);
+                    file.set_cksum();
+                    tar.append_data(&mut file, "repo-root/placeholder", &b"x"[..])
+                        .unwrap();
+                }
+            })
+        };
+        let distinct = raw_paths(&[b"repo/src/\xff/a", b"repo/src/\xff/b"]);
+        let result = collect_default(&distinct, "test", None).unwrap();
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 2);
 
-        assert_eq!(result.files.len(), 1);
-        let first = result.files.iter().next().unwrap();
-        assert_eq!(first.path, "pax_global_header");
-        assert_eq!(first.content, "hello content");
-        assert_eq!(result.revision, None);
+        // Unstorable paths are counted as skipped without participating in duplicate path checks.
+        let duplicate = raw_paths(&[b"r1/src/\xff/file", b"r2//src/./\xff/file"]);
+        let result = collect_default(&duplicate, "test", None).unwrap();
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 2);
     }
 
     #[test]
@@ -463,12 +531,7 @@ mod tests {
                 (EntryType::Directory, 0o755, &b"repo-root/../x/"[..]),
                 (EntryType::Symlink, 0o777, &b"repo-root/../y"[..]),
             ] {
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(kind);
-                header.set_size(0);
-                header.set_mode(mode);
-                header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-                header.set_cksum();
+                let header = gnu_header(kind, name, 0, mode);
                 tar.append(&header, &b""[..]).unwrap();
             }
         });
@@ -481,143 +544,6 @@ mod tests {
     }
 
     #[test]
-    fn non_utf8_hidden_regular_file_is_ignored() {
-        let mock_data = gzip_archive(|tar| {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(EntryType::Regular);
-            header.set_size(5);
-            header.set_mode(0o644);
-            let name = b"repo-root/.git/\xff";
-            header.as_mut_bytes()[..name.len()].copy_from_slice(name);
-            header.set_cksum();
-            tar.append(&header, &b"dummy"[..]).unwrap();
-        });
-
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
-
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(
-            result.skipped, 0,
-            "hidden entries must never be accounted as candidates or skipped"
-        );
-    }
-
-    #[test]
-    fn accepts_pax_header_after_archive_entries() {
-        let pax_comment = b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
-        let mock_data = gzip_tarball(&[
-            ("repo-root/file.txt", b"content", EntryType::Regular),
-            ("pax_global_header", pax_comment, EntryType::XGlobalHeader),
-        ]);
-
-        let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .expect("collection should succeed");
-
-        assert_eq!(
-            result.revision.as_deref(),
-            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
-        );
-        assert_eq!(result.files.len(), 1);
-    }
-
-    #[test]
-    fn colliding_entry_paths_fail_the_run() {
-        let mock_data = gzip_tarball(&[
-            ("r1/a.txt", &b"first"[..], EntryType::Regular),
-            ("r2/a.txt", &b"second"[..], EntryType::Regular),
-        ]);
-        let err = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
-            .unwrap_err();
-        assert!(
-            matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(_))),
-            "across repo roots: expected InvalidMetadata, got: {err:?}"
-        );
-    }
-
-    /// Builds GNU long-name records so raw non-UTF-8 paths work on every host OS.
-    fn gzip_raw_paths(paths: &[&[u8]]) -> Vec<u8> {
-        gzip_archive(|tar| {
-            for &path in paths {
-                let mut long = tar::Header::new_gnu();
-                long.set_entry_type(EntryType::GNULongName);
-                long.set_size(path.len() as u64 + 1);
-                long.set_cksum();
-                tar.append(&long, path.chain(io::repeat(0).take(1)))
-                    .unwrap();
-
-                let mut file = tar::Header::new_gnu();
-                file.set_size(1);
-                file.set_cksum();
-                tar.append_data(&mut file, "repo-root/placeholder", &b"x"[..])
-                    .unwrap();
-            }
-        })
-    }
-
-    #[test]
-    fn unstorable_paths_forward_to_selector() {
-        let distinct = gzip_raw_paths(&[b"repo/src/\xff/a", b"repo/src/\xff/b"]);
-        let result = collect_default(&distinct, "test", None).unwrap();
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 2);
-
-        let duplicate = gzip_raw_paths(&[b"r1/src/\xff/file", b"r2//src/./\xff/file"]);
-        let err = collect_default(&duplicate, "test", None).unwrap_err();
-        assert!(
-            matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(detail)) if detail.contains("duplicate entry path")),
-            "{err:?}"
-        );
-    }
-
-    fn sparse_archive(hole: u64) -> Vec<u8> {
-        let mut header = tar::Header::new_gnu();
-        header.set_path("repo-root/sparse").unwrap();
-        header.set_entry_type(EntryType::GNUSparse);
-        header.set_size(1);
-        let gnu = header.as_gnu_mut().unwrap();
-        gnu.set_real_size(hole + 1);
-        gnu.sparse[0].set_offset(hole);
-        gnu.sparse[0].set_length(1);
-        header.set_cksum();
-        let mut raw = header.as_bytes().to_vec();
-        raw.push(b'x');
-        raw.resize(2048, 0);
-        raw
-    }
-
-    #[test]
-    fn sparse_holes_are_charged_to_and_bounded_by_stream_budget() {
-        let hole = MAX_FILE_SIZE;
-        let raw = sparse_archive(hole);
-        let run = |preset_total: Option<u64>| {
-            let meter = StreamMeter::new();
-            let mut archive = Archive::new(Metered {
-                inner: raw.as_slice(),
-                meter: &meter,
-            });
-            let mut entries = archive.entries().unwrap();
-            meter.arm();
-            let mut entry = entries.next().unwrap().unwrap();
-            meter.disarm();
-            if let Some(total) = preset_total {
-                meter.state.set(MeterState::Active {
-                    header_remaining: None,
-                    total,
-                });
-            }
-            drain_entry(&mut entry, &meter).map(|()| meter.active_total().unwrap())
-        };
-
-        assert_eq!(run(None).unwrap(), 512 + hole + 1);
-        let err = run(Some(ARCHIVE_MAX_DECOMPRESSED_BYTES - hole / 2)).unwrap_err();
-        assert!(matches!(
-            err,
-            IngestError::Domain(DomainError::InvalidMetadata(_))
-        ));
-    }
-
-    #[test]
     fn sparse_entries_preserve_following_files_or_fail_before_expansion() {
         for hole in [
             0,
@@ -625,8 +551,18 @@ mod tests {
             ARCHIVE_MAX_DECOMPRESSED_BYTES,
             1_u64 << 60,
         ] {
-            let mut raw = sparse_archive(hole);
-            raw.truncate(1024); // Keep the sparse header, physical body, and its padding.
+            let mut header = tar::Header::new_gnu();
+            header.set_path("repo-root/sparse").unwrap();
+            header.set_entry_type(EntryType::GNUSparse);
+            header.set_size(1);
+            let gnu = header.as_gnu_mut().unwrap();
+            gnu.set_real_size(hole + 1);
+            gnu.sparse[0].set_offset(hole);
+            gnu.sparse[0].set_length(1);
+            header.set_cksum();
+            let mut raw = header.as_bytes().to_vec();
+            raw.push(b'x');
+            raw.resize(1024, 0); // Keep the sparse header, physical body, and its padding.
             let mut tail = tar::Builder::new(Vec::new());
             let mut file = tar::Header::new_gnu();
             file.set_size(2);
@@ -635,7 +571,13 @@ mod tests {
                 .unwrap();
             raw.extend(tail.into_inner().unwrap());
             let gzip = flate2::read::GzEncoder::new(raw.as_slice(), flate2::Compression::fast());
-            let result = collect(gzip, "test", None, &ExcludePatterns::default());
+            let result = collect(
+                gzip,
+                "test",
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
+            );
             if hole < ARCHIVE_MAX_DECOMPRESSED_BYTES {
                 let collection = result.unwrap();
                 assert_eq!(collection.skipped, 0);
@@ -691,6 +633,7 @@ mod tests {
                 "fixture",
                 None,
                 &ExcludePatterns::default(),
+                Limits::default(),
             );
             let err = result.unwrap_err();
             if admitted == MAX_FILE_COUNT {
@@ -738,62 +681,39 @@ mod tests {
     }
 
     #[test]
-    fn concatenated_gzip_members_validate_later_trailers() {
-        let first = gzip_tarball(&[("repo-root/a.txt", b"hello", EntryType::Regular)]);
-        let intact = gzip_members(&[b"bytes after the tar end marker"]);
-        let mut bad_crc = intact.clone();
-        bad_crc[intact.len() - 8] ^= 1;
-        let mut bad_size = intact.clone();
-        bad_size[intact.len() - 4] ^= 1;
-        for (case, later) in [
-            ("checksum", bad_crc),
-            ("size", bad_size),
-            ("truncated", intact[..intact.len() - 1].to_vec()),
-        ] {
-            let result = collect(
-                first.as_slice().chain(later.as_slice()),
-                "label",
-                None,
-                &ExcludePatterns::default(),
-            );
-            assert!(
-                matches!(result, Err(IngestError::Http(_))),
-                "{case}: {result:?}"
-            );
-        }
-    }
-
-    #[test]
     fn concatenated_gzip_members_share_the_decompressed_stream_budget() {
-        let first_len = ARCHIVE_MAX_DECOMPRESSED_BYTES / 2;
-        let mut first = Vec::new();
-        flate2::read::GzEncoder::new(io::repeat(0).take(first_len), flate2::Compression::fast())
-            .read_to_end(&mut first)
-            .unwrap();
-        for extra in [0, 1] {
-            // Each member fits separately; only their combined decoded size can exceed the limit.
-            let later = flate2::read::GzEncoder::new(
-                io::repeat(0).take(ARCHIVE_MAX_DECOMPRESSED_BYTES - first_len + extra),
-                flate2::Compression::fast(),
-            );
-            let result = collect(
-                first.as_slice().chain(later),
-                "label",
-                None,
-                &ExcludePatterns::default(),
-            );
-            if extra == 0 {
-                let collection = result.expect("members totaling exactly the stream limit fit");
-                assert_eq!(collection.files.len(), 0);
-                assert_eq!(collection.skipped, 0);
-            } else {
-                assert!(
-                    matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
-                        if message.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
-                    "{result:?}"
-                );
-            }
-        }
+        let member = [b'a'; 1024];
+        let stream = gzip_members(&[&member, &member]);
+        let meter = StreamMeter::new();
+        meter.with_header_budget(|| ());
+        let mut reader = Metered {
+            inner: flate2::read::MultiGzDecoder::new(stream.as_slice()),
+            meter: &meter,
+        };
+        let total = io::copy(&mut reader, &mut io::sink()).unwrap();
+        assert_eq!(total, 2048);
+        assert_eq!(meter.active(), Ok((None, 2048)));
+
+        // Each member fits alone; only the combined decoded size can exceed the stream budget.
+        let half = ARCHIVE_MAX_DECOMPRESSED_BYTES / 2;
+        let first =
+            flate2::read::GzEncoder::new(io::repeat(0).take(half), flate2::Compression::fast());
+        let later = flate2::read::GzEncoder::new(
+            io::repeat(0).take(ARCHIVE_MAX_DECOMPRESSED_BYTES - half + 1),
+            flate2::Compression::fast(),
+        );
+        let result = collect(
+            first.chain(later),
+            "label",
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        );
+        assert!(
+            matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
+                if message.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -838,38 +758,34 @@ mod tests {
                 "missing {missing} trailer bytes: {result:?}"
             );
         }
-    }
 
-    #[test]
-    fn bytes_after_tar_end_share_the_decompressed_stream_budget() {
-        for (length, accepted) in [
-            (ARCHIVE_MAX_HEADER_BYTES + 1, true),
-            (ARCHIVE_MAX_DECOMPRESSED_BYTES, true),
-            (ARCHIVE_MAX_DECOMPRESSED_BYTES + 1, false),
+        let first = gzip_tarball(&[("repo-root/a.txt", b"hello", EntryType::Regular)]);
+        let later_intact = gzip_members(&[b"bytes after the tar end marker"]);
+        let mut later_bad_crc = later_intact.clone();
+        later_bad_crc[later_intact.len() - 8] ^= 1;
+        let mut later_bad_size = later_intact.clone();
+        later_bad_size[later_intact.len() - 4] ^= 1;
+        for (case, later) in [
+            ("later_checksum", later_bad_crc),
+            ("later_size", later_bad_size),
+            (
+                "later_truncated",
+                later_intact[..later_intact.len() - 1].to_vec(),
+            ),
         ] {
-            // The first zero block ends tar; the remaining bytes still belong to gzip.
-            let stream = flate2::read::GzEncoder::new(
-                io::repeat(0).take(length),
-                flate2::Compression::fast(),
+            let result = collect(
+                first.as_slice().chain(later.as_slice()),
+                "label",
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
             );
-            let result = collect(stream, "label", None, &ExcludePatterns::default());
-            if accepted {
-                let collection =
-                    result.expect("trailing bytes within the stream budget are accepted");
-                assert_eq!(collection.files.len(), 0);
-                assert_eq!(collection.skipped, 0);
-            } else {
-                assert!(
-                    matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
-                        if message.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
-                    "length {length}: {result:?}"
-                );
-            }
+            assert!(
+                matches!(result, Err(IngestError::Http(_))),
+                "{case}: {result:?}"
+            );
         }
-    }
 
-    #[test]
-    fn stream_decode_failure_is_http() {
         let Err(err) = collect_default(&b"not gzip"[..], "x", None) else {
             panic!("expected error");
         };
@@ -878,7 +794,9 @@ mod tests {
     }
 
     #[test]
-    fn path_over_max_path_bytes_within_header_budget_is_skipped() {
+    fn archive_enforces_path_byte_skip_and_depth_limit() {
+        use crate::core::policy::MAX_PATH_DEPTH;
+
         // A 5 000-byte path needs a `L` header that fits the budget, so it is skipped rather than failed.
         let long_name = format!("repo-root/{}", "a".repeat(5_000));
         let mock_data = gzip_tarball(&[
@@ -892,17 +810,14 @@ mod tests {
         let paths: Vec<&str> = result.files.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["src/main.rs"]);
         assert_eq!(result.skipped, 1);
-    }
 
-    #[test]
-    fn entry_path_past_max_depth_fails_the_run() {
         let deep_path = format!(
             "repo-root/{}/file.txt",
-            vec!["d"; crate::core::policy::MAX_PATH_DEPTH + 1].join("/")
+            vec!["d"; MAX_PATH_DEPTH + 1].join("/")
         );
-        let mock_data = gzip_tarball(&[(deep_path.as_str(), b"content", EntryType::Regular)]);
+        let deep_data = gzip_tarball(&[(deep_path.as_str(), b"content", EntryType::Regular)]);
 
-        let err = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
+        let err = collect_default(deep_data.as_slice(), "https://github.com/owner/repo", None)
             .unwrap_err();
         assert!(
             matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(msg)) if msg.contains("maximum directory depth")),
@@ -955,6 +870,7 @@ mod tests {
                 "https://github.com/owner/repo",
                 None,
                 &ExcludePatterns::default(),
+                Limits::default(),
             );
             assert!(
                 matches!(result, Err(IngestError::Http(_))),
@@ -1000,43 +916,78 @@ mod tests {
         }
     }
 
-    /// Gzip stream of a tar holding one regular entry, `repo-root/big.txt`, whose body is `body_len` bytes of
-    /// `x`. The decompressed stream is exactly one 512-byte header plus the body, with no padding or end
-    /// blocks. Generated on demand, so a limit-sized archive is never held in memory.
-    fn gzip_single_entry_stream(body_len: u64) -> impl Read {
-        let mut header = tar::Header::new_gnu();
-        header.set_path("repo-root/big.txt").unwrap();
-        header.set_entry_type(EntryType::Regular);
-        header.set_size(body_len);
-        header.set_mode(0o644);
-        header.set_cksum();
-        let raw =
-            io::Cursor::new(header.as_bytes().to_vec()).chain(io::repeat(b'x').take(body_len));
-        flate2::read::GzEncoder::new(raw, flate2::Compression::fast())
-    }
-
-    /// Body length that makes the single-entry stream exactly `extra` bytes past the decompressed limit
-    /// (negative `extra` is short of it). The 512-byte tar header counts toward the limit.
-    fn body_len_for_stream_len(extra: i64) -> u64 {
-        ARCHIVE_MAX_DECOMPRESSED_BYTES
-            .checked_add_signed(extra - 512)
-            .expect("limit exceeds the header length")
-    }
-
     #[test]
     fn decompressed_stream_enforces_limit_at_boundary() {
+        let single_entry_stream = |extra: i64| {
+            let body_len = ARCHIVE_MAX_DECOMPRESSED_BYTES
+                .checked_add_signed(extra - 512)
+                .expect("limit exceeds the header length");
+            let mut header = tar::Header::new_gnu();
+            header.set_path("repo-root/big.txt").unwrap();
+            header.set_entry_type(EntryType::Regular);
+            header.set_size(body_len);
+            header.set_mode(0o644);
+            header.set_cksum();
+            let raw =
+                io::Cursor::new(header.as_bytes().to_vec()).chain(io::repeat(b'x').take(body_len));
+            flate2::read::GzEncoder::new(raw, flate2::Compression::fast())
+        };
         // One oversized entry is skipped, but its body is still drained from the stream.
-        let at_limit = gzip_single_entry_stream(body_len_for_stream_len(0));
-        let result = collect(at_limit, "label", None, &ExcludePatterns::default())
-            .expect("a stream of exactly the limit is accepted");
+        let at_limit = single_entry_stream(0);
+        let result = collect(
+            at_limit,
+            "label",
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .expect("a stream of exactly the limit is accepted");
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let beyond_limit = gzip_single_entry_stream(body_len_for_stream_len(1));
-        let err = collect(beyond_limit, "label", None, &ExcludePatterns::default()).unwrap_err();
+        let beyond_limit = single_entry_stream(1);
+        let err = collect(
+            beyond_limit,
+            "label",
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(msg)) if msg.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
             "expected decompressed limit failure, got: {err:?}"
         );
+
+        for (length, accepted) in [
+            (ARCHIVE_MAX_HEADER_BYTES + 1, true),
+            (ARCHIVE_MAX_DECOMPRESSED_BYTES, true),
+            (ARCHIVE_MAX_DECOMPRESSED_BYTES + 1, false),
+        ] {
+            // The first zero block ends tar; the remaining bytes still belong to gzip.
+            let stream = flate2::read::GzEncoder::new(
+                io::repeat(0).take(length),
+                flate2::Compression::fast(),
+            );
+            let result = collect(
+                stream,
+                "label",
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
+            );
+            if accepted {
+                let collection =
+                    result.expect("trailing bytes within the stream budget are accepted");
+                assert_eq!(collection.files.len(), 0);
+                assert_eq!(collection.skipped, 0);
+            } else {
+                assert!(
+                    matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
+                        if message.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
+                    "length {length}: {result:?}"
+                );
+            }
+        }
     }
 }

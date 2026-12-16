@@ -1,9 +1,10 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::policy::ExcludePatterns;
-use crate::core::source::{DigestFormat, IngestReport, OutputTarget, RunConfig, Source};
+use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
+use crate::core::error::{DomainError, sanitize_single_line};
+use crate::core::policy::{ExcludePatterns, Limits};
+use crate::core::source::Source;
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...";
 
@@ -11,19 +12,6 @@ pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--r
 pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 const STDOUT_ARG: &str = "-";
-
-/// One-line summary of a finished run, naming where the digest went.
-#[must_use]
-pub(crate) fn completion_message(report: &IngestReport) -> String {
-    let included = report.included_files;
-    let skipped = report.skipped_files;
-    let tokens = report.estimated_tokens;
-    let destination = match &report.output {
-        OutputTarget::File(path) => ErrorDetail::new(path.to_string_lossy()).into_inner(),
-        OutputTarget::Stdout => "to stdout".to_string(),
-    };
-    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
-}
 
 /// Action determined by parsing command-line arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,49 +37,22 @@ enum Flag {
 #[derive(Debug, Default)]
 struct Parsed {
     source: Option<OsString>,
-    output: Option<OutputTarget>,
-    reference: Option<String>,
-    format: DigestFormat,
-    exclude: Vec<String>,
+    output: Option<OsString>,
+    reference: Option<OsString>,
+    format: Option<OsString>,
+    exclude: Vec<OsString>,
 }
 
 impl Parsed {
-    /// Stores one flag value after validating it for that flag.
-    fn with_value(mut self, flag: Flag, val: OsString) -> Result<Self, DomainError> {
+    /// Stores one flag value; scalar flags keep only the last value, all validated in `finish`.
+    fn with_value(mut self, flag: Flag, val: OsString) -> Self {
         match flag {
-            Flag::Output => {
-                self.output = Some(if val == STDOUT_ARG {
-                    OutputTarget::Stdout
-                } else {
-                    OutputTarget::File(val.into())
-                });
-            }
-            Flag::Reference => {
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| DomainError::usage("git reference must be valid utf-8"))?;
-                self.reference = Some(val_str);
-            }
-            Flag::Format => {
-                self.format = match val.as_encoded_bytes() {
-                    b"text" => DigestFormat::Text,
-                    b"xml" => DigestFormat::Xml,
-                    _ => {
-                        return Err(DomainError::usage(format!(
-                            "invalid value '{}' for '--format <text|xml>'",
-                            val.to_string_lossy()
-                        )));
-                    }
-                };
-            }
-            Flag::Exclude => {
-                let pattern = val
-                    .into_string()
-                    .map_err(|_| DomainError::usage("exclude pattern must be valid utf-8"))?;
-                self.exclude.push(pattern);
-            }
+            Flag::Output => self.output = Some(val),
+            Flag::Reference => self.reference = Some(val),
+            Flag::Format => self.format = Some(val),
+            Flag::Exclude => self.exclude.push(val),
         }
-        Ok(self)
+        self
     }
 
     /// Stores the source positional. A second one is rejected.
@@ -108,24 +69,56 @@ impl Parsed {
 
     /// Resolves accumulated options into a [`CliAction::Run`].
     fn finish(self) -> Result<CliAction, DomainError> {
+        let format = match self.format {
+            None => DigestFormat::Text,
+            Some(val) => match val.as_encoded_bytes() {
+                b"text" => DigestFormat::Text,
+                b"xml" => DigestFormat::Xml,
+                _ => {
+                    return Err(DomainError::usage(format!(
+                        "invalid value '{}' for '--format <text|xml>'",
+                        val.to_string_lossy()
+                    )));
+                }
+            },
+        };
+        let reference = self
+            .reference
+            .map(|val| {
+                val.into_string()
+                    .map_err(|_| DomainError::usage("git reference must be valid utf-8"))
+            })
+            .transpose()?;
+        let exclude = self
+            .exclude
+            .into_iter()
+            .map(|val| {
+                val.into_string()
+                    .map_err(|_| DomainError::usage("exclude pattern must be valid utf-8"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let source_os = self.source.ok_or_else(|| {
             DomainError::usage("the following required arguments were not provided: <SOURCE>")
         })?;
 
-        let source = Source::parse_os(&source_os)?.with_reference(self.reference)?;
+        let source = Source::parse_os(&source_os)?.with_reference(reference)?;
+        let output = match self.output {
+            Some(val) if val == STDOUT_ARG => OutputTarget::Stdout,
+            Some(val) => OutputTarget::File(val.into()),
+            None => OutputTarget::File(PathBuf::from("digest.txt")),
+        };
         Ok(CliAction::Run(Box::new(RunConfig {
             source,
-            output: self
-                .output
-                .unwrap_or_else(|| OutputTarget::File(PathBuf::from("digest.txt"))),
-            format: self.format,
-            exclude: ExcludePatterns::new(self.exclude)?,
+            output,
+            format,
+            exclude: ExcludePatterns::new(exclude)?,
+            limits: Limits::default(),
         })))
     }
 }
 
 /// Meaning of one argument in option position.
-enum Arg<'a> {
+enum Arg {
     /// `--`: every later argument is positional.
     Separator,
     /// `-h` or `--help`.
@@ -135,17 +128,17 @@ enum Arg<'a> {
     /// A value option, preserving its spelling for diagnostics.
     Flag {
         flag: Flag,
-        spelling: &'a str,
+        spelling: &'static str,
         inline: Option<OsString>,
     },
-    /// An option-like Unicode argument that is not a known flag.
-    Unknown(&'a str),
-    /// The source positional, including `-` and non-UTF-8 paths without a known option name.
+    /// An option-like argument that is not a known flag.
+    Unknown,
+    /// The source positional, including `-`.
     Positional,
 }
 
 /// Matches control tokens exactly and splits value options at their first `=`.
-fn classify_arg(arg: &OsStr) -> Arg<'_> {
+fn classify_arg(arg: &OsStr) -> Arg {
     let bytes = arg.as_encoded_bytes();
     match bytes {
         b"--" => return Arg::Separator,
@@ -167,16 +160,9 @@ fn classify_arg(arg: &OsStr) -> Arg<'_> {
         b"--format" => (Flag::Format, "--format"),
         b"-x" => (Flag::Exclude, "-x"),
         b"--exclude" => (Flag::Exclude, "--exclude"),
-        _ => return arg.to_str().map_or(Arg::Positional, Arg::Unknown),
+        _ => return Arg::Unknown,
     };
-    let inline = if let Some(separator) = separator {
-        let Some(value) = inline_value(arg, separator + 1) else {
-            return Arg::Positional;
-        };
-        Some(value)
-    } else {
-        None
-    };
+    let inline = separator.map(|sep| inline_value(arg, sep + 1));
     Arg::Flag {
         flag,
         spelling,
@@ -185,27 +171,26 @@ fn classify_arg(arg: &OsStr) -> Arg<'_> {
 }
 
 /// Extracts the value after the matched ASCII `flag=` prefix.
-#[cfg_attr(any(unix, windows), allow(clippy::unnecessary_wraps))]
-fn inline_value(arg: &OsStr, value_start: usize) -> Option<OsString> {
+fn inline_value(arg: &OsStr, value_start: usize) -> OsString {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        Some(OsStr::from_bytes(&arg.as_bytes()[value_start..]).to_os_string())
+        OsStr::from_bytes(&arg.as_bytes()[value_start..]).to_os_string()
     }
     #[cfg(not(unix))]
     {
         if let Some(text) = arg.to_str() {
-            return Some(OsString::from(&text[value_start..]));
+            return OsString::from(&text[value_start..]);
         }
         #[cfg(windows)]
         {
             use std::os::windows::ffi::{OsStrExt, OsStringExt};
             // Every byte of the matched ASCII prefix is also one UTF-16 code unit.
             let value: Vec<_> = arg.encode_wide().skip(value_start).collect();
-            Some(OsString::from_wide(&value))
+            OsString::from_wide(&value)
         }
         #[cfg(not(windows))]
-        None
+        OsString::from(&arg.to_string_lossy()[value_start..])
     }
 }
 
@@ -235,7 +220,7 @@ where
                 inline: Some(value),
                 ..
             } => {
-                acc = acc.and_then(|parsed| parsed.with_value(flag, value));
+                acc = acc.map(|parsed| parsed.with_value(flag, value));
             }
             Arg::Flag {
                 flag,
@@ -245,16 +230,18 @@ where
                 // The value position consumes one token even after an earlier error.
                 let Some(value) = args.next() else {
                     acc?;
-                    return Err(missing_value(spelling));
+                    return Err(DomainError::usage(format!(
+                        "a value is required for '{spelling}' but none was supplied"
+                    )));
                 };
-                acc = acc.and_then(|parsed| {
-                    reject_option_like(flag, spelling, &value)?;
-                    parsed.with_value(flag, value)
-                });
+                acc = acc.map(|parsed| parsed.with_value(flag, value));
             }
-            Arg::Unknown(s) => {
+            Arg::Unknown => {
                 if acc.is_ok() {
-                    acc = Err(DomainError::usage(format!("unknown option: {s}")));
+                    acc = Err(DomainError::usage(format!(
+                        "unknown option: {}",
+                        arg.to_string_lossy()
+                    )));
                 }
             }
             Arg::Positional => {
@@ -265,19 +252,17 @@ where
     acc?.finish()
 }
 
-/// Rejects dash-prefixed separate values except the stdout sentinel for output.
-fn reject_option_like(flag: Flag, spelling: &str, val: &OsStr) -> Result<(), DomainError> {
-    if val.as_encoded_bytes().starts_with(b"-") && !(flag == Flag::Output && val == STDOUT_ARG) {
-        return Err(missing_value(spelling));
-    }
-    Ok(())
-}
-
-/// The one "a value is required" message, for a flag with no value or with an option-like value.
-fn missing_value(flag_str: &str) -> DomainError {
-    DomainError::usage(format!(
-        "a value is required for '{flag_str}' but none was supplied"
-    ))
+/// One-line summary of a finished run, naming where the digest went.
+#[must_use]
+pub(crate) fn completion_message(report: &IngestReport) -> String {
+    let included = report.included_files;
+    let skipped = report.skipped_files;
+    let tokens = report.estimated_tokens;
+    let destination = match &report.output {
+        OutputTarget::File(path) => sanitize_single_line(path.to_string_lossy()),
+        OutputTarget::Stdout => "to stdout".to_string(),
+    };
+    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
 }
 
 #[cfg(test)]
@@ -285,27 +270,6 @@ mod tests {
     use super::*;
 
     use crate::core::source::GitRef;
-
-    /// An argument value that is not valid Unicode on the current platform.
-    #[cfg(unix)]
-    fn non_utf8_os_value() -> std::ffi::OsString {
-        use std::os::unix::ffi::OsStringExt;
-        std::ffi::OsString::from_vec(vec![0xff])
-    }
-
-    /// An argument value that is not valid Unicode on the current platform.
-    #[cfg(windows)]
-    fn non_utf8_os_value() -> std::ffi::OsString {
-        use std::os::windows::ffi::OsStringExt;
-        std::ffi::OsString::from_wide(&[0xD800])
-    }
-
-    fn parse_run<'a>(args: impl IntoIterator<Item = &'a str>) -> RunConfig {
-        match parse(args).expect("expected parse to succeed") {
-            CliAction::Run(config) => *config,
-            other => panic!("expected Run action, got {other:?}"),
-        }
-    }
 
     #[test]
     fn completion_message_names_destination() {
@@ -342,6 +306,27 @@ mod tests {
                 estimated_tokens,
             };
             assert_eq!(completion_message(&report), expected);
+        }
+    }
+
+    /// An argument value that is not valid Unicode on the current platform.
+    #[cfg(unix)]
+    fn non_utf8_os_value() -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(vec![0xff])
+    }
+
+    /// An argument value that is not valid Unicode on the current platform.
+    #[cfg(windows)]
+    fn non_utf8_os_value() -> std::ffi::OsString {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0xD800])
+    }
+
+    fn parse_run<'a>(args: impl IntoIterator<Item = &'a str>) -> RunConfig {
+        match parse(args).expect("expected parse to succeed") {
+            CliAction::Run(config) => *config,
+            other => panic!("expected Run action, got {other:?}"),
         }
     }
 
@@ -392,6 +377,49 @@ mod tests {
             config.source,
             Source::github("a", "b", Some(GitRef::new("--version").unwrap())).unwrap()
         );
+
+        let config = parse_run([
+            "codefeed",
+            ".",
+            "-x",
+            "build/",
+            "--exclude",
+            "*.log",
+            "--exclude=*.tmp",
+            "-x=target",
+        ]);
+        assert_eq!(
+            config.exclude,
+            ExcludePatterns::new(["build/", "*.log", "*.tmp", "target"]).unwrap()
+        );
+
+        let config = parse_run(["codefeed", ".", "--exclude=-foo"]);
+        assert_eq!(config.exclude, ExcludePatterns::new(["-foo"]).unwrap());
+
+        // Only the exclusion flag accumulates: a repeated `--format` keeps its last value.
+        let config = parse_run(["codefeed", ".", "-f", "xml", "-f", "text"]);
+        assert_eq!(config.format, DigestFormat::Text);
+        assert_eq!(config.exclude, ExcludePatterns::default());
+
+        // Space-separated and inline `=` values accept the same dash-prefixed inputs.
+        let spaced = parse_run([
+            "codefeed",
+            "https://github.com/rust-lang/cargo",
+            "-o",
+            "-out.txt",
+            "-r",
+            "-branch",
+            "-x",
+            "-foo",
+        ]);
+        let inline = parse_run([
+            "codefeed",
+            "https://github.com/rust-lang/cargo",
+            "-o=-out.txt",
+            "-r=-branch",
+            "-x=-foo",
+        ]);
+        assert_eq!(spaced, inline);
     }
 
     #[test]
@@ -399,8 +427,7 @@ mod tests {
     fn cli_rejects_invalid_invocations() {
         const GH: &str = "https://github.com/rust-lang/cargo";
         // (argv, fragment unique to the failing branch, optional fragment that must be absent).
-        // Rows with the same flag but a different value shape exercise `reject_option_like`:
-        // only `-o -` may take a bare dash, and inline `=` bypasses option classification.
+        // Inline `=` and space-separated flag values share the same value acceptance rules.
         let cases: &[(&[&str], &str, Option<&str>)] = &[
             (&["codefeed"], "required arguments were not provided", None),
             (
@@ -446,12 +473,7 @@ mod tests {
                 None,
             ),
             (
-                &["codefeed", ".", "--exclude=[", "--format=yaml", "-f=text"],
-                "invalid value 'yaml' for '--format",
-                None,
-            ),
-            (
-                &["codefeed", ".", "--exclude=[", "--ref=main"],
+                &["codefeed", ".", "--exclude=[[:digit:]]", "--ref=main"],
                 "--ref is only valid for GitHub sources",
                 None,
             ),
@@ -476,18 +498,8 @@ mod tests {
                 None,
             ),
             (
-                &["codefeed", GH, "-r", "-"],
-                "a value is required for '-r'",
-                None,
-            ),
-            (
-                &["codefeed", GH, "--ref", "-"],
-                "a value is required for '--ref'",
-                None,
-            ),
-            (
                 &["codefeed", "--ref", "--version"],
-                "a value is required for '--ref'",
+                "required arguments were not provided",
                 None,
             ),
             (
@@ -497,17 +509,12 @@ mod tests {
             ),
             (
                 &["codefeed", "--output", "--help"],
-                "a value is required for '--output'",
-                None,
-            ),
-            (
-                &["codefeed", "src", "-o", "-x"],
-                "a value is required for '-o'",
+                "required arguments were not provided",
                 None,
             ),
             (
                 &["codefeed", "src", "-f", "-"],
-                "a value is required for '-f'",
+                "invalid value '-' for '--format",
                 None,
             ),
             (
@@ -517,22 +524,12 @@ mod tests {
             ),
             (
                 &["codefeed", "src", "--format", "-"],
-                "a value is required for '--format'",
+                "invalid value '-' for '--format",
                 None,
             ),
             (
                 &["codefeed", ".", "-x"],
                 "a value is required for '-x'",
-                None,
-            ),
-            (
-                &["codefeed", ".", "-x", "-foo"],
-                "a value is required for '-x'",
-                None,
-            ),
-            (
-                &["codefeed", ".", "--exclude", "-"],
-                "a value is required for '--exclude'",
                 None,
             ),
             (
@@ -546,13 +543,13 @@ mod tests {
                 None,
             ),
             (
-                &["codefeed", ".", "-x", "["],
-                "invalid value '[' for '--exclude",
+                &["codefeed", ".", "-x", "[[:digit:]]"],
+                "invalid value '[[:digit:]]' for '--exclude",
                 None,
             ),
             (
-                &["codefeed", ".", "--exclude", "#note"],
-                "invalid value '#note' for '--exclude",
+                &["codefeed", ".", "--exclude", "foo\\"],
+                "invalid value 'foo\\' for '--exclude",
                 None,
             ),
         ];
@@ -605,6 +602,15 @@ mod tests {
             (&["codefeed", "--bogus", "-V"], CliAction::Version),
             // The first of `-h` and `-V` wins.
             (&["codefeed", "-V", "-h"], CliAction::Version),
+            // A separate-token option consumes one token even after an earlier error.
+            (
+                &["codefeed", "--bogus", "--output", "--", "--help"],
+                CliAction::Help,
+            ),
+            (
+                &["codefeed", "--output", "--help", "-V"],
+                CliAction::Version,
+            ),
         ];
         for &(args, ref expected) in action_cases {
             assert_eq!(parse(args.iter().copied()).unwrap(), *expected, "{args:?}");
@@ -620,6 +626,14 @@ mod tests {
                 &["codefeed", "--bogus", "--", "-h"][..],
                 "unknown option: --bogus",
             ),
+            (
+                &["codefeed", "--bogus", "-o", "-h"][..],
+                "unknown option: --bogus",
+            ),
+            (
+                &["codefeed", "--bogus", "--output"][..],
+                "unknown option: --bogus",
+            ),
         ] {
             let err = parse(args.iter().copied()).unwrap_err();
             assert!(err.to_string().contains(fragment), "{args:?}: {err}");
@@ -629,54 +643,9 @@ mod tests {
         assert_eq!(config.source, Source::Local(PathBuf::from("-V")));
     }
 
-    #[test]
-    fn cli_separate_option_consumes_one_token_even_after_an_error() {
-        assert_eq!(
-            parse(["codefeed", "--bogus", "--output", "--", "--help"]).unwrap(),
-            CliAction::Help
-        );
-        assert_eq!(
-            parse(["codefeed", "--output", "--help", "-V"]).unwrap(),
-            CliAction::Version
-        );
-        for args in [
-            &["codefeed", "--bogus", "-o", "-h"][..],
-            &["codefeed", "--bogus", "--output"][..],
-        ] {
-            let err = parse(args.iter().copied()).unwrap_err();
-            assert!(err.to_string().contains("unknown option: --bogus"));
-        }
-    }
-
-    #[test]
-    fn cli_exclude_patterns_accumulate_in_argument_order() {
-        let config = parse_run([
-            "codefeed",
-            ".",
-            "-x",
-            "build/",
-            "--exclude",
-            "*.log",
-            "--exclude=*.tmp",
-            "-x=target",
-        ]);
-        assert_eq!(
-            config.exclude,
-            ExcludePatterns::new(["build/", "*.log", "*.tmp", "target"]).unwrap()
-        );
-
-        let config = parse_run(["codefeed", ".", "--exclude=-foo"]);
-        assert_eq!(config.exclude, ExcludePatterns::new(["-foo"]).unwrap());
-
-        // Only the exclusion flag accumulates: a repeated `--format` keeps its last value.
-        let config = parse_run(["codefeed", ".", "-f", "xml", "-f", "text"]);
-        assert_eq!(config.format, DigestFormat::Text);
-        assert_eq!(config.exclude, ExcludePatterns::default());
-    }
-
     #[cfg(any(unix, windows))]
     #[test]
-    fn cli_non_utf8_flag_value_is_a_usage_error() {
+    fn cli_handles_non_utf8_arguments() {
         const GH: &str = "https://github.com/owner/repo";
         let cases = [
             (".", "-f", "invalid value '\u{FFFD}' for '--format"),
@@ -695,11 +664,7 @@ mod tests {
                 assert!(err.to_string().contains(fragment), "{flag}: {err}");
             }
         }
-    }
 
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn cli_output_non_utf8_dash_path_inline_vs_separate() {
         let mut path = OsString::from("-notes-");
         path.push(non_utf8_os_value());
 
@@ -712,29 +677,87 @@ mod tests {
         };
         assert_eq!(config.output, OutputTarget::File(path.clone().into()));
 
+        // Non-UTF-8 `--exclude` validation is deferred to `finish`, so earlier syntax errors win.
+        let err = parse([
+            OsStr::new("codefeed"),
+            OsStr::new("."),
+            OsStr::new("-x"),
+            &non_utf8_os_value(),
+            OsStr::new("--unknown"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown option"), "{err}");
+
         let args = [
             OsStr::new("codefeed"),
             OsStr::new("."),
             OsStr::new("-o"),
             &path,
         ];
-        assert!(matches!(parse(args), Err(DomainError::Usage(_))));
-    }
+        let CliAction::Run(spaced_config) = parse(args).unwrap() else {
+            panic!("expected Run action");
+        };
+        assert_eq!(
+            spaced_config.output,
+            OutputTarget::File(path.clone().into())
+        );
 
-    #[cfg(any(unix, windows))]
-    #[test]
-    fn cli_non_utf8_source_is_a_local_path() {
-        for prefix in ["", "-", "--unknown="] {
-            let mut raw_source = OsString::from(prefix);
-            raw_source.push(non_utf8_os_value());
-            let args = [OsStr::new("codefeed"), raw_source.as_os_str()];
-            let CliAction::Run(config) = parse(args).expect("non-UTF-8 source is a path") else {
+        let mut raw_source = OsString::new();
+        raw_source.push(non_utf8_os_value());
+        let args = [OsStr::new("codefeed"), raw_source.as_os_str()];
+        let CliAction::Run(config) = parse(args).expect("non-UTF-8 source is a path") else {
+            panic!("expected Run action");
+        };
+        assert!(
+            matches!(&config.source, Source::Local(path) if path.as_os_str() == raw_source),
+            "expected local path source: {raw_source:?}"
+        );
+
+        for prefix in ["-", "--unknown="] {
+            let mut raw_opt = OsString::from(prefix);
+            raw_opt.push(non_utf8_os_value());
+            let err = parse([OsStr::new("codefeed"), raw_opt.as_os_str()]).unwrap_err();
+            assert!(
+                err.to_string().starts_with("unknown option: "),
+                "{prefix}: {err}"
+            );
+
+            let CliAction::Run(config) = parse([
+                OsStr::new("codefeed"),
+                OsStr::new("--"),
+                raw_opt.as_os_str(),
+            ])
+            .expect("after --, non-UTF-8 dash token is a path") else {
                 panic!("expected Run action");
             };
             assert!(
-                matches!(&config.source, Source::Local(path) if path.as_os_str() == raw_source),
-                "expected local path source: {raw_source:?}"
+                matches!(&config.source, Source::Local(path) if path.as_os_str() == raw_opt),
+                "expected local path source after --: {raw_opt:?}"
             );
         }
+
+        // Scalar flag last-wins symmetry: earlier invalid values (domain or encoding) are overwritten.
+        let config = parse_run(["codefeed", ".", "-f", "yaml", "-f", "text"]);
+        assert_eq!(config.format, DigestFormat::Text);
+
+        let bad_ref = non_utf8_os_value();
+        let CliAction::Run(config) = parse([
+            OsStr::new("codefeed"),
+            OsStr::new(GH),
+            OsStr::new("--ref"),
+            &bad_ref,
+            OsStr::new("--ref"),
+            OsStr::new("main"),
+        ])
+        .unwrap() else {
+            panic!("expected Run action");
+        };
+        assert!(matches!(
+            config.source,
+            Source::Github {
+                reference: Some(ref r),
+                ..
+            } if &**r == "main"
+        ));
     }
 }

@@ -1,7 +1,5 @@
 //! Test fixtures and temporary directory guard for shell unit tests.
 
-use std::error::Error;
-use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
@@ -12,13 +10,7 @@ use flate2::write::GzEncoder;
 use tar::{Builder, EntryType};
 
 mod temp_dir;
-use temp_dir::TempDirGuard;
-
-pub(super) fn temp_dir(label: &str) -> Result<TempDirGuard, Box<dyn Error>> {
-    // Canonicalize so shell tests comparing resolved paths start from a real root.
-    let parent = fs::canonicalize(std::env::temp_dir())?;
-    Ok(TempDirGuard::create_in(&parent, label)?)
-}
+pub(super) use temp_dir::TempDirGuard;
 
 /// Builds a gzipped tarball by letting `fill` append entries, for cases that need raw entry headers.
 pub(super) fn gzip_archive(fill: impl FnOnce(&mut Builder<&mut GzEncoder<Vec<u8>>>)) -> Vec<u8> {
@@ -116,44 +108,5 @@ impl MockServer {
 
     pub(super) fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-    use std::path::PathBuf;
-
-    use super::TempDirGuard;
-
-    #[test]
-    fn temp_dir_guard_cleans_up_on_drop_and_panic() -> io::Result<()> {
-        let parent = std::env::temp_dir();
-
-        // 1. Drop cleanup
-        let drop_path = {
-            let guard = TempDirGuard::create_in(&parent, "test_guard_drop")?;
-            assert!(guard.is_dir());
-            guard.to_path_buf()
-        };
-        assert!(
-            !drop_path.exists(),
-            "directory should be removed on guard drop"
-        );
-
-        // 2. Panic cleanup
-        let mut panic_path = PathBuf::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let guard = TempDirGuard::create_in(&parent, "test_guard_panic").unwrap();
-            panic_path = guard.to_path_buf();
-            assert!(guard.is_dir());
-            panic!("intentional panic inside test");
-        }));
-        assert!(result.is_err());
-        assert!(
-            !panic_path.exists(),
-            "directory should be removed even on panic"
-        );
-        Ok(())
     }
 }

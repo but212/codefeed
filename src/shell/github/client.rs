@@ -1,23 +1,26 @@
 //! GitHub HTTP execution: TLS, authentication, retries, and response error handling.
 
+use std::env;
 use std::io::Read;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ureq::config::RedirectAuthHeaders;
+use ureq::http::{HeaderMap, HeaderValue, Response};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::WithoutBody;
-use ureq::{Agent, RequestBuilder};
+use ureq::{Agent, Body, RequestBuilder};
 use zeroize::Zeroizing;
 
 use crate::core::error::ErrorDetail;
 use crate::core::github::{
-    AttemptState, Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, RetryReason,
-    Transition, api_error, format_bearer_token, is_github_api_url, retry_warning,
+    Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, api_error, format_bearer_token,
+    is_github_api_url, next_retry_delay, retry_warning,
 };
 use crate::core::policy::{
     ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
 };
-use crate::shell::{IngestError, write_stderr_line};
+use crate::shell::io::{IngestError, write_stderr_line};
 
 const GITHUB_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
@@ -40,9 +43,8 @@ fn build_agent() -> Agent {
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
-    let auth_header = resolve_token_with(|k| std::env::var(k));
-    let mut attempt_state = AttemptState::new();
-    let policy = RequestPolicy::new(url, auth_header.as_ref());
+    let mut attempt_count = 0usize;
+    let policy = RequestPolicy::new(url, || resolve_token_with(|k| env::var(k).ok()));
     loop {
         let attempt = match policy.apply(agent.get(url)).call() {
             Ok(resp) if resp.status().is_success() => {
@@ -51,27 +53,27 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
             result => Attempt::from_result(result),
         };
 
-        match attempt_state.step(&attempt.outcome()) {
-            Transition::Retry { next, delay } => {
-                attempt_state = next;
-                attempt.warn(next.retry_count(), url, delay);
-                std::thread::sleep(delay);
-            }
-            Transition::Fail => return Err(attempt.into_error(policy.auth())),
+        if let Some(delay) = next_retry_delay(attempt_count, &attempt.outcome()) {
+            attempt_count += 1;
+            attempt.warn(attempt_count, url, delay);
+            drop(attempt);
+            thread::sleep(delay);
+        } else {
+            return Err(attempt.into_error(policy.auth()));
         }
     }
 }
 
-/// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-07).
-enum RequestPolicy<'a> {
-    GithubApi(Option<&'a Zeroizing<String>>),
+/// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-06).
+enum RequestPolicy {
+    GithubApi(Option<Zeroizing<String>>),
     External,
 }
 
-impl<'a> RequestPolicy<'a> {
-    fn new(url: &str, configured_token: Option<&'a Zeroizing<String>>) -> Self {
+impl RequestPolicy {
+    fn new(url: &str, resolve_token: impl FnOnce() -> Option<Zeroizing<String>>) -> Self {
         if is_github_api_url(url) {
-            Self::GithubApi(configured_token)
+            Self::GithubApi(resolve_token())
         } else {
             Self::External
         }
@@ -97,7 +99,7 @@ impl<'a> RequestPolicy<'a> {
 
 enum Attempt {
     Status {
-        response: ureq::http::Response<ureq::Body>,
+        response: Response<Body>,
         rate_limit: RateLimitHeaders,
     },
     Transport(ureq::Error),
@@ -105,7 +107,7 @@ enum Attempt {
 
 impl Attempt {
     /// Wraps a call that did not succeed: `Ok` is a non-2xx response, `Err` a transport failure.
-    fn from_result(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Self {
+    fn from_result(result: Result<Response<Body>, ureq::Error>) -> Self {
         match result {
             Ok(response) => {
                 let rate_limit = read_rate_limit_headers(response.headers(), unix_now_secs());
@@ -136,14 +138,13 @@ impl Attempt {
     fn warn(&self, count: usize, url: &str, delay: Duration) {
         let message = match self {
             Self::Status { response, .. } => retry_warning(
-                RetryReason::HttpStatus(response.status().as_u16()),
+                format_args!("HTTP status {}", response.status().as_u16()),
                 count,
                 url,
                 delay,
             ),
             Self::Transport(error) => {
-                let text = error.to_string();
-                retry_warning(RetryReason::Transport(&text), count, url, delay)
+                retry_warning(format_args!("transport error: {error}"), count, url, delay)
             }
         };
         write_stderr_line(&message);
@@ -162,12 +163,12 @@ impl Attempt {
                     .into_reader()
                     .take(GITHUB_ERROR_BODY_BYTES)
                     .read_to_end(&mut body_bytes);
-                IngestError::Api(api_error(
+                IngestError::Api(Box::new(api_error(
                     status.as_u16(),
                     &body_bytes,
                     rate_limit.retry_after(),
                     auth,
-                ))
+                )))
             }
             Self::Transport(error) => IngestError::Http(ErrorDetail::new(error.to_string())),
         }
@@ -182,8 +183,8 @@ const fn is_retryable_transport(error: &ureq::Error) -> bool {
 }
 
 /// Reads raw rate-limit header bytes from the HTTP response for core parsing.
-fn read_rate_limit_headers(headers: &ureq::http::HeaderMap, now_secs: u64) -> RateLimitHeaders {
-    let raw = |name: &str| headers.get(name).map(ureq::http::HeaderValue::as_bytes);
+fn read_rate_limit_headers(headers: &HeaderMap, now_secs: u64) -> RateLimitHeaders {
+    let raw = |name: &str| headers.get(name).map(HeaderValue::as_bytes);
     RateLimitHeaders::parse(
         raw("retry-after"),
         raw("x-ratelimit-remaining"),
@@ -194,17 +195,17 @@ fn read_rate_limit_headers(headers: &ureq::http::HeaderMap, now_secs: u64) -> Ra
 
 /// Current Unix time in seconds. A clock before the epoch maps to `u64::MAX`, so no reset is ever in the future.
 fn unix_now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map_or(u64::MAX, |now| now.as_secs())
 }
 
 fn resolve_token_with<F>(mut lookup: F) -> Option<Zeroizing<String>>
 where
-    F: FnMut(&str) -> Result<String, std::env::VarError>,
+    F: FnMut(&str) -> Option<String>,
 {
     TOKEN_ENV_VARS.into_iter().find_map(|key| {
-        let raw = Zeroizing::new(lookup(key).ok()?);
+        let raw = Zeroizing::new(lookup(key)?);
         format_bearer_token(&raw)
     })
 }
@@ -214,12 +215,41 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
-    use std::env::VarError;
 
     use ureq::http::StatusCode;
 
+    use crate::core::github::GithubApiError;
     use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
     use crate::shell::testing::MockServer;
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
+        for (name, value) in headers {
+            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a GithubApiError {
+        let IngestError::Api(api) = err else {
+            panic!("{context}: expected Api error, got {err}");
+        };
+        api
+    }
+
+    fn header_str<'a>(headers: Option<&'a ureq::http::HeaderMap>, name: &str) -> Option<&'a str> {
+        headers
+            .and_then(|h| h.get(name))
+            .and_then(|v| v.to_str().ok())
+    }
 
     #[test]
     fn reads_rate_limit_headers_from_response() {
@@ -249,19 +279,17 @@ mod tests {
             ("Fri, 31 Dec 9999 23:59:59 GMT", "", None, None),
             ("18446744073709551616", "", None, None),
         ] {
-            let body_len = body.len();
             let server = MockServer::spawn(1, move |_index, _req, _port| {
-                format!(
-                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {value}\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n{body}"
+                http_response(
+                    "429 Too Many Requests",
+                    &[("Retry-After", value)],
+                    body.as_bytes(),
                 )
-                .into_bytes()
             });
             let Err(err) = stream_url(&server.url("/test")) else {
                 panic!("{value}: expected the original rate-limit error");
             };
-            let IngestError::Api(api) = &err else {
-                panic!("{value}: a retry lost the original rate-limit response: {err}");
-            };
+            let api = expect_api_error(&err, value);
             assert_eq!(api.status(), 429, "{value}");
             if let Some(exact) = expected_retry_after {
                 assert_eq!(api.retry_after(), Some(exact), "{value}");
@@ -279,27 +307,35 @@ mod tests {
     }
 
     #[test]
-    fn server_error_is_retried_until_success() {
+    fn transient_failures_are_retried_until_success() {
         let reset = (unix_now_secs() + 2400).to_string();
         // (case, first response): each failure is retried once and the second attempt succeeds.
         let cases = [
             (
                 "503 with remaining quota",
-                format!(
-                    "HTTP/1.1 503 Service Unavailable\r\nx-ratelimit-remaining: 59\r\nx-ratelimit-reset: {reset}\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable"
-                )
-                .into_bytes(),
+                http_response(
+                    "503 Service Unavailable",
+                    &[
+                        ("x-ratelimit-remaining", "59"),
+                        ("x-ratelimit-reset", &reset),
+                    ],
+                    b"unavailable",
+                ),
             ),
             (
                 "500",
-                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".to_vec(),
+                http_response("500 Internal Server Error", &[], b"error"),
+            ),
+            (
+                // An empty response closes the socket before any status line.
+                "dropped connection",
+                Vec::new(),
             ),
         ];
         for (case, failure) in cases {
             let server = MockServer::spawn(2, move |index, _req, _port| match index {
                 0 => failure.clone(),
-                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsuccess"
-                    .to_vec(),
+                _ => http_response("200 OK", &[], b"success"),
             });
 
             let url = server.url("/test");
@@ -324,24 +360,26 @@ mod tests {
         let cases = [
             (
                 "bare 404",
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-                    .to_vec(),
+                http_response("404 Not Found", &[], b"not found"),
                 404,
                 "HTTP 404: not found".to_string(),
             ),
             (
                 "404 with remaining quota",
-                format!(
-                    "HTTP/1.1 404 Not Found\r\nx-ratelimit-remaining: 59\r\nx-ratelimit-reset: {reset}\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-                )
-                .into_bytes(),
+                http_response(
+                    "404 Not Found",
+                    &[
+                        ("x-ratelimit-remaining", "59"),
+                        ("x-ratelimit-reset", &reset),
+                    ],
+                    b"not found",
+                ),
                 404,
                 "HTTP 404: not found".to_string(),
             ),
             (
                 "403 without rate-limit signal",
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nforbidden"
-                    .to_vec(),
+                http_response("403 Forbidden", &[], b"forbidden"),
                 403,
                 format!("HTTP 403: forbidden {token_hint}"),
             ),
@@ -353,9 +391,7 @@ mod tests {
             let Err(err) = stream_url(&url) else {
                 panic!("{case}: expected error");
             };
-            let IngestError::Api(api) = &err else {
-                panic!("{case}: expected Api error, got {err}");
-            };
+            let api = expect_api_error(&err, case);
             assert_eq!(api.status(), status, "{case}");
             assert_eq!(api.retry_after(), None, "{case}");
             assert_eq!(
@@ -380,16 +416,14 @@ mod tests {
     #[test]
     fn retries_up_to_max_budget_and_returns_final_error() {
         let server = MockServer::spawn(MAX_ATTEMPTS, |_index, _req, _port| {
-            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable".to_vec()
+            http_response("503 Service Unavailable", &[], b"unavailable")
         });
 
         let url = server.url("/test");
         let Err(err) = stream_url(&url) else {
             panic!("expected error");
         };
-        let IngestError::Api(api) = &err else {
-            panic!("expected Api error, got {err}");
-        };
+        let api = expect_api_error(&err, "max budget");
         assert_eq!(api.status(), 503);
         assert_eq!(api.retry_after(), None);
         assert_eq!(err.to_string(), "GitHub API error: HTTP 503: unavailable");
@@ -418,33 +452,22 @@ mod tests {
     }
 
     #[test]
-    fn dropped_connection_is_retried_as_transport_error() {
-        let server = MockServer::spawn(2, |index, _req, _port| match index {
-            // An empty response closes the socket before any status line.
-            0 => Vec::new(),
-            _ => {
-                b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsuccess".to_vec()
-            }
-        });
-
-        let url = server.url("/test");
-        let mut reader = stream_url(&url).expect("retry after a dropped connection succeeds");
-        let mut body = String::new();
-        reader.read_to_string(&mut body).expect("read body");
-        assert_eq!(body, "success");
-
-        assert_eq!(server.join().len(), 2);
+    fn client_bounds_every_pre_response_phase() {
+        let timeouts = build_agent().config().timeouts();
+        let bounded = Some(Duration::from_secs(GITHUB_TIMEOUT_SECS));
+        assert_eq!(timeouts.resolve, bounded);
+        assert_eq!(timeouts.connect, bounded);
+        assert_eq!(timeouts.recv_response, bounded);
+        assert_eq!(
+            timeouts.recv_body,
+            Some(Duration::from_secs(ARCHIVE_MAX_SECS))
+        );
     }
 
     #[test]
     fn resolves_token_with_correct_precedence_and_trimming() {
         let mock_env = |map: HashMap<&'static str, &'static str>| {
-            move |key: &str| {
-                map.get(key)
-                    .copied()
-                    .map(String::from)
-                    .ok_or(VarError::NotPresent)
-            }
+            move |key: &str| map.get(key).copied().map(String::from)
         };
 
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
@@ -473,28 +496,14 @@ mod tests {
     }
 
     #[test]
-    fn client_bounds_every_pre_response_phase() {
-        let timeouts = build_agent().config().timeouts();
-        let bounded = Some(Duration::from_secs(GITHUB_TIMEOUT_SECS));
-        assert_eq!(timeouts.resolve, bounded);
-        assert_eq!(timeouts.connect, bounded);
-        assert_eq!(timeouts.recv_response, bounded);
-        assert_eq!(
-            timeouts.recv_body,
-            Some(Duration::from_secs(ARCHIVE_MAX_SECS))
-        );
-    }
-
-    #[test]
     fn strips_authorization_header_on_redirect() {
-        let server = MockServer::spawn(2, |index, _req, port| {
-            match index {
-                0 => format!(
-                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .into_bytes(),
-                _ => b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nsuccess".to_vec(),
-            }
+        let server = MockServer::spawn(2, |index, _req, port| match index {
+            0 => http_response(
+                "302 Found",
+                &[("Location", &format!("http://127.0.0.1:{port}/dest"))],
+                b"",
+            ),
+            _ => http_response("200 OK", &[], b"success"),
         });
 
         let agent = build_agent();
@@ -529,9 +538,9 @@ mod tests {
         const NON_API_URL: &str = "https://codeload.github.com/foo/bar/tar.gz";
 
         let agent = build_agent();
-        let mut auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
+        let auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
 
-        let policy_with = |url| RequestPolicy::new(url, auth_header.as_ref());
+        let policy_with = |url| RequestPolicy::new(url, || auth_header.clone());
         assert_eq!(policy_with(NON_API_URL).auth(), Auth::Anonymous);
         let non_api = policy_with(NON_API_URL).apply(agent.get(NON_API_URL));
         let non_api_headers = non_api.headers_ref();
@@ -545,20 +554,15 @@ mod tests {
         let api = policy_with(API_URL).apply(agent.get(API_URL));
         let api_headers = api.headers_ref();
         assert_eq!(
-            api_headers
-                .and_then(|h| h.get("Authorization"))
-                .and_then(|v| v.to_str().ok()),
+            header_str(api_headers, "Authorization"),
             Some("Bearer test_token")
         );
         assert_eq!(
-            api_headers
-                .and_then(|h| h.get("X-Github-Api-Version"))
-                .and_then(|v| v.to_str().ok()),
+            header_str(api_headers, "X-Github-Api-Version"),
             Some(GITHUB_API_VERSION)
         );
 
-        auth_header = None;
-        let policy_without = |url| RequestPolicy::new(url, auth_header.as_ref());
+        let policy_without = |url| RequestPolicy::new(url, || None);
         assert_eq!(policy_without(NON_API_URL).auth(), Auth::Anonymous);
         assert_eq!(policy_without(API_URL).auth(), Auth::Anonymous);
         let api_no_auth = policy_without(API_URL).apply(agent.get(API_URL));
@@ -568,9 +572,7 @@ mod tests {
             None
         );
         assert_eq!(
-            api_no_auth_headers
-                .and_then(|h| h.get("X-Github-Api-Version"))
-                .and_then(|v| v.to_str().ok()),
+            header_str(api_no_auth_headers, "X-Github-Api-Version"),
             Some(GITHUB_API_VERSION)
         );
     }

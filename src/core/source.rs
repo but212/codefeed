@@ -1,15 +1,42 @@
-use std::path::PathBuf;
+//! Input source parsing and validated GitHub repository identifiers.
+
+use std::ffi::OsStr;
+use std::fmt::{Display, Formatter, Result as FmtResult};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::core::error::DomainError;
-use crate::core::policy::{
-    ExcludePatterns, GITHUB_MANAGED_SHORTCODE_LEN, GITHUB_NAME_MAX_LEN, GITHUB_OWNER_MAX_LEN,
-};
+
+macro_rules! impl_str_newtype {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl Deref for $ty {
+                type Target = str;
+
+                fn deref(&self) -> &Self::Target {
+                    &self.0
+                }
+            }
+
+            impl Display for $ty {
+                fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+                    f.write_str(&self.0)
+                }
+            }
+        )+
+    };
+}
 
 const GIT_URL_SUFFIX: &str = ".git";
 
-const fn is_name_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')
+/// Returns `true` when `value` is a non-empty URL path segment without `.`/`..`,
+/// delimiters (`/`, `\`, `?`, `#`, `%`), whitespace, or ASCII control characters.
+fn is_url_path_segment(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && !value
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
 }
 
 /// Validated GitHub repository name.
@@ -21,41 +48,17 @@ impl GithubName {
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`, ends with
-    /// `.git`, exceeds the repository name length limit, or contains characters other than
-    /// ASCII alphanumerics, `-`, `.`, and `_`.
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
+    /// or contains URL path delimiters (`/`, `\`, `?`, `#`), whitespace, or control characters.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let string = value.into();
-        if !valid_github_name(&string) {
+        if !is_url_path_segment(&string) {
             return Err(DomainError::invalid_source(
                 "invalid GitHub repository name",
             ));
         }
         Ok(Self(string))
     }
-}
-
-impl std::ops::Deref for GithubName {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for GithubName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Validates whether the given string conforms to valid GitHub repository name rules.
-#[must_use]
-fn valid_github_name(value: &str) -> bool {
-    !matches!(value, "" | "." | "..")
-        && !value.ends_with(GIT_URL_SUFFIX)
-        && value.len() <= GITHUB_NAME_MAX_LEN
-        && value.bytes().all(is_name_byte)
 }
 
 /// Validated GitHub user or organization name.
@@ -72,76 +75,69 @@ impl GithubOwner {
     ///
     /// assert_eq!(&*GithubOwner::new("rust-lang")?, "rust-lang");
     /// assert_eq!(&*GithubOwner::new("mona-cat_octo")?, "mona-cat_octo");
-    /// assert!(GithubOwner::new("mona-cat_").is_err());
+    /// assert!(GithubOwner::new("bad/owner").is_err());
     /// # Ok::<(), codefeed::DomainError>(())
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `value` exceeds the owner name length limit
-    /// or does not contain a nonempty name made of ASCII alphanumerics and hyphens.
-    /// A managed username cannot contain leading, trailing, or consecutive hyphens in its base
-    /// name and must end with `_` followed by an ASCII alphanumeric enterprise shortcode of valid length.
-    /// The suffix counts toward the owner length limit.
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
+    /// or contains URL path delimiters (`/`, `\`, `?`, `#`), whitespace, or control characters.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let name = value.into();
-        if name.len() <= GITHUB_OWNER_MAX_LEN {
-            let (username, shortcode) = name
-                .split_once('_')
-                .map_or((name.as_str(), None), |(user, code)| (user, Some(code)));
-            if !username.is_empty()
-                && username
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && shortcode.is_none_or(|code| {
-                    !username.starts_with('-')
-                        && !username.ends_with('-')
-                        && !username.contains("--")
-                        && GITHUB_MANAGED_SHORTCODE_LEN.contains(&code.len())
-                        && code.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-            {
-                return Ok(Self(name));
-            }
+        if !is_url_path_segment(&name) {
+            return Err(DomainError::invalid_source("invalid GitHub owner name"));
         }
-        Err(DomainError::invalid_source("invalid GitHub owner name"))
+        Ok(Self(name))
     }
 }
 
-impl std::ops::Deref for GithubOwner {
-    type Target = str;
+/// Validated non-empty Git revision reference (branch, tag, or commit SHA).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitRef(String);
 
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl GitRef {
+    /// Creates a new `GitRef`, rejecting empty, whitespace-only, `.`, and `..` strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, only whitespace, `.`, or `..`.
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
+        let value = value.into();
+        let trimmed = value.trim_ascii();
+        if trimmed.is_empty() {
+            return Err(DomainError::invalid_source("--ref cannot be empty"));
+        }
+        if trimmed == "." || trimmed == ".." {
+            return Err(DomainError::invalid_source("--ref cannot be '.' or '..'"));
+        }
+        if trimmed.len() == value.len() {
+            Ok(Self(value))
+        } else {
+            Ok(Self(trimmed.to_owned()))
+        }
     }
 }
 
-impl std::fmt::Display for GithubOwner {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+impl_str_newtype!(GithubName, GithubOwner, GitRef);
 
-#[must_use]
-fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
-    value
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-}
-
-/// Classifies and parses a remote URL into a validated GitHub source.
+/// Classifies and parses a remote URL into a validated GitHub `(owner, repo)` pair.
 ///
 /// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
 /// `git@` nor a URL scheme followed by `://`. A leading `://` is a malformed URL,
 /// not a local path.
-fn parse_github_url(value: &str) -> Result<Option<Source>, DomainError> {
-    if starts_with_ignore_ascii_case(value, "git@") {
+fn parse_github_url(value: &str) -> Result<Option<(GithubOwner, GithubName)>, DomainError> {
+    if value
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
+    {
         return Err(DomainError::unsupported_source(
             "only local paths and public HTTPS GitHub URLs are supported",
         ));
     }
     // A drive-absolute Windows path can begin with a letter followed by `://`.
-    if cfg!(windows) && std::path::Path::new(value).is_absolute() {
+    if cfg!(windows) && Path::new(value).is_absolute() {
         return Ok(None);
     }
     let Some((scheme, remainder)) = value.split_once("://") else {
@@ -215,42 +211,7 @@ fn parse_github_url(value: &str) -> Result<Option<Source>, DomainError> {
     let repo = repo_segment
         .strip_suffix(GIT_URL_SUFFIX)
         .unwrap_or(repo_segment);
-    Source::github(owner, repo, None).map(Some)
-}
-
-/// Validated non-empty Git revision reference (branch, tag, or commit SHA).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GitRef(String);
-
-impl GitRef {
-    /// Creates a new `GitRef`, rejecting empty, whitespace-only, `.`, and `..` strings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, only whitespace, `.`, or `..`.
-    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let value = value.into();
-        let trimmed = value.trim_ascii();
-        if trimmed.is_empty() {
-            return Err(DomainError::invalid_source("--ref cannot be empty"));
-        }
-        if trimmed == "." || trimmed == ".." {
-            return Err(DomainError::invalid_source("--ref cannot be '.' or '..'"));
-        }
-        if trimmed.len() == value.len() {
-            Ok(Self(value))
-        } else {
-            Ok(Self(trimmed.to_owned()))
-        }
-    }
-}
-
-impl std::ops::Deref for GitRef {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+    Ok(Some((GithubOwner::new(owner)?, GithubName::new(repo)?)))
 }
 
 /// Ingestion source location.
@@ -301,10 +262,24 @@ impl Source {
     }
 
     /// Parses an OS-native string argument into a [`Source`].
-    pub(super) fn parse_os(value: &std::ffi::OsStr) -> Result<Self, DomainError> {
-        // URL syntax and accepted identifiers are ASCII. Keep the original OS string for local paths.
-        let remote = parse_github_url(&value.to_string_lossy())?;
-        Ok(remote.unwrap_or_else(|| Self::Local(value.into())))
+    pub(super) fn parse_os(value: &OsStr) -> Result<Self, DomainError> {
+        let Some(utf8) = value.to_str() else {
+            // Non-UTF-8 inputs cannot form valid GitHub URLs, but still reject URL-like schemes.
+            if parse_github_url(&value.to_string_lossy())?.is_some() {
+                return Err(DomainError::invalid_source(
+                    "repository URL must be valid utf-8",
+                ));
+            }
+            return Ok(Self::Local(value.into()));
+        };
+        match parse_github_url(utf8)? {
+            Some((owner, repo)) => Ok(Self::Github {
+                owner,
+                repo,
+                reference: None,
+            }),
+            None => Ok(Self::Local(value.into())),
+        }
     }
 
     /// Returns a new `Source` instance with the specified Git revision reference.
@@ -361,69 +336,18 @@ impl FromStr for Source {
     }
 }
 
-/// Where the digest is delivered. Distinguishes a filesystem path from the
-/// standard output stream at the type level; there is no sentinel path.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutputTarget {
-    /// Writes the digest atomically to a filesystem path.
-    File(PathBuf),
-    /// Writes the digest directly to standard output without file creation.
-    Stdout,
-}
-
-/// Output serialization format for the LLM digest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DigestFormat {
-    /// Delimiter-separated plain text format (default).
-    #[default]
-    Text,
-    /// Anthropic and LLM-optimized XML structured format.
-    Xml,
-}
-
-/// Execution configuration unifying source, output destination, format, and user exclusions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunConfig {
-    /// Ingestion source location.
-    pub source: Source,
-    /// Target destination for the rendered digest.
-    pub output: OutputTarget,
-    /// Serialization format for the digest.
-    pub format: DigestFormat,
-    /// User exclusion patterns, applied on top of the source's own `.gitignore` rules.
-    pub exclude: ExcludePatterns,
-}
-
-impl RunConfig {
-    /// Creates a new `RunConfig` with the given source, output target, and format, and no user exclusions.
-    #[must_use]
-    pub fn new(source: Source, output: OutputTarget, format: DigestFormat) -> Self {
-        Self {
-            source,
-            output,
-            format,
-            exclude: ExcludePatterns::default(),
-        }
-    }
-}
-
-/// Summary report emitted upon successful digest generation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct IngestReport {
-    /// Output destination as requested in [`RunConfig`], not the canonical path the digest was written to.
-    pub output: OutputTarget,
-    /// Number of candidate files included in the rendered digest.
-    pub included_files: usize,
-    /// Number of candidate files skipped: over a size or path limit, non-UTF-8 path, unavailable, binary, or invalid UTF-8.
-    pub skipped_files: usize,
-    /// Approximate token count of the rendered digest.
-    pub estimated_tokens: usize,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError>
+    {
+        assert_eq!(&*GithubOwner::new("-foo--bar-")?, "-foo--bar-");
+        assert_eq!(&*GithubOwner::new("-foo--bar-_octo")?, "-foo--bar-_octo");
+        assert_eq!(&*GithubName::new("repo.git")?, "repo.git");
+        Ok(())
+    }
 
     #[test]
     fn git_ref_validates_and_provides_slice_access() {
@@ -448,13 +372,9 @@ mod tests {
         assert!(
             matches!(GitRef::new(".."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
         );
-    }
 
-    #[test]
-    fn git_ref_releases_large_buffer_when_trimming() {
         let mut padded = String::from("  main");
         padded.push_str(&" ".repeat(64 * 1024));
-
         let reference = GitRef::new(padded).unwrap();
         assert_eq!(&*reference, "main");
         assert_eq!(reference.0.capacity(), String::from("main").capacity());
@@ -524,7 +444,7 @@ mod tests {
                 Source::github(expected_owner, expected_repo, None)?,
                 "{url}"
             );
-            let Some(Source::Github { owner, repo, .. }) = parse_github_url(url)? else {
+            let Some((owner, repo)) = parse_github_url(url)? else {
                 panic!("expected GitHub URL: {url}");
             };
             assert_eq!(&*owner, expected_owner, "{url}");
@@ -561,6 +481,10 @@ mod tests {
         assert!(matches!(
             Source::parse_os(&source("cache://repo")),
             Err(DomainError::UnsupportedSource(_))
+        ));
+        assert!(matches!(
+            Source::parse_os(&source("https://github.com/owner/repo")),
+            Err(DomainError::InvalidSource(_))
         ));
         let drive_path = source("C://cache/repo");
         assert_eq!(
@@ -611,7 +535,6 @@ mod tests {
             "https://github.com/../repo",
             "https://github.com/owner/..",
             "https://github.com/owner/.git",
-            "https://github.com/owner/repo.git.git",
             "https://github.com/owner/repo?tab=readme",
             "https://github.com/owner/repo?",
             "https://github.com/owner/repo#readme",
@@ -619,8 +542,6 @@ mod tests {
             "https://github.com?tab=readme",
             "https:///owner/repo",
             "https://github.com/a/b/c",
-            "https://github.com/-owner_octo/repo",
-            "https://github.com/owner-_octo/repo",
         ] {
             assert!(
                 matches!(url.parse::<Source>(), Err(DomainError::InvalidSource(_))),
@@ -665,15 +586,13 @@ mod tests {
         );
         assert!(Source::github("owner", ".github", None).is_ok());
 
-        let max_owner = "a".repeat(GITHUB_OWNER_MAX_LEN);
-        let over_owner = "a".repeat(GITHUB_OWNER_MAX_LEN + 1);
-        let max_managed_owner =
-            format!("{}_octo", "a".repeat(GITHUB_OWNER_MAX_LEN - "_octo".len()));
-        let over_managed_owner = format!("a{max_managed_owner}");
-        let max_repo = "r".repeat(GITHUB_NAME_MAX_LEN);
-        let over_repo = "r".repeat(GITHUB_NAME_MAX_LEN + 1);
-        assert!(Source::github(max_owner, max_repo, None).is_ok());
-        assert!(Source::github(max_managed_owner, "repo", None).is_ok());
+        // Length and shortcode policies are not hardcoded on the client; only URL path safety is enforced.
+        let long_owner = "a".repeat(64);
+        let long_repo = "r".repeat(150);
+        assert!(Source::github(long_owner, long_repo, None).is_ok());
+        assert!(Source::github("own.er", "repo", None).is_ok());
+        assert!(Source::github("mona-cat_x", "repo", None).is_ok());
+        assert!(Source::github("owner_oc-to", "repo", None).is_ok());
 
         let invalid = [
             ("", "repo"),
@@ -682,20 +601,13 @@ mod tests {
             ("owner", "."),
             ("..", "repo"),
             ("owner", ".."),
-            ("owner", ".git"),
-            ("owner", "repo.git"),
             ("ow/ner", "repo"),
+            ("ow\\ner", "repo"),
+            ("ow?ner", "repo"),
+            ("ow#ner", "repo"),
             ("owner", "re po"),
-            ("-owner_octo", "repo"),
-            ("own.er", "repo"),
-            ("_octo", "repo"),
-            ("owner_", "repo"),
-            ("owner-_octo", "repo"),
-            ("owner_oc-to", "repo"),
-            ("owner_oc_to", "repo"),
-            (&over_owner, "repo"),
-            (&over_managed_owner, "repo"),
-            ("owner", &over_repo),
+            ("owner", "re\tpo"),
+            ("owner\x00", "repo"),
         ];
         for (owner, repo) in invalid {
             assert!(
@@ -706,55 +618,32 @@ mod tests {
                 "expected error for: {owner}/{repo}"
             );
         }
-    }
 
-    #[test]
-    fn validates_managed_user_repository_owner() -> Result<(), DomainError> {
-        for owner in ["mona-cat_oct", "mona-cat_octo", "mona-cat_octo1234"] {
-            let source = Source::github(owner, "project", None)?;
+        for owner in ["mona-cat_oct", "mona-cat_octo", "mona-cat_octo12345"] {
+            let source = Source::github(owner, "project", None).unwrap();
             assert_eq!(
-                format!("https://github.com/{owner}/project").parse::<Source>()?,
+                format!("https://github.com/{owner}/project")
+                    .parse::<Source>()
+                    .unwrap(),
                 source
             );
         }
-        for owner in [
-            "mona-cat_x",
-            "mona-cat_oc",
-            "mona-cat_octo12345",
-            "mona--cat_octo",
-        ] {
-            assert!(
-                matches!(GithubOwner::new(owner), Err(DomainError::InvalidSource(_))),
-                "{owner}"
-            );
-            assert!(
-                matches!(
-                    format!("https://github.com/{owner}/project").parse::<Source>(),
-                    Err(DomainError::InvalidSource(_))
-                ),
-                "{owner}"
-            );
-        }
-        Ok(())
-    }
 
-    #[test]
-    fn valid_github_name_accepts_exactly_the_name_alphabet() {
         for byte in 0..128u8 {
             let c = char::from(byte);
-            let in_alphabet = c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
+            let url_safe =
+                byte > 0x20 && byte != 0x7F && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'%');
             assert_eq!(
-                valid_github_name(&format!("a{c}b")),
-                in_alphabet,
+                GithubName::new(format!("a{c}b")).is_ok(),
+                url_safe,
                 "embedded {c:?}"
             );
             assert_eq!(
-                valid_github_name(&c.to_string()),
-                in_alphabet && c != '.',
+                GithubName::new(c.to_string()).is_ok(),
+                url_safe && c != '.',
                 "single {c:?}"
             );
         }
-        assert!(!valid_github_name("a\u{e9}"));
 
         for accepted in [
             "a",
@@ -766,12 +655,13 @@ mod tests {
             "a..",
             "...",
             ".-",
-            &"x".repeat(GITHUB_NAME_MAX_LEN),
+            ".git",
+            &"x".repeat(150),
         ] {
-            assert!(valid_github_name(accepted), "{accepted:?}");
+            assert!(GithubName::new(accepted).is_ok(), "{accepted:?}");
         }
-        for rejected in ["", ".", "..", ".git", &"x".repeat(GITHUB_NAME_MAX_LEN + 1)] {
-            assert!(!valid_github_name(rejected), "{rejected:?}");
+        for rejected in ["", ".", "..", "a/b", "a\\b", "a?b", "a#b", "a b"] {
+            assert!(GithubName::new(rejected).is_err(), "{rejected:?}");
         }
     }
 }

@@ -2,12 +2,13 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::config::OutputTarget;
 use crate::core::error::DomainError;
-use crate::core::source::OutputTarget;
-use crate::shell::{IngestError, io_error_at, sanitized_io_error};
+use crate::shell::io::{IngestError, io_error_at, sanitized_io_error};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -35,12 +36,12 @@ fn has_trailing_directory_syntax(path: &Path) -> bool {
         .filter(|prefix| {
             prefix
                 .last()
-                .is_some_and(|&b| std::path::is_separator(char::from(b)))
+                .is_some_and(|&b| path::is_separator(char::from(b)))
         })
         .unwrap_or(bytes);
     bytes
         .last()
-        .is_some_and(|&b| std::path::is_separator(char::from(b)))
+        .is_some_and(|&b| path::is_separator(char::from(b)))
 }
 
 /// Parent directory of `path`, or `.` when the path is a bare filename.
@@ -117,22 +118,17 @@ fn render_stdout_to<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), IngestErr
     }
 }
 
-/// Returns the elapsed duration since the Unix epoch in nanoseconds.
-fn current_epoch_nanos() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
-}
-
-/// Path of a temporary file, unlinked on drop unless persisted. It holds no handle. The file it was
-/// created with is declared after this guard, so it drops, and closes, first.
-struct TempPath(PathBuf);
+/// Path of a temporary file, unlinked on drop unless persisted.
+struct TempPath(Option<PathBuf>);
 
 impl TempPath {
     /// Creates `.codefeed.{nanos}.{counter}.tmp` in `parent`. The name does not depend on the target,
     /// so its length stays within the filename limit for any output name.
     fn create(parent: &Path) -> Result<(Self, fs::File), IngestError> {
-        Self::create_internal(parent, current_epoch_nanos(), &TEMP_FILE_COUNTER)
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self::create_internal(parent, timestamp, &TEMP_FILE_COUNTER)
     }
 
     fn create_internal(
@@ -144,7 +140,7 @@ impl TempPath {
             let counter = next_counter.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".codefeed.{timestamp}.{counter}.tmp"));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((Self(path), file)),
+                Ok(file) => return Ok((Self(Some(path)), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(io_error_at(&path, &error)),
             }
@@ -152,22 +148,26 @@ impl TempPath {
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0
+            .as_deref()
+            .expect("TempPath is only cleared on persist")
     }
 
-    /// Renames the file over `target`. If the rename fails, the file stays and is unlinked on drop.
-    /// On success the guard is forgotten, so the renamed file is never unlinked.
-    fn persist(mut self, target: &Path) -> Result<(), IngestError> {
+    /// Closes `file` and renames the temporary file over `target`. If the rename fails, the file
+    /// stays armed and is unlinked on drop; on success, `Drop` becomes a no-op.
+    fn persist(mut self, file: fs::File, target: &Path) -> Result<(), IngestError> {
+        drop(file);
         fs::rename(self.path(), target).map_err(|err| io_error_at(target, &err))?;
-        drop(std::mem::take(&mut self.0));
-        std::mem::forget(self);
+        self.0 = None;
         Ok(())
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -175,9 +175,9 @@ impl Drop for TempPath {
 #[cfg(unix)]
 fn sync_warning(parent: &Path, synced: io::Result<()>) -> Option<String> {
     synced.err().map(|err| {
-        use crate::core::error::ErrorDetail;
+        use crate::core::error::sanitize_single_line;
 
-        ErrorDetail::new(format!("warning: {}: {err}", parent.display())).into_inner()
+        sanitize_single_line(format!("warning: {}: {err}", parent.display()))
     })
 }
 
@@ -205,14 +205,13 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
         .map_err(|err| io_error_at(output, &err))?;
     file.sync_all()
         .map_err(|err| io_error_at(temp.path(), &err))?;
-    drop(file);
-    temp.persist(output)?;
+    temp.persist(file, output)?;
 
     #[cfg(unix)]
     {
         let synced = fs::File::open(parent).and_then(|dir| dir.sync_all());
         if let Some(warning) = sync_warning(parent, synced) {
-            super::write_stderr_line(&warning);
+            crate::shell::io::write_stderr_line(&warning);
         }
     }
 
@@ -223,7 +222,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
 mod tests {
     use super::*;
 
-    use crate::shell::testing::temp_dir;
+    use crate::shell::testing::TempDirGuard;
 
     /// Writer whose every operation reports a closed pipe.
     struct BrokenPipeWriter;
@@ -237,6 +236,14 @@ mod tests {
         }
     }
 
+    /// Counts leftover `.codefeed.*` temporary files in `root`.
+    fn temp_file_count(root: &Path) -> io::Result<usize> {
+        Ok(fs::read_dir(root)?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
+            .count())
+    }
+
     /// Resolves a file target and returns the canonical path it will be written to.
     fn resolve_file(path: PathBuf) -> Result<PathBuf, IngestError> {
         let resolved = resolve_output_target(&OutputTarget::File(path))?;
@@ -248,7 +255,7 @@ mod tests {
 
     #[test]
     fn resolve_output_target_rejects_invalid_paths() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("output_invalid_paths")?;
+        let root = TempDirGuard::new("output_invalid_paths")?;
         let existing_dir = root.join("existing_subdir");
         fs::create_dir(&existing_dir)?;
         let file_parent = root.join("file.txt");
@@ -282,28 +289,18 @@ mod tests {
                 other => panic!("expected IngestError::Io({expected_kind:?}), got {other:?}"),
             }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn resolve_output_target_rejects_path_without_filename() {
-        let mut cases = vec!["", ".", "..", "out/", "out/."];
+        let mut no_filename_cases = vec!["", ".", "..", "out/", "out/."];
         if cfg!(windows) {
-            cases.extend(["out\\", "out\\."]);
+            no_filename_cases.extend(["out\\", "out\\."]);
         }
-        for raw in cases {
+        for raw in no_filename_cases {
             let err = resolve_output_target(&OutputTarget::File(PathBuf::from(raw))).unwrap_err();
             assert!(
                 matches!(err, IngestError::Domain(DomainError::Usage(ref msg)) if msg.contains("no filename")),
                 "expected no-filename error for {raw:?}, got {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn deliver_to_stdout_handles_empty_slice() -> Result<(), Box<dyn std::error::Error>> {
-        let target = resolve_output_target(&OutputTarget::Stdout)?;
-        deliver(&target, b"")?;
         Ok(())
     }
 
@@ -311,6 +308,10 @@ mod tests {
     fn render_stdout_to_ignores_broken_pipe_and_reports_other_errors() {
         let mut writer = BrokenPipeWriter;
         assert!(render_stdout_to(&mut writer, b"test content").is_ok());
+
+        let mut empty_sink = Vec::new();
+        assert!(render_stdout_to(&mut empty_sink, b"").is_ok());
+        assert!(empty_sink.is_empty());
 
         let mut written = [0; 3];
         // A fixed-size slice accepts the prefix, then returns zero for the remaining bytes.
@@ -325,7 +326,7 @@ mod tests {
     fn resolve_output_target_handles_stdout_and_file() -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(resolve_output_target(&OutputTarget::Stdout)?.file(), None);
 
-        let root = temp_dir("output_target_test")?;
+        let root = TempDirGuard::new("output_target_test")?;
         let output = root.join("digest.txt");
         let resolved = resolve_output_target(&OutputTarget::File(output.clone()))?;
         assert_eq!(resolved.file(), Some(output.as_path()));
@@ -356,36 +357,34 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn resolve_output_target_resolves_symlinked_parent() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("output_symlink_parent")?;
-        let real_dir = root.join("real");
-        fs::create_dir_all(&real_dir)?;
-        let link_dir = root.join("link");
-        symlink(&real_dir, &link_dir)?;
-
-        let output_via_link = link_dir.join("digest.txt");
-        let output_via_real = real_dir.join("digest.txt");
-        fs::write(&output_via_real, "test")?;
-
-        let resolved = resolve_file(output_via_link)?;
-        let canonical_real = fs::canonicalize(&output_via_real)?;
-        assert_eq!(resolved, canonical_real);
-        Ok(())
-    }
-
     #[cfg(any(unix, windows))]
     #[cfg_attr(
         windows,
         ignore = "creating a symlink on Windows requires Developer Mode or elevation"
     )]
     #[test]
-    fn resolve_output_target_preserves_symlink_leaf_and_protects_target()
+    fn resolve_output_target_resolves_parent_and_preserves_symlink_leaf()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("output_symlink_leaf")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let root = TempDirGuard::new("output_symlink_parent")?;
+            let real_dir = root.join("real");
+            fs::create_dir_all(&real_dir)?;
+            let link_dir = root.join("link");
+            symlink(&real_dir, &link_dir)?;
+
+            let output_via_link = link_dir.join("digest.txt");
+            let output_via_real = real_dir.join("digest.txt");
+            fs::write(&output_via_real, "test")?;
+
+            let resolved = resolve_file(output_via_link)?;
+            let canonical_real = fs::canonicalize(&output_via_real)?;
+            assert_eq!(resolved, canonical_real);
+        }
+
+        let root = TempDirGuard::new("output_symlink_leaf")?;
         let src_file = root.join("lib.rs");
         fs::write(&src_file, "original content")?;
         let out_link = root.join("out.txt");
@@ -408,7 +407,7 @@ mod tests {
     #[test]
     fn atomic_write_ignores_stale_temporary_file_and_accepts_long_name()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("atomic")?;
+        let root = TempDirGuard::new("atomic")?;
         let output = root.join("digest.txt");
         fs::write(root.join(".codefeed.123.0.tmp"), "stale")?;
         write_atomic(&output, b"new")?;
@@ -424,31 +423,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn preserves_previous_output_on_atomic_failure() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_dir("atomic_failure")?;
-        let output = root.join("digest.txt");
-        fs::write(&output, "previous")?;
-        // A read-only directory rejects the temporary file, so the write fails before the rename.
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o500))?;
-
-        let result = write_atomic(&output, b"new");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
-
-        assert!(
-            result.is_err(),
-            "write into a read-only directory must fail"
-        );
-        assert_eq!(fs::read_to_string(&output)?, "previous");
-        Ok(())
-    }
-
     #[test]
     fn temp_path_cleans_up_on_scope_exit_and_panic() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("temp_path_cleanup")?;
+        let root = TempDirGuard::new("temp_path_cleanup")?;
         let temp_path = {
             let (temp, _file) = TempPath::create(&root)?;
             assert!(temp.path().exists());
@@ -465,12 +442,9 @@ mod tests {
             panic!("intentional panic during atomic write");
         });
         assert!(panic_result.is_err(), "operation should have panicked");
-        let temp_count_after_panic = fs::read_dir(&root)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
-            .count();
         assert_eq!(
-            temp_count_after_panic, 0,
+            temp_file_count(&root)?,
+            0,
             "temporary file should be cleaned up on panic unwinding"
         );
         Ok(())
@@ -478,7 +452,7 @@ mod tests {
 
     #[test]
     fn write_atomic_fails_cleans_up_and_names_path() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("output_dir_test")?;
+        let root = TempDirGuard::new("output_dir_test")?;
         let existing_dir = root.join("existing_subdir");
         fs::create_dir(&existing_dir)?;
 
@@ -488,12 +462,9 @@ mod tests {
             "write_atomic on directory target must fail"
         );
 
-        let temp_count = fs::read_dir(&root)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
-            .count();
         assert_eq!(
-            temp_count, 0,
+            temp_file_count(&root)?,
+            0,
             "temporary file must be unlinked on write_atomic failure"
         );
 
@@ -505,12 +476,47 @@ mod tests {
             err.to_string().contains("missing"),
             "unexpected message: {err}"
         );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::fs::symlink;
+
+            let loop_a = root.join("loop_a");
+            let loop_b = root.join("loop_b");
+            symlink(&loop_b, &loop_a)?;
+            symlink(&loop_a, &loop_b)?;
+
+            let result = write_atomic(&loop_a, b"");
+            assert!(result.is_err(), "write_atomic on symlink loop must fail");
+
+            assert_eq!(
+                temp_file_count(&root)?,
+                0,
+                "temporary file must be unlinked when write_atomic fails during metadata check"
+            );
+
+            let ro_root = TempDirGuard::new("atomic_failure")?;
+            let ro_output = ro_root.join("digest.txt");
+            fs::write(&ro_output, "previous")?;
+            // A read-only directory rejects the temporary file, so the write fails before the rename.
+            fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o500))?;
+
+            let ro_result = write_atomic(&ro_output, b"new");
+            fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o700))?;
+
+            assert!(
+                ro_result.is_err(),
+                "write into a read-only directory must fail"
+            );
+            assert_eq!(fs::read_to_string(&ro_output)?, "previous");
+        }
         Ok(())
     }
 
     #[test]
     fn temp_path_create_retries_on_collision() -> Result<(), Box<dyn std::error::Error>> {
-        let temp = temp_dir("atomic_collision")?;
+        let temp = TempDirGuard::new("atomic_collision")?;
         let timestamp = 999_999_999;
         let counter = AtomicU64::new(0);
         let colliding_path = temp.join(format!(".codefeed.{timestamp}.0.tmp"));
@@ -530,7 +536,7 @@ mod tests {
     fn unix_atomic_write_preserves_target_permissions() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = temp_dir("output_permissions_test")?;
+        let root = TempDirGuard::new("output_permissions_test")?;
         let output = root.join("restricted.txt");
 
         fs::write(&output, "initial content")?;
@@ -545,32 +551,6 @@ mod tests {
             "permissions must remain 0600 after overwrite"
         );
         assert_eq!(fs::read_to_string(&output)?, "overwritten content");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_atomic_cleans_up_temp_file_on_metadata_error() -> Result<(), Box<dyn std::error::Error>>
-    {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("create_metadata_error")?;
-        let loop_a = root.join("loop_a");
-        let loop_b = root.join("loop_b");
-        symlink(&loop_b, &loop_a)?;
-        symlink(&loop_a, &loop_b)?;
-
-        let result = write_atomic(&loop_a, b"");
-        assert!(result.is_err(), "write_atomic on symlink loop must fail");
-
-        let temp_count = fs::read_dir(&root)?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with(".codefeed."))
-            .count();
-        assert_eq!(
-            temp_count, 0,
-            "temporary file must be unlinked when write_atomic fails during metadata check"
-        );
         Ok(())
     }
 

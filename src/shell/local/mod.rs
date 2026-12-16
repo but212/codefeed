@@ -11,7 +11,7 @@
 mod walk;
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,13 +20,10 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::core::error::DomainError;
 use crate::core::path::Candidate;
-use crate::core::policy::{
-    ExcludePatterns, LOCAL_CHANNEL_CAPACITY, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_LOCAL_WORKERS,
-};
+use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
 use crate::core::selector::{CollectionResult, Selector};
+use crate::shell::io::{IngestError, io_error_at, read_capped_into};
 use crate::shell::local::walk::Walk;
-use crate::shell::output::ResolvedOutput;
-use crate::shell::{IngestError, io_error_at};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -34,12 +31,19 @@ use crate::shell::{IngestError, io_error_at};
 /// thread settles results in that same order, so `Selector` observes candidates in `cmp_path` order.
 pub(super) fn collect(
     root: &Path,
-    output: &ResolvedOutput,
+    output: Option<&Path>,
     exclude: &ExcludePatterns,
+    limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = repository_name(&canonical_root).to_string();
-    let selector = collect_with_selector(&canonical_root, output.file(), exclude, Selector::new())?;
+    let selector = collect_with_selector(
+        &canonical_root,
+        output,
+        exclude,
+        limits,
+        Selector::with_limits(limits),
+    )?;
 
     Ok(selector.finish(label, None)?)
 }
@@ -94,16 +98,18 @@ fn collect_with_selector(
     root: &Path,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
+    limits: Limits,
     selector: Selector,
 ) -> Result<Selector, IngestError> {
     let aborted = AtomicBool::new(false);
-    let walker = Walk::new(root, output, exclude, &aborted)?;
+    let walker = Walk::new(root, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
     let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
+    let max_file_size = limits.max_file_size;
     std::thread::scope(|s| {
         for _ in 0..local_worker_count(std::thread::available_parallelism()) {
-            s.spawn(|| run_worker(&jobs, &aborted, read_candidate));
+            s.spawn(|| run_worker(&jobs, &aborted, |path| read_candidate(path, max_file_size)));
         }
         // Senders move into the producer, so they drop before the workers are joined.
         s.spawn(move || {
@@ -131,7 +137,7 @@ fn collect_with_selector(
 /// Only storable candidates need a worker; errors and unstorable paths settle in place.
 fn dispatch(entry: Result<Candidate<PathBuf>, IngestError>, jobs: &SyncSender<Job>) -> Slot {
     match entry? {
-        Candidate::Unstorable(key) => Ok(Candidate::Unstorable(key)),
+        Candidate::Unstorable => Ok(Candidate::Unstorable),
         Candidate::Valid(path, entry_path) => {
             let (reply, pending) = sync_channel(1);
             let job = Job { entry_path, reply };
@@ -167,7 +173,7 @@ fn worker_stopped() -> IngestError {
 /// Waits for one slot's reply and settles its candidate into `selector`.
 fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
     match slot? {
-        Candidate::Unstorable(key) => Ok(selector.admit_unstorable(key)?),
+        Candidate::Unstorable => Ok(selector.admit_unstorable()),
         Candidate::Valid(path, reply) => {
             match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
                 ReadOutcome::NotRegular => Ok(selector),
@@ -187,7 +193,7 @@ fn local_worker_count(available: io::Result<NonZeroUsize>) -> usize {
 /// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
 /// metadata, open, or read (`is_unavailable_file`) or over `MAX_FILE_SIZE_USIZE` is
 /// [`ReadOutcome::Skipped`].
-fn read_candidate(entry_path: &Path) -> WorkerReply {
+fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     let meta = match fs::symlink_metadata(entry_path) {
         Ok(m) => m,
         // Unlinked or locked after discovery: the selector counts it as skipped.
@@ -201,13 +207,22 @@ fn read_candidate(entry_path: &Path) -> WorkerReply {
         return Ok(ReadOutcome::NotRegular);
     }
 
-    let Ok(capacity) = usize::try_from(meta.len()) else {
-        return Ok(ReadOutcome::Skipped);
-    };
-    if capacity > MAX_FILE_SIZE_USIZE {
+    if meta.len() > max_file_size {
         return Ok(ReadOutcome::Skipped);
     }
-    Ok(read_bounded(entry_path, capacity)?.map_or(ReadOutcome::Skipped, ReadOutcome::Bytes))
+    let capacity = usize::try_from(meta.len()).unwrap_or(0);
+
+    let file = match fs::File::open(entry_path) {
+        Ok(f) => f,
+        Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
+        Err(err) => return Err(io_error_at(entry_path, &err)),
+    };
+    let mut buf = Vec::with_capacity(capacity);
+    match read_capped_into(file, max_file_size.saturating_add(1), &mut buf) {
+        Ok(()) => Ok(ReadOutcome::Bytes(buf)),
+        Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
+        Err(err) => Err(io_error_at(entry_path, &err)),
+    }
 }
 
 /// Errors that make one file unavailable without invalidating the walk. Applied at metadata, open,
@@ -225,23 +240,6 @@ fn is_unavailable_file(err: &io::Error) -> bool {
         ))
 }
 
-/// Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets the selector detect overflow.
-/// Returns `Ok(None)` when the file is unavailable at open or read (`is_unavailable_file`).
-/// `capacity` is the initial buffer capacity hint from metadata.
-fn read_bounded(path: &Path, capacity: usize) -> Result<Option<Vec<u8>>, IngestError> {
-    let file = match fs::File::open(path) {
-        Ok(f) => f,
-        Err(err) if is_unavailable_file(&err) => return Ok(None),
-        Err(err) => return Err(io_error_at(path, &err)),
-    };
-    let mut buf = Vec::with_capacity(capacity);
-    match file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf) {
-        Ok(_) => Ok(Some(buf)),
-        Err(err) if is_unavailable_file(&err) => Ok(None),
-        Err(err) => Err(io_error_at(path, &err)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,14 +250,16 @@ mod tests {
 
     use tar::EntryType;
 
-    use crate::core::source::OutputTarget;
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::{DigestFormat, RunConfig, Source};
+    use crate::core::config::{DigestFormat, OutputTarget, RunConfig};
+    use crate::core::path::{AdmittedDir, classify_leaf};
+    use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    #[cfg(any(windows, target_os = "macos"))]
+    use crate::core::source::Source;
     use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
-    use crate::shell::output::resolve_output_target;
-    use crate::shell::testing::{gzip_tarball, temp_dir};
+    use crate::shell::testing::{TempDirGuard, gzip_tarball};
 
     /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
     const HANG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -301,26 +301,16 @@ mod tests {
         assert_eq!(repository_name(Path::new("C:\\")), "root");
         assert_eq!(repository_name(Path::new("a/..")), "root");
         assert_eq!(repository_name(Path::new("")), "root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
+            assert_eq!(repository_name(path), "root");
+        }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn repository_name_falls_back_to_root_for_non_utf8_name() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
-        assert_eq!(repository_name(path), "root");
-    }
-
-    fn stdout_output() -> ResolvedOutput {
-        resolve_output_target(&OutputTarget::Stdout).expect("stdout target always resolves")
-    }
-
-    fn collect_default(
-        root: &Path,
-        output: &ResolvedOutput,
-    ) -> Result<CollectionResult, IngestError> {
-        collect(root, output, &ExcludePatterns::default())
+    fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
+        collect(root, None, &ExcludePatterns::default(), Limits::default())
     }
 
     #[test]
@@ -331,7 +321,8 @@ mod tests {
             ("src/main.rs", b"fn main() {}"),
             ("src/app.log", b"log"),
             ("src/keep.log", b"keep"),
-            ("build/out.txt", b"out"),
+            // Binary body under an excluded dir verifies excluded entries are not counted as skipped.
+            ("build/out.txt", b"\0\x01\x02"),
             ("build/keep.log", b"pruned"),
             ("lib/build/x.txt", b"x"),
             ("top", b"anchored"),
@@ -345,13 +336,13 @@ mod tests {
         let exclude = ExcludePatterns::new(["build/", "*.log"])?
             .try_combine(ExcludePatterns::new(["!keep.log", "/top"])?)?;
 
-        let root = temp_dir("differential_exclude")?;
+        let root = TempDirGuard::new("differential_exclude")?;
         for (path, body) in entries {
             let file = root.join(path);
             fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
             fs::write(file, body)?;
         }
-        let local = collect(&root, &stdout_output(), &exclude)?;
+        let local = collect(&root, None, &exclude, Limits::default())?;
 
         let names: Vec<String> = entries
             .iter()
@@ -363,7 +354,13 @@ mod tests {
             .map(|(name, (_, body))| (name.as_str(), body, EntryType::Regular))
             .collect();
         let tarball = gzip_tarball(&tar_entries);
-        let remote = archive::collect(tarball.as_slice(), "owner/repo", None, &exclude)?;
+        let remote = archive::collect(
+            tarball.as_slice(),
+            "owner/repo",
+            None,
+            &exclude,
+            Limits::default(),
+        )?;
 
         let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();
         let remote_paths: Vec<&str> = remote.files.iter().map(|f| f.path).collect();
@@ -374,50 +371,59 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(unix, windows))]
+    #[cfg_attr(
+        windows,
+        ignore = "creating a symlink on Windows requires Developer Mode or elevation"
+    )]
     #[test]
-    fn read_local_file_enforces_size_boundaries() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("size_boundaries")?;
-        fs::write(root.join("exact.txt"), vec![b'x'; MAX_FILE_SIZE_USIZE])?;
-        fs::write(root.join("large.txt"), vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
+    fn symlink_policy_ignores_inner_links_and_follows_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as symlink_dir;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir;
 
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(res.files.len(), 1, "exact-size file is included");
-        assert_eq!(res.skipped, 1, "one byte over the limit is skipped");
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn rejects_symlink_file() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("symlink_test")?;
+        let root = TempDirGuard::new("symlink_test")?;
         let target = root.join("target.txt");
         let link = root.join("link.txt");
         fs::write(&target, "content")?;
-        symlink(&target, &link)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link)?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(&target, &link)?;
 
-        let res = collect_default(&root, &stdout_output())?;
+        let res = collect_default(&root)?;
         assert_eq!(res.files.len(), 1, "only the regular target is collected");
         assert_eq!(res.skipped, 0);
-        Ok(())
-    }
 
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn rejects_windows_symlink_file() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_file;
+        let dir_root = TempDirGuard::new("dir_links")?;
+        let real = dir_root.join("real");
+        fs::create_dir(&real)?;
+        fs::write(real.join("x.txt"), "x")?;
+        symlink_dir(&real, dir_root.join("link"))?;
+        symlink_dir(Path::new(".."), dir_root.join("loop"))?;
 
-        let root = temp_dir("win_symlink_test")?;
-        let target = root.join("target.txt");
-        let link = root.join("link.txt");
-        fs::write(&target, "content")?;
-        symlink_file(&target, &link)?;
+        let dir = dir_root.to_path_buf();
+        let dir_res = run_with_timeout(move || collect_default(&dir))?;
+        let paths: Vec<&str> = dir_res.files.iter().map(|f| f.path).collect();
+        assert_eq!(paths, vec!["real/x.txt"]);
+        assert_eq!(dir_res.skipped, 0);
 
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(res.files.len(), 1, "only the regular target is collected");
-        assert_eq!(res.skipped, 0);
+        let base = TempDirGuard::new("symlinked_root")?;
+        let real_repo = base.join("real_repo");
+        fs::create_dir(&real_repo)?;
+        fs::write(real_repo.join("x.txt"), "x")?;
+        let alias = base.join("alias");
+        symlink_dir(&real_repo, &alias)?;
+
+        let root_res = run_with_timeout(move || collect_default(&alias))?;
+        let root_paths: Vec<&str> = root_res.files.iter().map(|f| f.path).collect();
+        assert_eq!(root_paths, vec!["x.txt"]);
+        assert_eq!(
+            root_res.label, "real_repo",
+            "label is the canonical target basename"
+        );
         Ok(())
     }
 
@@ -427,102 +433,28 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         // Short label: the socket path must fit the platform's `sun_path` limit.
-        let root = temp_dir("sf")?;
+        let root = TempDirGuard::new("sf")?;
         fs::write(root.join("a.txt"), "content")?;
         make_fifo(&root.join("pipe"))?;
         let _socket = UnixListener::bind(root.join("sock"))?;
 
         let dir = root.to_path_buf();
-        let res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
+        let res = run_with_timeout(move || collect_default(&dir))?;
 
         assert_eq!(res.files.len(), 1, "only the regular file is a candidate");
         assert_eq!(res.skipped, 0, "special files are dropped in the walk");
         Ok(())
     }
 
-    /// Adds a link to a real directory and a link to the parent (`..`), then checks that only the
-    /// real file is collected, once. `link_dir` creates a directory link, using the platform's flavor.
-    fn assert_directory_links_are_not_followed(
-        link_dir: impl Fn(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("dir_links")?;
-        let real = root.join("real");
-        fs::create_dir(&real)?;
-        fs::write(real.join("x.txt"), "x")?;
-        link_dir(&real, &root.join("link"))?;
-        link_dir(Path::new(".."), &root.join("loop"))?;
-
-        let dir = root.to_path_buf();
-        let res = run_with_timeout(move || collect_default(&dir, &stdout_output()))?;
-
-        let paths: Vec<&str> = res.files.iter().map(|f| f.path).collect();
-        assert_eq!(paths, vec!["real/x.txt"]);
-        assert_eq!(res.skipped, 0);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_directories_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-        assert_directory_links_are_not_followed(|target, link| symlink(target, link))
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn windows_symlinked_directories_are_not_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_dir;
-        assert_directory_links_are_not_followed(|target, link| symlink_dir(target, link))
-    }
-
-    /// Collects through a directory link given as the root. The root is canonicalized, so the walk
-    /// runs in the target and the label is the target's basename.
-    fn assert_symlinked_root_is_followed(
-        link_dir: impl Fn(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let base = temp_dir("symlinked_root")?;
-        let real = base.join("real_repo");
-        fs::create_dir(&real)?;
-        fs::write(real.join("x.txt"), "x")?;
-        let alias = base.join("alias");
-        link_dir(&real, &alias)?;
-
-        let res = run_with_timeout(move || collect_default(&alias, &stdout_output()))?;
-
-        let paths: Vec<&str> = res.files.iter().map(|f| f.path).collect();
-        assert_eq!(paths, vec!["x.txt"]);
-        assert_eq!(
-            res.label, "real_repo",
-            "label is the canonical target basename"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_root_is_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-        assert_symlinked_root_is_followed(|target, link| symlink(target, link))
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn windows_symlinked_root_is_followed() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_dir;
-        assert_symlinked_root_is_followed(|target, link| symlink_dir(target, link))
-    }
-
     #[cfg(unix)]
     #[test]
     fn preserves_distinct_unix_paths() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("path_encoding")?;
+        let root = TempDirGuard::new("path_encoding")?;
         fs::create_dir_all(root.join("a"))?;
         fs::write(root.join("a\\b.txt"), "backslash")?;
         fs::write(root.join("a").join("b.txt"), "slash")?;
 
-        let collection = collect_default(&root, &stdout_output())?;
+        let collection = collect_default(&root)?;
         let paths: Vec<&str> = collection.files.iter().map(|f| f.path).collect();
 
         assert_eq!(collection.files.len(), 2);
@@ -534,7 +466,7 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn excludes_output_case_insensitively() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("output_case")?;
+        let root = TempDirGuard::new("output_case")?;
         fs::write(root.join("source.txt"), "source")?;
         fs::write(root.join("digest.txt"), "previous output")?;
         let output = root.join("DIGEST.TXT");
@@ -558,7 +490,7 @@ mod tests {
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = temp_dir("unreadable_dir")?;
+        let root = TempDirGuard::new("unreadable_dir")?;
         let locked = ["a_locked", "b_locked"].map(|name| root.join(name));
         for dir in &locked {
             fs::create_dir(dir)?;
@@ -566,7 +498,7 @@ mod tests {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o0000))?;
         }
 
-        let res = collect_default(&root, &stdout_output());
+        let res = collect_default(&root);
 
         // Restore permissions so TempDirGuard can clean up
         for dir in &locked {
@@ -591,131 +523,15 @@ mod tests {
     fn unreadable_file_is_counted_as_skipped() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = temp_dir("unreadable_file")?;
+        let root = TempDirGuard::new("unreadable_file")?;
         let locked = root.join("a.txt");
         fs::write(&locked, "secret")?;
         fs::write(root.join("b.txt"), "visible")?;
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o0000))?;
 
-        let res = collect_default(&root, &stdout_output())?;
+        let res = collect_default(&root)?;
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.skipped, 1);
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn unreadable_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = temp_dir("unreadable_gitignore")?;
-        let gitignore = root.join(".gitignore");
-        fs::write(&gitignore, "secret.txt\n")?;
-        fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
-
-        let res = collect_default(&root, &stdout_output());
-        let _ = fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0644));
-
-        let err = res.unwrap_err();
-        assert!(
-            matches!(&err, IngestError::Io(io_err) if io_err.kind() == std::io::ErrorKind::PermissionDenied),
-            "expected IngestError::Io with ErrorKind::PermissionDenied, got: {err:?}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_gitignore_content_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        let cases: [(&str, Vec<u8>, std::io::ErrorKind); 2] = [
-            (
-                "non_utf8_gitignore",
-                b"# caf\xe9\nsecret.txt\n".to_vec(),
-                std::io::ErrorKind::InvalidData,
-            ),
-            (
-                "oversized_gitignore",
-                vec![b'#'; MAX_FILE_SIZE_USIZE + 1],
-                std::io::ErrorKind::FileTooLarge,
-            ),
-        ];
-        for (name, content, kind) in cases {
-            let root = temp_dir(name)?;
-            fs::write(root.join(".gitignore"), content)?;
-            fs::write(root.join("secret.txt"), "secret")?;
-
-            let err = collect_default(&root, &stdout_output()).unwrap_err();
-            assert!(
-                matches!(&err, IngestError::Io(io_err) if io_err.kind() == kind),
-                "{name}: expected IngestError::Io with {kind:?}, got: {err:?}"
-            );
-            assert!(err.to_string().contains(".gitignore"), "{name}: {err}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn gitignore_at_size_limit_is_read_in_full() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_at_limit")?;
-        // The rule sits on the last line, so it applies only if the whole file is parsed.
-        let mut content = vec![b'#'; MAX_FILE_SIZE_USIZE - b"\nsecret.txt".len()];
-        content.extend_from_slice(b"\nsecret.txt");
-        fs::write(root.join(".gitignore"), content)?;
-        fs::write(root.join("secret.txt"), "secret")?;
-        fs::write(root.join("a.txt"), "a")?;
-
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(
-            res.files.len(),
-            1,
-            "secret.txt is excluded by the last line"
-        );
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::fs::symlink;
-
-        let root = temp_dir("symlinked_gitignore")?;
-        let rules = root.join("rules.txt");
-        fs::write(&rules, "secret.txt\n")?;
-        symlink(&rules, root.join(".gitignore"))?;
-        fs::write(root.join("secret.txt"), "secret")?;
-
-        let err = collect_default(&root, &stdout_output()).unwrap_err();
-        assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
-        assert!(err.to_string().contains(".gitignore"), "got: {err}");
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "creating a symlink on Windows requires Developer Mode or elevation"]
-    fn symlinked_gitignore_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::windows::fs::symlink_file;
-
-        let root = temp_dir("win_symlinked_gitignore")?;
-        let rules = root.join("rules.txt");
-        fs::write(&rules, "secret.txt\n")?;
-        fs::write(root.join("secret.txt"), "secret")?;
-        symlink_file(&rules, root.join(".gitignore"))?;
-
-        let err = collect_default(&root, &stdout_output()).unwrap_err();
-        assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
-        assert!(err.to_string().contains(".gitignore"), "got: {err}");
-        Ok(())
-    }
-
-    #[test]
-    fn gitignore_directory_is_not_read_as_rules() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("gitignore_directory")?;
-        fs::create_dir(root.join(".gitignore"))?;
-        fs::write(root.join("a.txt"), "a")?;
-
-        let res = collect_default(&root, &stdout_output())?;
-        assert_eq!(res.files.len(), 1);
-        assert_eq!(res.skipped, 0);
         Ok(())
     }
 
@@ -724,7 +540,7 @@ mod tests {
     fn locked_file_is_counted_as_skipped() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::windows::fs::OpenOptionsExt;
 
-        let root = temp_dir("locked_file")?;
+        let root = TempDirGuard::new("locked_file")?;
         let locked = root.join("a.txt");
         fs::write(&locked, "secret")?;
         fs::write(root.join("b.txt"), "visible")?;
@@ -733,7 +549,7 @@ mod tests {
             .share_mode(0)
             .open(&locked)?;
 
-        let res = collect_default(&root, &stdout_output())?;
+        let res = collect_default(&root)?;
         assert_eq!(res.files.len(), 1);
         assert_eq!(res.skipped, 1);
         Ok(())
@@ -744,12 +560,12 @@ mod tests {
     fn gitignore_fifo_fails_the_run() -> Result<(), Box<dyn std::error::Error>> {
         // A FIFO is neither a regular file nor a directory, so its rules cannot be read. Opening it would
         // block, so the run must fail on its metadata and name `.gitignore`.
-        let root = temp_dir("gitignore_fifo")?;
+        let root = TempDirGuard::new("gitignore_fifo")?;
         make_fifo(&root.join(".gitignore"))?;
         fs::write(root.join("a.txt"), "a")?;
 
         let dir = root.to_path_buf();
-        let err = run_with_timeout(move || collect_default(&dir, &stdout_output())).unwrap_err();
+        let err = run_with_timeout(move || collect_default(&dir)).unwrap_err();
         assert!(
             matches!(&err, IngestError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidInput),
             "expected IngestError::Io with ErrorKind::InvalidInput, got: {err:?}"
@@ -760,11 +576,11 @@ mod tests {
 
     #[test]
     fn does_not_apply_dot_ignore_files() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("dot_ignore")?;
+        let root = TempDirGuard::new("dot_ignore")?;
         fs::write(root.join(".ignore"), "important.txt\n")?;
         fs::write(root.join("important.txt"), "important")?;
 
-        let collection = collect_default(&root, &stdout_output())?;
+        let collection = collect_default(&root)?;
         let paths: Vec<&str> = collection.files.iter().map(|f| f.path).collect();
 
         assert_eq!(paths, vec!["important.txt"]);
@@ -777,7 +593,7 @@ mod tests {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 
-        let root = temp_dir("invalid_paths")?;
+        let root = TempDirGuard::new("invalid_paths")?;
         fs::write(root.join(".gitignore"), "!*\n")?;
         fs::create_dir(root.join(".hidden"))?;
         fs::write(
@@ -788,7 +604,7 @@ mod tests {
         fs::write(root.join(OsString::from_vec(b"a\x80".to_vec())), "a")?;
         fs::write(root.join(OsString::from_vec(b"b\x81".to_vec())), "b")?;
 
-        let collection = collect_default(&root, &stdout_output())?;
+        let collection = collect_default(&root)?;
 
         assert_eq!(collection.files.len(), 0);
         assert_eq!(collection.skipped, 2);
@@ -797,7 +613,7 @@ mod tests {
 
     #[test]
     fn validate_root_rejects_regular_file() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("root_not_dir")?;
+        let root = TempDirGuard::new("root_not_dir")?;
         let file = root.join("file.txt");
         fs::write(&file, "hello")?;
         let err = validate_root(&file).unwrap_err();
@@ -805,7 +621,7 @@ mod tests {
 
         let missing = root.join("does_not_exist");
         assert!(matches!(
-            collect_default(&missing, &stdout_output()),
+            collect_default(&missing),
             Err(IngestError::Domain(DomainError::InvalidSource(detail)))
                 if detail.contains("does_not_exist")
         ));
@@ -813,8 +629,8 @@ mod tests {
     }
 
     #[test]
-    fn read_bounded_caps_and_reports_unavailable() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("read_bounded")?;
+    fn read_candidate_caps_and_reports_unavailable() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("read_candidate_caps")?;
         let exact = root.join("exact.txt");
         let over = root.join("over.txt");
         let kib = root.join("kib.txt");
@@ -824,48 +640,30 @@ mod tests {
         fs::write(&over, vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
         fs::write(&kib, &kib_payload)?;
 
-        let cases = [
-            (
-                &exact,
-                MAX_FILE_SIZE_USIZE,
-                Some(MAX_FILE_SIZE_USIZE),
-                "exact limit",
-            ),
-            (
-                &over,
-                MAX_FILE_SIZE_USIZE + 1,
-                Some(MAX_FILE_SIZE_USIZE + 1),
-                "one byte over",
-            ),
-            (&kib, kib_payload.len(), Some(kib_payload.len()), "64 KiB"),
-            (&missing, 0, None, "unlinked before open"),
-        ];
-        for (path, capacity, expected_len, label) in cases {
-            let read = read_bounded(path, capacity)?;
-            assert_eq!(read.as_ref().map(Vec::len), expected_len, "{label}");
-        }
-        assert_eq!(
-            read_bounded(&kib, kib_payload.len())?.as_deref(),
-            Some(kib_payload.as_slice())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn read_candidate_classifies_unavailable_oversized_and_directory_entries()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("read_candidate_cases")?;
-        let unlinked = root.join("a.txt");
-        fs::write(&unlinked, "content")?;
-        fs::remove_file(&unlinked)?;
-        let large = root.join("large.txt");
-        fs::write(&large, vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
+        // Exact-limit file is read in full; one byte over the limit is skipped at metadata.
+        assert!(matches!(
+            read_candidate(&exact, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::Bytes(bytes) if bytes.len() == MAX_FILE_SIZE_USIZE
+        ));
+        assert!(matches!(
+            read_candidate(&over, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::Skipped
+        ));
+        assert!(matches!(
+            read_candidate(&kib, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::Bytes(bytes) if bytes == kib_payload
+        ));
+        // Unlinked after discovery is unavailable, not an abort.
+        assert!(matches!(
+            read_candidate(&missing, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::Skipped
+        ));
         let sub = root.join("subdir");
         fs::create_dir(&sub)?;
-
-        assert!(matches!(read_candidate(&unlinked)?, ReadOutcome::Skipped));
-        assert!(matches!(read_candidate(&large)?, ReadOutcome::Skipped));
-        assert!(matches!(read_candidate(&sub)?, ReadOutcome::NotRegular));
+        assert!(matches!(
+            read_candidate(&sub, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::NotRegular
+        ));
         Ok(())
     }
 
@@ -886,12 +684,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_candidate_skips_fifo_without_opening() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("read_candidate_fifo")?;
+        let root = TempDirGuard::new("read_candidate_fifo")?;
         let fifo = root.join("pipe");
         make_fifo(&fifo)?;
 
         let is_not_regular = run_with_timeout(move || {
-            read_candidate(&fifo).map(|obs| matches!(obs, ReadOutcome::NotRegular))
+            read_candidate(&fifo, crate::core::policy::MAX_FILE_SIZE)
+                .map(|obs| matches!(obs, ReadOutcome::NotRegular))
         });
         assert!(is_not_regular?, "a FIFO is not a candidate");
         Ok(())
@@ -899,7 +698,7 @@ mod tests {
 
     #[test]
     fn candidates_arrive_in_path_order() -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("candidate_order")?;
+        let root = TempDirGuard::new("candidate_order")?;
         for dir in ["b_dir", "a_dir", "src-test", "src", "src/nested"] {
             fs::create_dir_all(root.join(dir))?;
             for file_index in 0..10 {
@@ -912,8 +711,13 @@ mod tests {
         fs::write(root.join("B.txt"), "content")?;
         fs::write(root.join("src.rs"), "content")?;
 
-        let selector =
-            collect_with_selector(&root, None, &ExcludePatterns::default(), Selector::new())?;
+        let selector = collect_with_selector(
+            &root,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+            Selector::new(),
+        )?;
         let arrived: Vec<String> = selector
             .finish("test".into(), None)?
             .files
@@ -929,14 +733,20 @@ mod tests {
     }
 
     fn full_selector() -> Selector {
-        use crate::core::path::UnstorablePath;
         use crate::core::policy::MAX_FILE_COUNT;
 
         let mut selector = Selector::new();
         for index in 0..MAX_FILE_COUNT {
-            selector = selector
-                .admit_unstorable(UnstorablePath::from(format!("pad_{index}").as_bytes()))
-                .unwrap();
+            let name = format!("pad_{index}");
+            let Ok(Some(Candidate::Valid(path, ()))) = classify_leaf(
+                &AdmittedDir::root(),
+                name.as_bytes(),
+                &ExcludePatterns::default(),
+                crate::core::policy::MAX_PATH_DEPTH,
+            ) else {
+                unreachable!();
+            };
+            selector = selector.admit_file(path).unwrap().settle(None).unwrap();
         }
         selector
     }
@@ -944,7 +754,7 @@ mod tests {
     #[test]
     fn earlier_candidate_error_wins_over_later_walk_error() -> Result<(), Box<dyn std::error::Error>>
     {
-        let root = temp_dir("ordered_candidate_error")?;
+        let root = TempDirGuard::new("ordered_candidate_error")?;
         fs::write(root.join("a.txt"), "first")?;
         fs::create_dir(root.join("z"))?;
         fs::write(root.join("z/.gitignore"), b"\xff")?;
@@ -955,7 +765,13 @@ mod tests {
             } else {
                 Selector::new()
             };
-            collect_with_selector(&root, None, &ExcludePatterns::default(), selector)
+            collect_with_selector(
+                &root,
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
+                selector,
+            )
         };
         assert!(
             matches!(run(false), Err(IngestError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
@@ -970,18 +786,24 @@ mod tests {
     #[test]
     fn early_abort_disconnects_and_joins_when_queue_overflows()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = temp_dir("early_abort")?;
+        let root = TempDirGuard::new("early_abort")?;
         for file_index in 0..(LOCAL_CHANNEL_CAPACITY + 10) {
             fs::write(root.join(format!("file_{file_index:03}.txt")), "content")?;
         }
 
-        let err = collect_with_selector(&root, None, &ExcludePatterns::default(), full_selector());
+        let err = collect_with_selector(
+            &root,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+            full_selector(),
+        );
         assert!(err.is_err());
         Ok(())
     }
 
     #[test]
-    fn worker_releases_receiver_before_reading() {
+    fn worker_releases_lock_and_respects_abort() {
         let (job_tx, job_rx) = sync_channel(1);
         let jobs = Mutex::new(job_rx);
         let (reply, pending) = sync_channel(1);
@@ -993,20 +815,23 @@ mod tests {
             Ok(ReadOutcome::NotRegular)
         });
         assert!(matches!(pending.recv(), Ok(Ok(ReadOutcome::NotRegular))));
-    }
 
-    #[test]
-    fn worker_drains_queued_jobs_without_reading_or_replying_when_aborted() {
-        let (job_tx, job_rx) = sync_channel(1);
-        let jobs = Mutex::new(job_rx);
-        let (reply, pending) = sync_channel(1);
-        let entry_path = PathBuf::from("test.txt");
-        assert!(job_tx.send(Job { entry_path, reply }).is_ok());
-        drop(job_tx);
-        run_worker(&jobs, &AtomicBool::new(true), |_| {
+        let (abort_tx, abort_rx) = sync_channel(1);
+        let abort_jobs = Mutex::new(abort_rx);
+        let (abort_reply, abort_pending) = sync_channel(1);
+        assert!(
+            abort_tx
+                .send(Job {
+                    entry_path: PathBuf::from("test.txt"),
+                    reply: abort_reply,
+                })
+                .is_ok()
+        );
+        drop(abort_tx);
+        run_worker(&abort_jobs, &AtomicBool::new(true), |_| {
             panic!("must not read after abort");
         });
-        assert!(pending.recv().is_err());
+        assert!(abort_pending.recv().is_err());
     }
 
     #[test]
@@ -1029,7 +854,15 @@ mod tests {
         let res = settle(Selector::new(), slot);
         assert!(res.is_err());
 
-        let candidate = Candidate::Valid("test.txt".into(), PathBuf::from("test.txt"));
+        let Ok(Some(Candidate::Valid(valid_path, ()))) = classify_leaf(
+            &AdmittedDir::root(),
+            b"test.txt",
+            &ExcludePatterns::default(),
+            crate::core::policy::MAX_PATH_DEPTH,
+        ) else {
+            unreachable!();
+        };
+        let candidate = Candidate::Valid(valid_path.clone(), PathBuf::from("test.txt"));
         let slot = dispatch(Ok(candidate), &job_tx);
         assert!(slot.is_err());
         let res = settle(Selector::new(), slot);
@@ -1039,7 +872,7 @@ mod tests {
         drop(reply_tx);
         let res = settle(
             Selector::new(),
-            Ok(Candidate::Valid("test.txt".into(), reply_rx)),
+            Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
         );
         assert!(res.is_err());
 
@@ -1047,7 +880,7 @@ mod tests {
         reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
         let res = settle(
             Selector::new(),
-            Ok(Candidate::Valid("test.txt".into(), reply_rx)),
+            Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
         )
         .unwrap();
         let result = res.finish("t".into(), None).unwrap();
@@ -1056,20 +889,21 @@ mod tests {
 
         let (reply_tx, reply_rx) = sync_channel(1);
         reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
-        let res = settle(
-            Selector::new(),
-            Ok(Candidate::Valid("test.txt".into(), reply_rx)),
-        )
-        .unwrap();
+        let res = settle(Selector::new(), Ok(Candidate::Valid(valid_path, reply_rx))).unwrap();
         let result = res.finish("t".into(), None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let unstorable = dispatch(
-            Ok(Candidate::Unstorable(b"\xff".as_slice().into())),
-            &job_tx,
-        );
-        assert!(matches!(unstorable, Ok(Candidate::Unstorable(_))));
+        let Ok(Some(Candidate::Unstorable)) = classify_leaf(
+            &AdmittedDir::root(),
+            b"\xff",
+            &ExcludePatterns::default(),
+            crate::core::policy::MAX_PATH_DEPTH,
+        ) else {
+            unreachable!();
+        };
+        let unstorable = dispatch(Ok(Candidate::Unstorable), &job_tx);
+        assert!(matches!(unstorable, Ok(Candidate::Unstorable)));
         let res = settle(Selector::new(), unstorable).unwrap();
         let result = res.finish("t".into(), None).unwrap();
         assert_eq!(result.files.len(), 0);

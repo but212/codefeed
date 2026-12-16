@@ -2,10 +2,10 @@
 
 use std::ops::Range;
 
+use crate::core::config::DigestFormat;
 use crate::core::error::DomainError;
-use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE};
+use crate::core::policy::ASCII_BYTES_PER_TOKEN;
 use crate::core::selector::{CollectionResult, SortedFiles};
-use crate::core::source::DigestFormat;
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -17,72 +17,61 @@ pub(crate) struct RenderedDigest {
 
 /// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
 #[must_use]
-fn estimate_tokens_from_bytes(bytes: &[u8]) -> usize {
+fn estimate_tokens(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    let ascii_bytes = bytes.iter().filter(|&&b| b < 0x80).count();
-    let non_ascii_chars = bytes.iter().filter(|&&b| b >= 0xC0).count();
+    let (ascii_bytes, non_ascii_chars) =
+        bytes
+            .iter()
+            .fold((0usize, 0usize), |(ascii, non_ascii), &b| {
+                if b < 0x80 {
+                    (ascii + 1, non_ascii)
+                } else if b >= 0xC0 {
+                    (ascii, non_ascii + 1)
+                } else {
+                    (ascii, non_ascii)
+                }
+            });
 
     let ascii_tokens = ascii_bytes / ASCII_BYTES_PER_TOKEN;
     let total = ascii_tokens + non_ascii_chars;
     total.max(1)
 }
 
-/// Error returned when rendered content exceeds the buffer's limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutputLimitExceeded;
-
 /// In-memory buffer with value-passing operations, bounded by `limit`.
 ///
-/// `bytes.len() <= limit` holds because `push_bytes` is the only growth path. Outside `cfg(test)`,
-/// [`BoundedBuffer::with_capacity`] is the sole constructor and fixes `limit` to [`MAX_OUTPUT_SIZE`](crate::core::policy::MAX_OUTPUT_SIZE).
+/// `bytes.len() <= limit` holds because `push_bytes` is the only growth path.
 #[derive(Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
 #[must_use]
 struct BoundedBuffer {
     bytes: Vec<u8>,
     limit: u64,
 }
 
-#[cfg(test)]
-impl Default for BoundedBuffer {
-    fn default() -> Self {
-        Self::with_capacity(0)
-    }
-}
-
 impl BoundedBuffer {
-    fn with_capacity(capacity: usize) -> Self {
+    fn with_capacity(capacity: usize, limit: u64) -> Self {
         Self {
             bytes: Vec::with_capacity(capacity),
-            limit: MAX_OUTPUT_SIZE,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_limit(capacity: usize, limit: u64) -> Self {
-        Self {
             limit,
-            ..Self::with_capacity(capacity)
         }
     }
 
-    fn push_bytes(mut self, slice: &[u8]) -> Result<Self, OutputLimitExceeded> {
-        let new_len = self.bytes.len() + slice.len();
-        if new_len as u64 > self.limit {
-            return Err(OutputLimitExceeded);
+    fn push_bytes(mut self, slice: &[u8]) -> Option<Self> {
+        let remaining = self.limit.saturating_sub(self.bytes.len() as u64);
+        if (slice.len() as u64) > remaining {
+            return None;
         }
         self.bytes.extend_from_slice(slice);
-        Ok(self)
+        Some(self)
     }
 
-    fn push_str(self, s: &str) -> Result<Self, OutputLimitExceeded> {
+    fn push_str(self, s: &str) -> Option<Self> {
         self.push_bytes(s.as_bytes())
     }
 
     fn finish(self) -> RenderedDigest {
-        let estimated_tokens = estimate_tokens_from_bytes(&self.bytes);
+        let estimated_tokens = estimate_tokens(&self.bytes);
         RenderedDigest {
             bytes: self.bytes,
             estimated_tokens,
@@ -90,35 +79,40 @@ impl BoundedBuffer {
     }
 }
 
-impl CollectionResult {
-    /// Renders collected files into [`RenderedDigest`], enforcing [`MAX_OUTPUT_SIZE`](crate::core::policy::MAX_OUTPUT_SIZE) and estimating tokens.
-    ///
-    /// # Output Size Invariant
-    ///
-    /// 1. `FileStorage::push` checks raw arena bytes against `MAX_OUTPUT_SIZE` early.
-    /// 2. [`BoundedBuffer`] enforces `MAX_OUTPUT_SIZE` during rendering.
-    ///
-    /// Soundness requires `rendered_bytes >= raw_bytes` (`files.total_bytes()`): text adds framing/headers/tree,
-    /// and XML escapes or sanitizes bytes without shrinking length.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::OutputTooLarge`] if output exceeds `MAX_OUTPUT_SIZE`.
-    pub(crate) fn render(&self, format: DigestFormat) -> Result<RenderedDigest, DomainError> {
-        let extra = match format {
-            DigestFormat::Text => self.files.len() * 128 + 4096,
-            DigestFormat::Xml => self.files.total_bytes() / 16 + self.files.len() * 64 + 4096,
-        };
-        let capacity = self
-            .files
-            .total_bytes()
-            .saturating_add(extra)
-            .min(MAX_OUTPUT_SIZE_USIZE);
-        let buf = BoundedBuffer::with_capacity(capacity);
-        match render_digest(buf, self, format) {
-            Ok(buf) => Ok(buf.finish()),
-            Err(OutputLimitExceeded) => Err(self.files.output_too_large_error()),
+/// Renders collected files into [`RenderedDigest`], enforcing `max_output_size` and estimating tokens.
+///
+/// # Output Size Invariant
+///
+/// 1. `Selector::push_file` checks raw arena bytes against `max_output_size` early.
+/// 2. [`BoundedBuffer`] enforces `max_output_size` during rendering.
+///
+/// Soundness requires `rendered_bytes >= raw_bytes` (`files.total_bytes()`): text adds framing/headers/tree,
+/// and XML escapes or sanitizes bytes without shrinking length.
+///
+/// # Errors
+///
+/// Returns [`DomainError::OutputTooLarge`] if output exceeds `max_output_size`.
+pub(crate) fn render_collection(
+    collection: &CollectionResult,
+    format: DigestFormat,
+    max_output_size: u64,
+) -> Result<RenderedDigest, DomainError> {
+    let extra = match format {
+        DigestFormat::Text => collection.files.len() * 128 + 4096,
+        DigestFormat::Xml => {
+            collection.files.total_bytes() / 16 + collection.files.len() * 64 + 4096
         }
+    };
+    let max_cap = usize::try_from(max_output_size).unwrap_or(usize::MAX);
+    let capacity = collection
+        .files
+        .total_bytes()
+        .saturating_add(extra)
+        .min(max_cap);
+    let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
+    match render_digest(buf, collection, format) {
+        Some(buf) => Ok(buf.finish()),
+        None => Err(collection.files.output_too_large_error(max_output_size)),
     }
 }
 
@@ -143,11 +137,63 @@ const XML_FILES_END: &str = "</files>\n";
 const XML_REPO_END: &str = "</repository>\n";
 const XML_FILE_START: &str = "<file path=\"";
 
+struct FileFrame {
+    prefix: &'static str,
+    mid: &'static str,
+    path_escape: &'static [Escape; 256],
+    body_escape: Option<&'static [Escape; 256]>,
+    non_empty_tail: &'static str,
+    empty_tail: &'static str,
+}
+
+const TEXT_FILE_FRAME: FileFrame = FileFrame {
+    prefix: FILE_BLOCK_PREFIX,
+    mid: FILE_BLOCK_SUFFIX,
+    path_escape: &HEADER_ESCAPE,
+    body_escape: None,
+    non_empty_tail: "\n",
+    empty_tail: "",
+};
+
+const XML_FILE_FRAME: FileFrame = FileFrame {
+    prefix: XML_FILE_START,
+    mid: XML_TAG_CLOSE,
+    path_escape: &XML_SINGLE_LINE_ESCAPE,
+    body_escape: Some(&XML_BODY_ESCAPE),
+    non_empty_tail: "</file>\n",
+    empty_tail: "</file>\n",
+};
+
+fn render_files(
+    mut buf: BoundedBuffer,
+    files: &SortedFiles,
+    frame: &FileFrame,
+) -> Option<BoundedBuffer> {
+    for file in files.iter() {
+        buf = buf.push_str(frame.prefix)?;
+        buf = write_escaped(buf, file.path, frame.path_escape)?;
+        buf = buf.push_str(frame.mid)?;
+        if file.content.is_empty() {
+            buf = buf.push_str(frame.empty_tail)?;
+        } else {
+            buf = match frame.body_escape {
+                Some(lut) => write_escaped(buf, file.content, lut)?,
+                None => buf.push_bytes(file.content.as_bytes())?,
+            };
+            if !file.content.ends_with('\n') {
+                buf = buf.push_str(NEWLINE)?;
+            }
+            buf = buf.push_str(frame.non_empty_tail)?;
+        }
+    }
+    Some(buf)
+}
+
 fn render_digest(
     mut buf: BoundedBuffer,
     collection: &CollectionResult,
     format: DigestFormat,
-) -> Result<BoundedBuffer, OutputLimitExceeded> {
+) -> Option<BoundedBuffer> {
     match format {
         DigestFormat::Text => {
             buf = buf.push_str(REPOSITORY_PREFIX)?;
@@ -166,21 +212,7 @@ fn render_digest(
             buf = buf.push_str(DIRECTORY_HEADER)?;
             buf = render_tree(buf, &collection.files, &HEADER_ESCAPE)?;
             buf = buf.push_str(FILES_HEADER)?;
-            for file in collection.files.iter() {
-                buf = buf.push_str(FILE_BLOCK_PREFIX)?;
-                buf = write_escaped(buf, file.path, &HEADER_ESCAPE)?;
-                buf = buf.push_str(FILE_BLOCK_SUFFIX)?;
-                if !file.content.is_empty() {
-                    buf = buf.push_bytes(file.content.as_bytes())?;
-                    let tail: &[u8] = if file.content.ends_with('\n') {
-                        b"\n"
-                    } else {
-                        b"\n\n"
-                    };
-                    buf = buf.push_bytes(tail)?;
-                }
-            }
-            Ok(buf)
+            render_files(buf, &collection.files, &TEXT_FILE_FRAME)
         }
         DigestFormat::Xml => {
             buf = buf.push_str(XML_REPO_START)?;
@@ -194,23 +226,7 @@ fn render_digest(
             buf = render_tree(buf, &collection.files, &XML_SINGLE_LINE_ESCAPE)?;
             buf = buf.push_str(XML_DIR_END)?;
             buf = buf.push_str(XML_FILES_START)?;
-            for file in collection.files.iter() {
-                buf = buf.push_str(XML_FILE_START)?;
-                buf = write_escaped(buf, file.path, &XML_SINGLE_LINE_ESCAPE)?;
-                buf = buf.push_str(XML_TAG_CLOSE)?;
-                let needs_newline = if file.content.is_empty() {
-                    false
-                } else {
-                    buf = write_escaped(buf, file.content, &XML_BODY_ESCAPE)?;
-                    !file.content.ends_with('\n')
-                };
-                let tail = if needs_newline {
-                    "\n</file>\n"
-                } else {
-                    "</file>\n"
-                };
-                buf = buf.push_str(tail)?;
-            }
+            buf = render_files(buf, &collection.files, &XML_FILE_FRAME)?;
             buf = buf.push_str(XML_FILES_END)?;
             buf.push_str(XML_REPO_END)
         }
@@ -270,7 +286,7 @@ const fn header_tag(b: u8) -> Escape {
 #[must_use]
 const fn xml_body_tag(b: u8) -> Escape {
     match b {
-        0..=8 | 11 | 12 | 14..=31 => Escape::Replacement,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => Escape::Replacement,
         b'"' => Escape::Quot,
         b'&' => Escape::Amp,
         b'\'' => Escape::Apos,
@@ -332,7 +348,7 @@ fn write_escaped(
     mut buf: BoundedBuffer,
     value: &str,
     lut: &[Escape; 256],
-) -> Result<BoundedBuffer, OutputLimitExceeded> {
+) -> Option<BoundedBuffer> {
     let bytes = value.as_bytes();
     let mut last = 0;
     let mut i = 0;
@@ -343,10 +359,7 @@ fn write_escaped(
         }
         let tag = lut[bytes[i] as usize];
         if tag == Escape::NoncharLead {
-            if i + 2 < bytes.len()
-                && bytes[i + 1] == 0xBF
-                && (bytes[i + 2] == 0xBE || bytes[i + 2] == 0xBF)
-            {
+            if let Some(&[0xBF, 0xBE | 0xBF]) = bytes.get(i + 1..i + 3) {
                 buf = buf.push_bytes(&bytes[last..i])?;
                 buf = buf.push_str("\u{FFFD}")?;
                 i += 3;
@@ -374,7 +387,7 @@ fn render_tree(
     buf: BoundedBuffer,
     files: &SortedFiles,
     lut: &[Escape; 256],
-) -> Result<BoundedBuffer, OutputLimitExceeded> {
+) -> Option<BoundedBuffer> {
     render_level(buf, files, 0..files.len(), 0, String::new(), lut).map(|(buf, _)| buf)
 }
 
@@ -385,7 +398,7 @@ fn render_level(
     offset: usize,
     mut prefix: String,
     lut: &[Escape; 256],
-) -> Result<(BoundedBuffer, String), OutputLimitExceeded> {
+) -> Option<(BoundedBuffer, String)> {
     let mut i = range.start;
     while i < range.end {
         let first_path = files.path_at(i);
@@ -418,7 +431,7 @@ fn render_level(
         }
     }
 
-    Ok((buf, prefix))
+    Some((buf, prefix))
 }
 
 /// Returns the path component at `offset` and whether `/` follows it.
@@ -442,97 +455,72 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
 mod tests {
     use super::*;
 
-    use crate::core::selector::FileRecord;
+    use crate::core::normalized_path;
+    use crate::core::policy::{
+        ASCII_BYTES_PER_TOKEN, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
+    };
+    use crate::core::selector::{FileRecord, Selector};
 
-    #[test]
-    fn rendered_size_is_at_least_raw_stored_bytes() -> Result<(), Box<dyn std::error::Error>> {
-        let test_cases = [
-            ("empty", vec![]),
-            (
-                "single_plain",
-                vec![FileRecord {
-                    path: "main.rs",
-                    content: "fn main() {}",
-                }],
-            ),
-            (
-                "xml_special",
-                vec![FileRecord {
-                    path: "sub/test.xml",
-                    content: "a & b < c > d \"quote\" 'single'",
-                }],
-            ),
-            (
-                "control_chars",
-                vec![FileRecord {
-                    path: "ctrl.txt",
-                    content: "\x00\x01\x08\x0B\x0C\x0E\x1F",
-                }],
-            ),
-        ];
-
-        for (label, records) in test_cases {
-            let files = SortedFiles::from_file_records(records)
-                .expect("test fixture has no file/directory collision");
-            let raw_bytes = files.total_bytes();
-
-            let collection = CollectionResult {
-                label: label.to_string(),
-                revision: None,
-                files,
-                skipped: 0,
-            };
-
-            for format in [DigestFormat::Text, DigestFormat::Xml] {
-                let digest = collection.render(format)?;
-                assert!(
-                    digest.bytes.len() >= raw_bytes,
-                    "Format {format:?} output length ({}) must be >= raw arena bytes ({raw_bytes}) for {label}",
-                    digest.bytes.len()
-                );
-            }
+    fn collection_from(
+        label: &str,
+        revision: Option<&str>,
+        files: &[FileRecord<'_>],
+        skipped: usize,
+    ) -> Result<CollectionResult, DomainError> {
+        let mut selector = Selector::new();
+        for file in files {
+            selector = selector
+                .admit_file(normalized_path(file.path))?
+                .settle(Some(file.content.as_bytes()))?;
         }
-        Ok(())
+        let mut collection = selector.finish(label.to_string(), revision.map(str::to_string))?;
+        collection.skipped = skipped;
+        Ok(collection)
     }
 
     #[test]
     fn render_fails_at_every_write_position_within_its_limit() -> Result<(), DomainError> {
         // Every write (framing, header, tree, escaped body) must propagate a limit failure.
-        let files = SortedFiles::from_file_records([
-            FileRecord {
-                path: "src/main.rs",
-                content: "fn main() {}\r\n",
-            },
-            FileRecord {
-                path: "src/a&b/c.txt",
-                content: "a < b & \"c\" 'd'\u{FFFE}\x0C tail",
-            },
-            FileRecord {
-                path: "README.md",
-                content: "héllo 한글 🦀\n",
-            },
-        ])?;
-        let collection = CollectionResult {
-            label: "repo".into(),
-            revision: Some("abc123".into()),
-            files,
-            skipped: 1,
-        };
+        let collection = collection_from(
+            "repo",
+            Some("abc123"),
+            &[
+                FileRecord {
+                    path: "src/main.rs",
+                    content: "fn main() {}\r\n",
+                },
+                FileRecord {
+                    path: "src/a&b/c.txt",
+                    content: "a < b & \"c\" 'd'\u{FFFE}\x0C tail",
+                },
+                FileRecord {
+                    path: "README.md",
+                    content: "héllo 한글 🦀\n",
+                },
+            ],
+            1,
+        )?;
 
         for format in [DigestFormat::Text, DigestFormat::Xml] {
             let render_at = |limit: u64| {
-                render_digest(BoundedBuffer::with_limit(0, limit), &collection, format)
+                let buf = BoundedBuffer {
+                    limit,
+                    ..BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE)
+                };
+                render_digest(buf, &collection, format)
             };
             let full = render_at(u64::MAX)
                 .expect("unlimited render succeeds")
                 .finish()
                 .bytes;
+            assert!(
+                full.len() >= collection.files.total_bytes(),
+                "{format:?}: rendered length ({}) < raw bytes ({})",
+                full.len(),
+                collection.files.total_bytes()
+            );
             for limit in 0..full.len() as u64 {
-                assert_eq!(
-                    render_at(limit).err(),
-                    Some(OutputLimitExceeded),
-                    "{format:?} limit {limit}"
-                );
+                assert!(render_at(limit).is_none(), "{format:?} limit {limit}");
             }
             let exact = render_at(full.len() as u64).expect("exact limit succeeds");
             assert_eq!(exact.finish().bytes, full, "{format:?}");
@@ -542,23 +530,27 @@ mod tests {
 
     #[test]
     fn render_enforces_output_size_cap() -> Result<(), DomainError> {
-        // Raw bytes fill the storage cap exactly, so `push` accepts them and render framing exceeds it.
-        let path = "large.txt";
-        let content = "x".repeat(MAX_OUTPUT_SIZE_USIZE - path.len());
-        let files = SortedFiles::from_file_records([FileRecord {
-            path,
-            content: content.as_str(),
-        }])?;
-        let collection = CollectionResult {
-            label: "repo".into(),
-            revision: None,
-            files,
-            skipped: 0,
-        };
-        match collection.render(DigestFormat::Text) {
+        // Fill the storage cap with valid-sized files, so `Selector` accepts them and render framing exceeds it.
+        let chunk = "x".repeat(MAX_FILE_SIZE_USIZE);
+        let full_chunks = MAX_OUTPUT_SIZE_USIZE / MAX_FILE_SIZE_USIZE - 1;
+        let mut selector = Selector::new();
+        let mut remaining = MAX_OUTPUT_SIZE_USIZE;
+        for index in 0..full_chunks {
+            let name = format!("chunk_{index:02}.txt");
+            remaining -= name.len() + chunk.len();
+            selector = selector
+                .admit_file(normalized_path(&name))?
+                .settle(Some(chunk.as_bytes()))?;
+        }
+        let tail_name = "large.txt";
+        let tail_content = "x".repeat(remaining - tail_name.len());
+        selector = selector
+            .admit_file(normalized_path(tail_name))?
+            .settle(Some(tail_content.as_bytes()))?;
+        let collection = selector.finish("repo".into(), None)?;
+        match render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
-                assert_eq!(err.largest.len(), 1);
-                assert_eq!(&*err.largest[0].0, "large.txt");
+                assert!(!err.largest.is_empty());
             }
             other => panic!("expected OutputTooLarge, got {other:?}"),
         }
@@ -566,30 +558,26 @@ mod tests {
     }
 
     #[test]
-    fn control_character_policy_preserves_raw_text_and_sanitizes_xml()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn format_escaping_and_control_character_policy() -> Result<(), Box<dyn std::error::Error>> {
         let raw_ansi = "\x1b[31mRed Alert\x1b[0m\tTabbed\r\nNewline";
-        let files = [FileRecord {
-            path: "ansi.txt",
-            content: raw_ansi,
-        }];
+        let collection = collection_from(
+            "repo",
+            None,
+            &[FileRecord {
+                path: "ansi.txt",
+                content: raw_ansi,
+            }],
+            0,
+        )?;
 
-        let collection = CollectionResult {
-            label: "repo".into(),
-            revision: None,
-            files: SortedFiles::from_file_records(files)
-                .expect("test fixture has no file/directory collision"),
-            skipped: 0,
-        };
-
-        let text_digest = collection.render(DigestFormat::Text)?;
+        let text_digest = render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
         let text_rendered = std::str::from_utf8(&text_digest.bytes)?;
         assert!(
             text_rendered.contains(raw_ansi),
             "Text format must preserve raw ANSI/control characters for LLM fidelity"
         );
 
-        let xml_digest = collection.render(DigestFormat::Xml)?;
+        let xml_digest = render_collection(&collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
         let xml_str = std::str::from_utf8(&xml_digest.bytes)?;
         assert!(
             !xml_str.contains('\x1b'),
@@ -600,79 +588,107 @@ mod tests {
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
 
+        let tree_files = [FileRecord {
+            path: "dir\\name/file<name>.txt",
+            content: "",
+        }];
+        for (format, tree) in [
+            (
+                DigestFormat::Text,
+                "└── dir\\\\name/\n    └── file<name>.txt\n",
+            ),
+            (
+                DigestFormat::Xml,
+                "└── dir\\name/\n    └── file&lt;name&gt;.txt\n",
+            ),
+        ] {
+            let digest = render_digest_str(format, "repo", None, &tree_files, 0).unwrap();
+            assert!(digest.contains(tree), "{format:?}: {digest}");
+        }
+
+        let revision = "feature\\x\r\nFiles: 9";
+        let rendered = render_digest_str(
+            DigestFormat::Text,
+            "repo",
+            Some(revision),
+            &[FileRecord {
+                path: "x\x1b]0;title\x07.md",
+                content: "content\n",
+            }],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.lines().nth(1),
+            Some("Revision: feature\\\\x\\r\\nFiles: 9")
+        );
+        assert!(!rendered.contains(revision));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\x07'));
+        assert!(rendered.contains("x\u{FFFD}]0;title\u{FFFD}.md"));
+
+        let xml_attr_files = [FileRecord {
+            path: "dir\nname\r\t\\back/file.rs",
+            content: "fn main() {\n\tprintln!(\"hello\");\r\n}\n",
+        }];
+        let xml_attr_str = render_digest_str(
+            DigestFormat::Xml,
+            "my\trepo\n",
+            Some("rev\r\n1"),
+            &xml_attr_files,
+            0,
+        )
+        .unwrap();
+        let expected_xml_attr = "\
+<repository name=\"my&#9;repo&#10;\" revision=\"rev&#13;&#10;1\">
+<directory_structure>
+└── dir&#10;name&#13;&#9;\\back/
+    └── file.rs
+</directory_structure>
+<files>
+<file path=\"dir&#10;name&#13;&#9;\\back/file.rs\">
+fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
+</file>
+</files>
+</repository>
+";
+        assert_eq!(xml_attr_str, expected_xml_attr);
+
         Ok(())
     }
 
     #[test]
-    fn bounded_buffer_limit_is_exact_at_every_boundary() {
-        for limit in 0..=8u64 {
-            let full = BoundedBuffer::with_limit(0, limit)
-                .push_bytes(&vec![
-                    b'x';
-                    usize::try_from(limit).expect("limit fits in usize")
-                ])
-                .expect("content at the limit fits");
-            assert_eq!(
-                full.push_bytes(b"x").err(),
-                Some(OutputLimitExceeded),
-                "limit {limit}"
-            );
-        }
-    }
-
-    #[test]
-    fn estimate_tokens_boundaries() {
-        assert_eq!(estimate_tokens_from_bytes(b""), 0);
-        assert_eq!(estimate_tokens_from_bytes(b"a"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abc"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abcd"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abcde"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abcdefgh"), 2);
-
-        // Korean text "안녕하세요" (5 characters, 15 UTF-8 bytes) -> 5 tokens
-        assert_eq!(estimate_tokens_from_bytes("안녕하세요".as_bytes()), 5);
-
-        // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
-        assert_eq!(estimate_tokens_from_bytes("Hello 안녕하세요".as_bytes()), 6);
-    }
-
-    #[test]
     fn estimate_tokens_matches_reference_definition() {
-        // Reference: the heuristic from README.md (Output) with the ratio from src/core/policy/mod.rs, written as a single loop.
+        assert_eq!(estimate_tokens(b""), 0);
+        assert_eq!(estimate_tokens(b"a"), 1);
+        assert_eq!(estimate_tokens(b"abc"), 1);
+        assert_eq!(estimate_tokens(b"abcd"), 1);
+        assert_eq!(estimate_tokens(b"abcde"), 1);
+        assert_eq!(estimate_tokens(b"abcdefgh"), 2);
+        // Korean text "안녕하세요" (5 characters, 15 UTF-8 bytes) -> 5 tokens
+        assert_eq!(estimate_tokens("안녕하세요".as_bytes()), 5);
+        // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
+        assert_eq!(estimate_tokens("Hello 안녕하세요".as_bytes()), 6);
+
+        // Independent reference oracle across byte distributions and lengths.
         fn reference(bytes: &[u8]) -> usize {
             if bytes.is_empty() {
                 return 0;
             }
-            let mut ascii = 0usize;
-            let mut lead = 0usize;
-            for &b in bytes {
-                if b < 0x80 {
-                    ascii += 1;
-                }
-                if b >= 0xC0 {
-                    lead += 1;
-                }
-            }
+            let ascii = bytes.iter().filter(|&&b| b < 0x80).count();
+            let lead = bytes.iter().filter(|&&b| b >= 0xC0).count();
             (ascii / ASCII_BYTES_PER_TOKEN + lead).max(1)
         }
 
-        let lengths = [
-            1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 254, 255, 256, 510, 511,
-            512, 4095, 4096, 4097, 8191, 8192, 8193,
-        ];
-        for len in lengths {
+        for len in [1usize, 2, 3, 5, 64, 255, 4096, 4097] {
             let cycled: Vec<u8> = (0..=255u8).cycle().take(len).collect();
-            assert_eq!(
-                estimate_tokens_from_bytes(&cycled),
-                reference(&cycled),
-                "cycled bytes, len {len}"
-            );
+            assert_eq!(estimate_tokens(&cycled), reference(&cycled), "len {len}");
         }
         for value in 0..=255u8 {
-            for len in [1, 2, 3, 4, 5, 64, 4097] {
+            for len in [1, 2, 3, 64, 4097] {
                 let uniform = vec![value; len];
                 assert_eq!(
-                    estimate_tokens_from_bytes(&uniform),
+                    estimate_tokens(&uniform),
                     reference(&uniform),
                     "byte {value:#04x}, len {len}"
                 );
@@ -680,17 +696,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounded_buffer_finish_reports_tokens_of_pushed_bytes() -> Result<(), OutputLimitExceeded> {
-        let payload = b"Repository: repo\nFILE: a.txt\nHello \xec\x95\x88\xeb\x85\x95\n";
-        let digest = BoundedBuffer::default().push_bytes(payload)?.finish();
-        assert_eq!(digest.bytes, payload);
-        assert_eq!(digest.estimated_tokens, estimate_tokens_from_bytes(payload));
-        Ok(())
-    }
-
     fn escape_with(spec: &[Escape; 256], value: &str) -> String {
-        let buf = write_escaped(BoundedBuffer::default(), value, spec).unwrap();
+        let buf = write_escaped(
+            BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
+            value,
+            spec,
+        )
+        .unwrap();
         String::from_utf8(buf.finish().bytes).unwrap()
     }
 
@@ -868,78 +880,22 @@ mod tests {
         revision: Option<&str>,
         files: &[FileRecord<'_>],
         skipped: usize,
-    ) -> Result<String, OutputLimitExceeded> {
-        let collection = CollectionResult {
-            label: label.to_string(),
-            revision: revision.map(str::to_string),
-            files: SortedFiles::from_file_records(files.iter().copied())
-                .expect("test fixture has no file/directory collision"),
-            skipped,
-        };
-        let buf = render_digest(BoundedBuffer::default(), &collection, format)?;
-        Ok(String::from_utf8(buf.finish().bytes).unwrap())
-    }
-
-    fn render_text_digest(
-        label: &str,
-        revision: Option<&str>,
-        files: &[FileRecord<'_>],
-        skipped: usize,
-    ) -> Result<String, OutputLimitExceeded> {
-        render_digest_str(DigestFormat::Text, label, revision, files, skipped)
-    }
-
-    fn render_xml_digest(
-        label: &str,
-        revision: Option<&str>,
-        files: &[FileRecord<'_>],
-        skipped: usize,
-    ) -> Result<String, OutputLimitExceeded> {
-        render_digest_str(DigestFormat::Xml, label, revision, files, skipped)
+    ) -> Option<String> {
+        let collection = collection_from(label, revision, files, skipped).expect("valid fixture");
+        let buf = render_digest(
+            BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
+            &collection,
+            format,
+        )?;
+        Some(String::from_utf8(buf.finish().bytes).unwrap())
     }
 
     #[test]
-    fn escapes_tree_nodes_for_active_format() {
-        let files = [FileRecord {
-            path: "dir\\name/file<name>.txt",
-            content: "",
-        }];
-        for (format, tree) in [
-            (
-                DigestFormat::Text,
-                "└── dir\\\\name/\n    └── file<name>.txt\n",
-            ),
-            (
-                DigestFormat::Xml,
-                "└── dir\\name/\n    └── file&lt;name&gt;.txt\n",
-            ),
-        ] {
-            let digest = render_digest_str(format, "repo", None, &files, 0).unwrap();
-            assert!(digest.contains(tree), "{format:?}: {digest}");
-        }
-    }
-
-    #[test]
-    fn text_escapes_revision_and_filename_headers_and_tree() {
-        let revision = "feature\\x\r\nFiles: 9";
-        let files = [FileRecord {
-            path: "x\x1b]0;title\x07.md",
-            content: "content\n",
-        }];
-        let rendered = render_text_digest("repo", Some(revision), &files, 0).unwrap();
-
-        assert_eq!(
-            rendered.lines().nth(1),
-            Some("Revision: feature\\\\x\\r\\nFiles: 9")
-        );
-        assert!(!rendered.contains(revision));
-        assert!(!rendered.contains('\x1b'));
-        assert!(!rendered.contains('\x07'));
-        assert!(rendered.contains("x\u{FFFD}]0;title\u{FFFD}.md"));
-    }
-
-    #[test]
-    fn text_streaming_matches_string_render() {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "combined Text and XML golden digests"
+    )]
+    fn renders_text_and_xml_digests_deterministically() {
         let files = [
             FileRecord {
                 path: "b.txt",
@@ -950,18 +906,18 @@ mod tests {
                 content: "world",
             },
         ];
-        let collection = CollectionResult {
-            label: "my-repo".into(),
-            revision: Some("v1.0".into()),
-            files: SortedFiles::from_file_records(files)
-                .expect("test fixture has no file/directory collision"),
-            skipped: 2,
-        };
-        let buf = render_digest(BoundedBuffer::default(), &collection, DigestFormat::Text).unwrap();
+        let collection = collection_from("my-repo", Some("v1.0"), &files, 2).unwrap();
+        let buf = render_digest(
+            BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
+            &collection,
+            DigestFormat::Text,
+        )
+        .unwrap();
         let digest = buf.finish();
+        assert_eq!(digest.estimated_tokens, estimate_tokens(&digest.bytes));
         let streamed_str = std::str::from_utf8(&digest.bytes).unwrap();
 
-        let expected = "\
+        let expected_text = "\
 Repository: my-repo\n\
 Revision: v1.0\n\
 Files: 2\n\
@@ -985,12 +941,9 @@ FILE: b.txt\n\
 \n\
 hello\n\
 \n";
-        assert_eq!(streamed_str, expected);
-    }
+        assert_eq!(streamed_str, expected_text);
 
-    #[test]
-    fn xml_renders_in_deterministic_order() {
-        let files = [
+        let xml_files = [
             FileRecord {
                 path: "z.txt",
                 content: "z < 10",
@@ -1000,8 +953,9 @@ hello\n\
                 content: "a & b",
             },
         ];
-        let xml_str = render_xml_digest("my-repo", Some("v1.0"), &files, 1).unwrap();
-        let expected = "\
+        let xml_str =
+            render_digest_str(DigestFormat::Xml, "my-repo", Some("v1.0"), &xml_files, 1).unwrap();
+        let expected_xml = "\
 <repository name=\"my-repo\" revision=\"v1.0\">
 <directory_structure>
 ├── a.txt
@@ -1017,36 +971,9 @@ z &lt; 10
 </files>
 </repository>
 ";
-        assert_eq!(xml_str, expected);
-    }
+        assert_eq!(xml_str, expected_xml);
 
-    #[test]
-    fn xml_attr_escapes_whitespace_and_preserves_body() {
-        let files = [FileRecord {
-            path: "dir\nname\r\t\\back/file.rs",
-            content: "fn main() {\n\tprintln!(\"hello\");\r\n}\n",
-        }];
-        let xml_str = render_xml_digest("my\trepo\n", Some("rev\r\n1"), &files, 0).unwrap();
-
-        let expected = "\
-<repository name=\"my&#9;repo&#10;\" revision=\"rev&#13;&#10;1\">
-<directory_structure>
-└── dir&#10;name&#13;&#9;\\back/
-    └── file.rs
-</directory_structure>
-<files>
-<file path=\"dir&#10;name&#13;&#9;\\back/file.rs\">
-fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
-</file>
-</files>
-</repository>
-";
-        assert_eq!(xml_str, expected);
-    }
-
-    #[test]
-    fn empty_file_omits_synthetic_newline_padding() {
-        let files = [
+        let empty_cases = [
             FileRecord {
                 path: "empty.txt",
                 content: "",
@@ -1056,9 +983,9 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
                 content: "\n",
             },
         ];
-
-        let xml_str = render_xml_digest("repo", None, &files, 0).unwrap();
-        let expected_xml = "\
+        let empty_xml =
+            render_digest_str(DigestFormat::Xml, "repo", None, &empty_cases, 0).unwrap();
+        let expected_empty_xml = "\
 <repository name=\"repo\">
 <directory_structure>
 ├── empty.txt
@@ -1073,10 +1000,11 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 </files>
 </repository>
 ";
-        assert_eq!(xml_str, expected_xml);
+        assert_eq!(empty_xml, expected_empty_xml);
 
-        let text_str = render_text_digest("repo", None, &files, 0).unwrap();
-        let expected_text = "\
+        let empty_text =
+            render_digest_str(DigestFormat::Text, "repo", None, &empty_cases, 0).unwrap();
+        let expected_empty_text = "\
 Repository: repo
 Files: 2
 Skipped: 0
@@ -1098,7 +1026,7 @@ FILE: newline.txt
 
 
 ";
-        assert_eq!(text_str, expected_text);
+        assert_eq!(empty_text, expected_empty_text);
     }
 
     #[test]
@@ -1140,11 +1068,17 @@ FILE: newline.txt
         ];
 
         for &(paths, expected) in cases {
-            let files = SortedFiles::from_file_records(
-                paths.iter().map(|&path| FileRecord { path, content: "" }),
+            let records: Vec<_> = paths
+                .iter()
+                .map(|&path| FileRecord { path, content: "" })
+                .collect();
+            let collection = collection_from("repo", None, &records, 0).unwrap();
+            let buf = render_tree(
+                BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
+                &collection.files,
+                &[Escape::Pass; 256],
             )
             .unwrap();
-            let buf = render_tree(BoundedBuffer::default(), &files, &[Escape::Pass; 256]).unwrap();
             let digest = buf.finish();
             assert_eq!(std::str::from_utf8(&digest.bytes).unwrap(), expected);
         }

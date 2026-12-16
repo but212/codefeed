@@ -33,13 +33,13 @@
 pub(crate) mod core;
 pub(crate) mod shell;
 
+pub use core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::github::GithubApiError;
-pub use core::policy::ExcludePatterns;
-pub use core::source::{
-    DigestFormat, GitRef, GithubName, GithubOwner, IngestReport, OutputTarget, RunConfig, Source,
-};
-pub use shell::{IngestError, ingest};
+pub use core::policy::{ExcludePatterns, Limits};
+pub use core::source::{GitRef, GithubName, GithubOwner, Source};
+pub use shell::ingest;
+pub use shell::io::IngestError;
 
 #[doc(hidden)]
 pub mod cli {

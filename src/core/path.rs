@@ -1,25 +1,18 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
+use std::ops::Deref;
+use std::str;
+
 use memchr::memchr;
 
 use crate::core::error::DomainError;
-use crate::core::policy::{
-    ExcludePatterns, MAX_PATH_BYTES, MAX_PATH_DEPTH, is_hidden_segment, is_ignored_filename,
-};
+use crate::core::policy::{ExcludePatterns, MAX_PATH_BYTES, is_ignored_filename};
 
-/// Non-empty, normalized slash-separated relative UTF-8 path of at most `MAX_PATH_BYTES` bytes (I-10).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Non-empty, normalized slash-separated relative UTF-8 path of at most `MAX_PATH_BYTES` bytes (I-03).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct NormalizedPath(String);
 
-impl NormalizedPath {
-    /// Consumes the path and returns its underlying UTF-8 bytes without allocation.
-    #[must_use]
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.0.into_bytes()
-    }
-}
-
-impl std::ops::Deref for NormalizedPath {
+impl Deref for NormalizedPath {
     type Target = str;
 
     fn deref(&self) -> &Self::Target {
@@ -27,213 +20,53 @@ impl std::ops::Deref for NormalizedPath {
     }
 }
 
-#[cfg(test)]
-impl From<&str> for NormalizedPath {
-    fn from(s: &str) -> Self {
-        Self::from(s.to_string())
-    }
-}
-
-#[cfg(test)]
-impl From<String> for NormalizedPath {
-    fn from(s: String) -> Self {
-        assert!(
-            !s.is_empty() && s.split('/').all(|segment| !segment.is_empty()),
-            "NormalizedPath requires non-empty segments and no trailing slash"
-        );
-        assert!(
-            s.len() <= MAX_PATH_BYTES,
-            "NormalizedPath requires at most MAX_PATH_BYTES bytes"
-        );
-        Self(s)
-    }
-}
-
-/// Returns the first path segment including `/`, capped at `MAX_PATH_BYTES` on a UTF-8
-/// character boundary (I-05), or `"./"` for root-level or non-UTF-8-first-segment entries (I-02).
-#[must_use]
-pub(crate) fn budget_dir_from_bytes(bytes: &[u8]) -> &str {
-    let Some(slash) = memchr(b'/', bytes) else {
-        return "./";
-    };
-    let Ok(dir) = std::str::from_utf8(&bytes[..=slash]) else {
-        return "./";
-    };
-    let mut end = MAX_PATH_BYTES.min(dir.len());
-    while !dir.is_char_boundary(end) {
-        end -= 1;
-    }
-    &dir[..end]
-}
-
-/// Candidate path outcome from classification, optionally carrying a read body (I-11).
+/// Candidate path outcome from classification, optionally carrying a read body (I-03).
 ///
 /// An entry is either a storable path (with `()` at classification, a local path for dispatch, or a worker reply receiver in local pipeline slots)
-/// or an unstorable candidate carrying its valid directory prefix and raw byte identity.
+/// or an unstorable entry (non-UTF-8 or exceeding `MAX_PATH_BYTES`) counted as skipped outside storable budgets.
 /// Ignored entries (hidden, conventional noise, sensitive patterns, or empty/root) are represented by `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Candidate<B = ()> {
     /// Normalized relative UTF-8 path within `MAX_PATH_BYTES`.
     Valid(NormalizedPath, B),
-    /// Path that is not hidden but cannot be stored, because it is non-UTF-8 or longer than
-    /// `MAX_PATH_BYTES`. It is counted against the candidate budget as skipped.
-    Unstorable(UnstorablePath),
+    /// Path that is not hidden/ignored but cannot be stored, because it is non-UTF-8 or longer
+    /// than `MAX_PATH_BYTES`. Counted as skipped without occupying storable candidate slots.
+    Unstorable,
 }
 
-/// Unstorable candidate carrying its complete normalized raw-byte identity.
+/// A directory whose ancestors passed structural and exclusion checks.
 ///
-/// Only classification constructs it, preserving non-UTF-8 and overlong paths without lossy collisions.
-/// Its accounting prefix for candidate budgeting is derived from the first segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UnstorablePath(Vec<u8>);
-
-impl UnstorablePath {
-    /// Borrows the complete normalized raw-byte identity.
-    #[must_use]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    #[must_use]
-    pub(crate) fn into_identity(self) -> Vec<u8> {
-        self.0
-    }
-}
-
-#[cfg(test)]
-impl From<&[u8]> for UnstorablePath {
-    fn from(identity: &[u8]) -> Self {
-        Self(identity.to_vec())
-    }
-}
-
-/// Normalizes a raw tar entry path (strips root prefix, collapses slashes/`.`s) and classifies it.
-///
-/// User exclusions match relative to the stripped root. Returns `Err(DomainError)` on traversal,
-/// invalid root prefix, or NUL; `Ok(None)` if root/empty/ignored; `Candidate::Unstorable` if
-/// non-UTF-8 or over `MAX_PATH_BYTES` (and not hidden); `Ok(Some(Candidate::Valid(path, ())))` otherwise.
-pub(crate) fn normalize_tar_entry_path(
-    raw_bytes: &[u8],
-    exclude: &ExcludePatterns,
-) -> Result<Option<Candidate>, DomainError> {
-    if memchr(0, raw_bytes).is_some() {
-        return Err(DomainError::invalid_metadata(
-            "Tar entry path contains NUL byte",
-        ));
-    }
-    let start = raw_bytes
-        .iter()
-        .position(|&b| b != b'/')
-        .unwrap_or(raw_bytes.len());
-    let end = raw_bytes
-        .iter()
-        .rposition(|&b| b != b'/')
-        .map_or(start, |i| i + 1);
-    let trimmed = &raw_bytes[start..end];
-
-    if trimmed.split(|&b| b == b'/').any(|seg| seg == b"..") {
-        return Err(DomainError::invalid_metadata(
-            "Tar entry contains directory traversal (..)",
-        ));
-    }
-
-    let Some(slash_index) = memchr(b'/', trimmed) else {
-        return Ok(None);
-    };
-
-    if trimmed[..slash_index] == *b"." {
-        return Err(DomainError::invalid_metadata(
-            "Tar entry root segment cannot be '.'",
-        ));
-    }
-
-    let rel = &trimmed[slash_index + 1..];
-
-    classify_path_segments(rel, exclude)
-}
-
-/// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
-///
-/// Check order per segment: hidden, user exclusion, depth (`MAX_PATH_DEPTH`), then noise/sensitive
-/// on the leaf. Produces a [`NormalizedPath`] or an [`UnstorablePath`].
-fn classify_path_segments(
-    rel: &[u8],
-    exclude: &ExcludePatterns,
-) -> Result<Option<Candidate>, DomainError> {
-    let mut it = rel
-        .split(|&b| b == b'/')
-        .filter(|seg| !seg.is_empty() && *seg != b".")
-        .peekable();
-
-    let mut dir = AdmittedDir::root();
-    while let Some(seg) = it.next() {
-        if it.peek().is_none() {
-            return Ok(classify_leaf(&dir, seg, exclude));
-        }
-        match admit_dir(dir, seg, exclude, "Tar entry path")? {
-            Some(admitted) => dir = admitted,
-            None => return Ok(None),
-        }
-    }
-    Ok(None)
-}
-
-/// A directory that passed hidden, user-exclusion, and depth (`<= MAX_PATH_DEPTH`) checks.
-///
-/// Built only by [`AdmittedDir::root`] and [`admit_dir`], so holding one guarantees every ancestor
-/// was checked and `depth <= MAX_PATH_DEPTH`.
+/// Built only by [`AdmittedDir::root`] and [`admit_dir`]; leaf depth (`<= max_path_depth`) is
+/// enforced later by [`classify_leaf`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedDir {
     depth: usize,
-    match_prefix: String,
-    output: DirPrefix,
+    path: DirPath,
 }
 
-/// Output prefix of an admitted directory, ending in `/` or empty at the root.
-///
-/// Transitions monotonically to `Unstorable` on the first non-UTF-8 segment or when exceeding
-/// `MAX_PATH_BYTES`, retaining raw bytes for lossless candidate identity.
+const _: () = assert!(size_of::<AdmittedDir>() == 32);
+
+/// Directory path representation: unified when valid UTF-8 without `\` within `MAX_PATH_BYTES`,
+/// diverging only on `\`, invalid UTF-8, or path budget overflow.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum DirPrefix {
-    Utf8(String),
-    Unstorable(Vec<u8>),
+enum DirPath {
+    /// Stores `"a/b/"` (or `""` at root); `match_prefix` is `&s[..s.len().saturating_sub(1)]`.
+    Unified(String),
+    /// Diverged `(match_prefix, output)` pair, boxed so `AdmittedDir` stays 32B.
+    Diverged(Box<(String, Option<String>)>),
 }
 
-impl DirPrefix {
-    /// Extends the prefix with directory segment `name`, transitioning to `Unstorable` on invalid
-    /// UTF-8 or when the prefix would exceed `MAX_PATH_BYTES`.
-    #[must_use]
-    fn advance(self, name: &[u8]) -> Self {
-        let mut bytes = match self {
-            Self::Utf8(mut prefix) => {
-                if let Ok(segment) = std::str::from_utf8(name)
-                    && prefix.len() + segment.len() < MAX_PATH_BYTES
-                {
-                    prefix.push_str(segment);
-                    prefix.push('/');
-                    return Self::Utf8(prefix);
-                }
-                prefix.into_bytes()
-            }
-            Self::Unstorable(bytes) => bytes,
-        };
-        bytes.extend_from_slice(name);
-        bytes.push(b'/');
-        Self::Unstorable(bytes)
+/// Extends an output prefix with directory segment `name`, returning `None` on invalid UTF-8
+/// or when the prefix would exceed `MAX_PATH_BYTES`.
+fn advance_output_prefix(prefix: Option<String>, name: &[u8]) -> Option<String> {
+    let mut prefix = prefix?;
+    let segment = str::from_utf8(name).ok()?;
+    if prefix.len() + segment.len() >= MAX_PATH_BYTES {
+        return None;
     }
-
-    /// Converts the prefix into an [`UnstorablePath`] terminated by `name`.
-    #[must_use]
-    fn to_unstorable(&self, name: &[u8]) -> UnstorablePath {
-        let prefix = match self {
-            Self::Utf8(prefix) => prefix.as_bytes(),
-            Self::Unstorable(bytes) => bytes.as_slice(),
-        };
-        let mut identity = Vec::with_capacity(prefix.len() + name.len());
-        identity.extend_from_slice(prefix);
-        identity.extend_from_slice(name);
-        UnstorablePath(identity)
-    }
+    prefix.push_str(segment);
+    prefix.push('/');
+    Some(prefix)
 }
 
 impl AdmittedDir {
@@ -241,85 +74,154 @@ impl AdmittedDir {
     pub(crate) const fn root() -> Self {
         Self {
             depth: 0,
-            match_prefix: String::new(),
-            output: DirPrefix::Utf8(String::new()),
+            path: DirPath::Unified(String::new()),
+        }
+    }
+
+    /// Number of admitted ancestor directories beneath the root.
+    #[must_use]
+    pub(crate) const fn depth(&self) -> usize {
+        self.depth
+    }
+
+    fn match_prefix(&self) -> &str {
+        match &self.path {
+            DirPath::Unified(s) => &s[..s.len().saturating_sub(1)],
+            DirPath::Diverged(pair) => &pair.0,
+        }
+    }
+
+    fn output_prefix(&self) -> Option<&str> {
+        match &self.path {
+            DirPath::Unified(s) => Some(s),
+            DirPath::Diverged(pair) => pair.1.as_deref(),
         }
     }
 }
 
-/// Admits directory `name` under `dir`, returning `Ok(None)` if hidden or user-excluded, or
-/// `Err(DomainError::InvalidMetadata)` if entering it would exceed `MAX_PATH_DEPTH`.
+/// Structural segment invariant (I-03): non-empty, not `.` or `..`, and no `/`.
+fn is_valid_segment(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && memchr(b'/', name).is_none()
+}
+
+/// Admits directory `name` under `dir`, returning `None` if structurally invalid or excluded.
 ///
 /// Extends `dir`'s prefixes in place (O(len(name))).
+#[must_use]
 pub(crate) fn admit_dir(
     dir: AdmittedDir,
     name: &[u8],
     exclude: &ExcludePatterns,
-    subject: &str,
-) -> Result<Option<AdmittedDir>, DomainError> {
-    let AdmittedDir {
-        depth,
-        match_prefix,
-        output,
-    } = dir;
-    if is_hidden_segment(name) {
-        return Ok(None);
+) -> Option<AdmittedDir> {
+    if !is_valid_segment(name) {
+        return None;
     }
-    let Some(match_prefix) = exclude.advance(match_prefix, name) else {
-        return Ok(None);
+    let path = match dir.path {
+        DirPath::Unified(mut s) => {
+            if let Ok(segment) = str::from_utf8(name)
+                && !segment.contains('\\')
+                && s.len() + segment.len() < MAX_PATH_BYTES
+            {
+                s.push_str(segment);
+                if exclude.is_dir_ignored(&s) {
+                    return None;
+                }
+                s.push('/');
+                DirPath::Unified(s)
+            } else {
+                let mut match_prefix = s.clone();
+                if match_prefix.ends_with('/') {
+                    match_prefix.pop();
+                }
+                let match_prefix = exclude.advance(match_prefix, name)?;
+                let output = advance_output_prefix(Some(s), name);
+                DirPath::Diverged(Box::new((match_prefix, output)))
+            }
+        }
+        DirPath::Diverged(mut pair) => {
+            pair.0 = exclude.advance(pair.0, name)?;
+            pair.1 = advance_output_prefix(pair.1, name);
+            DirPath::Diverged(pair)
+        }
     };
-    let next_depth = depth + 1;
-    if next_depth > MAX_PATH_DEPTH {
-        return Err(DomainError::invalid_metadata(format!(
-            "{subject} exceeds maximum directory depth"
-        )));
-    }
-    Ok(Some(AdmittedDir {
-        depth: next_depth,
-        match_prefix,
-        output: output.advance(name),
-    }))
+    Some(AdmittedDir {
+        depth: dir.depth + 1,
+        path,
+    })
 }
 
-/// Classifies file `name` directly under `parent`. The checks on `parent`'s ancestors (including
-/// `MAX_PATH_DEPTH`) already ran in [`admit_dir`], so only the file itself is classified here.
+/// Classifies file `name` directly under `parent`, enforcing `max_path_depth` for non-ignored
+/// candidates.
 ///
-/// Check order: hidden segment, user exclusion, noise or sensitive name, then UTF-8 and
-/// `MAX_PATH_BYTES` check.
-#[must_use]
+/// Check order: structural segment validity (`I-03`), exclusion rules (default + user),
+/// sensitive name (`T1`), `max_path_depth`, then UTF-8 and `MAX_PATH_BYTES` check.
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidMetadata`] when a non-ignored leaf lies beneath more than
+/// `max_path_depth` ancestor directories.
 pub(crate) fn classify_leaf(
     parent: &AdmittedDir,
     name: &[u8],
     exclude: &ExcludePatterns,
-) -> Option<Candidate> {
-    if is_hidden_segment(name) {
-        return None;
+    max_path_depth: usize,
+) -> Result<Option<Candidate>, DomainError> {
+    if !is_valid_segment(name) {
+        return Ok(None);
     }
-    if exclude.excludes_leaf(&parent.match_prefix, name) {
-        return None;
+    if exclude.excludes_leaf(parent.match_prefix(), name) {
+        return Ok(None);
     }
     if is_ignored_filename(name) {
-        return None;
+        return Ok(None);
+    }
+    if parent.depth() > max_path_depth {
+        return Err(DomainError::invalid_metadata(
+            "path exceeds maximum directory depth",
+        ));
     }
 
-    if let (DirPrefix::Utf8(prefix), Ok(segment)) = (&parent.output, std::str::from_utf8(name))
+    if let (Some(prefix), Ok(segment)) = (parent.output_prefix(), str::from_utf8(name))
         && prefix.len() + segment.len() <= MAX_PATH_BYTES
     {
         let mut s = String::with_capacity(prefix.len() + segment.len());
         s.push_str(prefix);
         s.push_str(segment);
-        return Some(Candidate::Valid(NormalizedPath(s), ()));
+        return Ok(Some(Candidate::Valid(NormalizedPath(s), ())));
     }
 
-    Some(Candidate::Unstorable(parent.output.to_unstorable(name)))
+    Ok(Some(Candidate::Unstorable))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::policy::MAX_PATH_DEPTH;
+
+    /// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
+    fn classify_path_segments(
+        rel: &[u8],
+        exclude: &ExcludePatterns,
+    ) -> Result<Option<Candidate>, DomainError> {
+        let mut it = rel
+            .split(|&b| b == b'/')
+            .filter(|seg| !seg.is_empty() && *seg != b".")
+            .peekable();
+        let mut dir = AdmittedDir::root();
+        while let Some(seg) = it.next() {
+            if it.peek().is_none() {
+                return classify_leaf(&dir, seg, exclude, MAX_PATH_DEPTH);
+            }
+            match admit_dir(dir, seg, exclude) {
+                Some(admitted) => dir = admitted,
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
 
     #[test]
-    fn user_exclusion_applies_to_paths_longer_than_max_path_bytes() {
+    fn leaf_and_long_paths_handle_exclusions_and_max_path_bytes() {
         // Twenty-one bytes per directory: the prefix passes `MAX_PATH_BYTES` long before the final segment.
         let dir = "d".repeat(20);
         let mut segments: Vec<&[u8]> = (0..220).map(|_| dir.as_bytes()).collect();
@@ -331,17 +233,13 @@ mod tests {
             classify_path_segments(&joined, &exclude),
             Ok(None)
         ));
-        // Without the exclusion the path is over `MAX_PATH_BYTES`, so it is unstorable (I-10).
+        // Without the exclusion the path is over `MAX_PATH_BYTES`, so it is unstorable (I-03).
         assert!(matches!(
             classify_path_segments(&joined, &ExcludePatterns::default()),
-            Ok(Some(Candidate::Unstorable(_)))
+            Ok(Some(Candidate::Unstorable))
         ));
-    }
 
-    #[test]
-    fn leaf_over_max_path_bytes_is_unstorable_with_its_directory_prefix() {
-        // I-10: a `Valid` path is at most `MAX_PATH_BYTES` bytes. One byte more is `Unstorable`
-        // and carries the directory prefix, like a non-UTF-8 path.
+        // I-03: a `Valid` path is at most `MAX_PATH_BYTES` bytes. One byte more is `Unstorable`.
         for prefix in ["", "src/"] {
             let classify = |total: usize| {
                 let leaf = "f".repeat(total - prefix.len());
@@ -355,85 +253,14 @@ mod tests {
                 ),
                 "prefix {prefix:?}: at the limit"
             );
-            let Some(Candidate::Unstorable(over)) = classify(MAX_PATH_BYTES + 1).unwrap() else {
-                panic!("prefix {prefix:?}: one byte over the limit should be unstorable");
-            };
-            let expected_budget = if prefix.is_empty() { "./" } else { prefix };
-            assert_eq!(budget_dir_from_bytes(over.as_bytes()), expected_budget);
-            let expected_identity =
-                format!("{prefix}{}", "f".repeat(MAX_PATH_BYTES + 1 - prefix.len()));
-            assert_eq!(over.into_identity(), expected_identity.into_bytes());
+            assert!(
+                matches!(
+                    classify(MAX_PATH_BYTES + 1),
+                    Ok(Some(Candidate::Unstorable))
+                ),
+                "prefix {prefix:?}: one byte over the limit should be unstorable"
+            );
         }
-    }
-
-    #[test]
-    fn classify_path_segments_drops_empty_and_dot_segments() {
-        let cases: [(&[u8], Option<Candidate>); 5] = [
-            (b"a//b", Some(Candidate::Valid("a/b".into(), ()))),
-            (b"a/./b", Some(Candidate::Valid("a/b".into(), ()))),
-            (b"/", None),
-            (b".", None),
-            (b"a//", Some(Candidate::Valid("a".into(), ()))),
-        ];
-        for (raw, expected) in cases {
-            let actual = classify_path_segments(raw, &ExcludePatterns::default())
-                .expect("within depth limit");
-            assert_eq!(actual, expected, "raw: {raw:?}");
-        }
-    }
-
-    #[test]
-    fn admit_dir_enforces_exclusions_before_depth_limit() {
-        let exclude = ExcludePatterns::new(["build/"]).unwrap();
-        let root = AdmittedDir::root();
-        assert!(matches!(
-            admit_dir(root.clone(), b"build", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(root.clone(), b".git", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(root, b"src", &exclude, "test path"),
-            Ok(Some(_))
-        ));
-
-        // At depth MAX_PATH_DEPTH, hidden and excluded directories are still ignored before the
-        // depth limit fails, while any admitted directory is rejected.
-        let mut deep = AdmittedDir::root();
-        for _ in 0..MAX_PATH_DEPTH {
-            deep = admit_dir(deep, b"d", &exclude, "test path")
-                .expect("within depth limit")
-                .expect("d is not excluded");
-        }
-        assert!(matches!(
-            admit_dir(deep.clone(), b"build", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(deep.clone(), b".git", &exclude, "test path"),
-            Ok(None)
-        ));
-        assert!(matches!(
-            admit_dir(deep, b"extra", &exclude, "test path"),
-            Err(DomainError::InvalidMetadata(_))
-        ));
-    }
-
-    #[test]
-    fn dir_prefix_transitions_to_unstorable_past_max_path_bytes() {
-        let exclude = ExcludePatterns::default();
-        let long_dir = "d".repeat(MAX_PATH_BYTES);
-        let dir = admit_dir(
-            AdmittedDir::root(),
-            long_dir.as_bytes(),
-            &exclude,
-            "test path",
-        )
-        .expect("within depth limit")
-        .expect("not excluded");
-        assert!(matches!(dir.output, DirPrefix::Unstorable(_)));
     }
 
     #[test]
@@ -449,11 +276,11 @@ mod tests {
                 .chain(std::iter::once(tail))
                 .collect()
         }
-        let valid =
-            |p: &str| -> Result<Option<Candidate>, ()> { Ok(Some(Candidate::Valid(p.into(), ()))) };
-        let nonutf8 = |identity: &[u8]| -> Result<Option<Candidate>, ()> {
-            Ok(Some(Candidate::Unstorable(identity.into())))
+        let valid = |p: &str| -> Result<Option<Candidate>, ()> {
+            Ok(Some(Candidate::Valid(NormalizedPath(p.into()), ())))
         };
+        let nonutf8 =
+            |_identity: &[u8]| -> Result<Option<Candidate>, ()> { Ok(Some(Candidate::Unstorable)) };
         let ignored = || -> Result<Option<Candidate>, ()> { Ok(None) };
         let depth_err = || -> Result<Option<Candidate>, ()> { Err(()) };
 
@@ -472,6 +299,8 @@ mod tests {
             .collect();
         let mut excluded_past_depth = vec![b"build".as_slice()];
         excluded_past_depth.extend(deep(max + 1, b"file.txt"));
+        let max_dir = "d".repeat(MAX_PATH_BYTES);
+        let max_dir_identity = format!("{max_dir}/f");
 
         let cases = vec![
             (segs(&[b"src", b"main.rs"]), &exclude, valid("src/main.rs")),
@@ -523,8 +352,8 @@ mod tests {
             (deep(max, b"file.txt"), &none, valid(&max_valid)),
             (deep(max, b"a.log"), &exclude, ignored()),
             (deep(max + 1, b"x.rs"), &none, depth_err()),
-            (deep(max + 1, b"a.log"), &exclude, depth_err()),
-            (deep(max + 1, b"Cargo.lock"), &none, depth_err()),
+            (deep(max + 1, b"a.log"), &exclude, ignored()),
+            (deep(max + 1, b"Cargo.lock"), &none, ignored()),
             (build_past_depth, &exclude, ignored()),
             (hidden_past_depth, &none, ignored()),
             (hidden_deep, &none, ignored()),
@@ -541,6 +370,12 @@ mod tests {
                 &none,
                 nonutf8(b"Cargo.lock\xff"),
             ),
+            // A directory segment at `MAX_PATH_BYTES` makes `DirPrefix` unstorable.
+            (
+                segs(&[max_dir.as_bytes(), b"f"]),
+                &none,
+                nonutf8(max_dir_identity.as_bytes()),
+            ),
         ];
         for (segments, exclude, expected) in cases {
             let joined = segments.join(&b'/');
@@ -548,128 +383,6 @@ mod tests {
                 .map_err(|err| assert!(matches!(err, DomainError::InvalidMetadata(_))));
             assert_eq!(actual, expected, "segments: {segments:?}");
         }
-    }
-
-    fn normalize(raw: &[u8]) -> Result<Option<Candidate>, DomainError> {
-        normalize_tar_entry_path(raw, &ExcludePatterns::default())
-    }
-
-    #[test]
-    fn user_exclusions_are_relative_to_the_archive_root() {
-        let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
-        let cases: [(&[u8], Option<Candidate>); 4] = [
-            (b"repo-root/build/x.txt", None),
-            (b"repo-root/src/main.rs", None),
-            (
-                b"repo-root/lib/src/x.rs",
-                Some(Candidate::Valid("lib/src/x.rs".into(), ())),
-            ),
-            // The root directory itself is never matched, so the `repo-root` pattern keeps nothing out.
-            (
-                b"repo-root/lib/main.rs",
-                Some(Candidate::Valid("lib/main.rs".into(), ())),
-            ),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(
-                normalize_tar_entry_path(raw, &exclude).unwrap(),
-                expected,
-                "{raw:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn normalizes_archive_entry_path_correctly() {
-        // (raw entry path, expected status). Covers root stripping, slash and `.` collapsing,
-        // trailing separators, dots inside names, policy exclusion, and non-UTF-8 prefixes.
-        let ok_cases: [(&[u8], Option<Candidate>); 16] = [
-            (
-                b"but212-codefeed-c1863c8/src/main.rs",
-                Some(Candidate::Valid("src/main.rs".into(), ())),
-            ),
-            (
-                b"repo-root//src/main.rs",
-                Some(Candidate::Valid("src/main.rs".into(), ())),
-            ),
-            (
-                b"repo-root///deep//nested/./file.txt",
-                Some(Candidate::Valid("deep/nested/file.txt".into(), ())),
-            ),
-            (
-                b"repo-root/././a.rs",
-                Some(Candidate::Valid("a.rs".into(), ())),
-            ),
-            (
-                b"repo-root/src/a.rs/",
-                Some(Candidate::Valid("src/a.rs".into(), ())),
-            ),
-            (
-                b"repo-root/src/a.rs///",
-                Some(Candidate::Valid("src/a.rs".into(), ())),
-            ),
-            (
-                b"repo-root/a..b.txt",
-                Some(Candidate::Valid("a..b.txt".into(), ())),
-            ),
-            (
-                b"repo-root/dir../x",
-                Some(Candidate::Valid("dir../x".into(), ())),
-            ),
-            (b"but212-codefeed-c1863c8/", None),
-            (b"but212-codefeed-c1863c8///", None),
-            (b"but212-codefeed-c1863c8", None),
-            (b"///", None),
-            (b"./", None),
-            (b"", None),
-            // Classification itself is pinned by `path::classification_corpus_is_stable`; one
-            // ignored and one unstorable row show that the archive delegates to it.
-            (b"repo-root/Cargo.lock", None),
-            (
-                b"repo-root/\xff\xfe",
-                Some(Candidate::Unstorable(b"\xff\xfe".as_slice().into())),
-            ),
-        ];
-        for (raw, expected) in ok_cases {
-            assert_eq!(normalize(raw).unwrap(), expected, "{raw:?}");
-        }
-
-        // Rejected: path traversal (`..`, `.` root) and embedded NUL
-        let err_cases: [&[u8]; 7] = [
-            b"../etc/passwd",
-            b"./etc/passwd",
-            b"repo-root/../etc/passwd",
-            b"repo-root/src/../../root",
-            b"repo-root/.hidden/../etc/passwd",
-            b"repo-root/certs/privkey.key\0",
-            b"repo-root\0/src/main.rs",
-        ];
-        for raw in err_cases {
-            assert!(normalize(raw).is_err(), "{raw:?}");
-        }
-
-        let dot_root_err = normalize(b"./etc/passwd").unwrap_err();
-        assert_eq!(
-            dot_root_err.to_string(),
-            "invalid repository metadata: Tar entry root segment cannot be '.'"
-        );
-    }
-
-    #[test]
-    fn normalizes_archive_entry_depth_limit() {
-        // The limit itself is pinned by `path::classification_corpus_is_stable`; this checks that
-        // the archive reports a depth failure as invalid metadata naming the entry kind.
-        let excessive_depth_path = format!(
-            "repo-root/{}/file.txt",
-            vec!["d"; MAX_PATH_DEPTH + 1].join("/")
-        );
-        let err = normalize(excessive_depth_path.as_bytes())
-            .expect_err("one level past the limit must be rejected");
-        assert!(
-            err.to_string()
-                .contains("Tar entry path exceeds maximum directory depth"),
-            "unexpected message: {err}"
-        );
     }
 
     mod properties {
@@ -710,19 +423,13 @@ mod tests {
                     Ok(Some(Candidate::Valid(path, ()))) => {
                         let expected: Vec<&str> = kept
                             .iter()
-                            .map(|seg| std::str::from_utf8(seg).expect("valid candidates are UTF-8"))
+                            .map(|seg| str::from_utf8(seg).expect("valid candidates are UTF-8"))
                             .collect();
                         prop_assert_eq!(&*path, expected.join("/"));
                         prop_assert!(!path.is_empty());
                         prop_assert!(path.split('/').all(|seg| !seg.is_empty() && seg != "."));
                     }
-                    Ok(Some(Candidate::Unstorable(path))) => {
-                        let budget_dir = budget_dir_from_bytes(path.as_bytes());
-                        prop_assert!(budget_dir.ends_with('/'));
-                        prop_assert!(budget_dir.len() <= MAX_PATH_BYTES);
-                        prop_assert!(!budget_dir.contains("//") && !budget_dir.starts_with('/'));
-                        prop_assert_eq!(path.into_identity(), kept.join(&b'/'));
-                    }
+                    Ok(Some(Candidate::Unstorable)) => {}
                     Ok(None) => {}
                     Err(_) => {
                         prop_assert!(false, "{} segments cannot exceed MAX_PATH_DEPTH", kept.len());
