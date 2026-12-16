@@ -523,7 +523,7 @@ mod tests {
         fs::write(&gitignore, "secret.txt\n")?;
         fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
 
-        let res = read_rules(&root);
+        let res = read_rules(&root, MAX_FILE_SIZE);
         let _ = fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0644));
 
         let err = res.unwrap_err();

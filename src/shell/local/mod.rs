@@ -254,6 +254,7 @@ mod tests {
     use crate::core::config::{DigestFormat, OutputTarget, RunConfig};
     use crate::core::path::{AdmittedDir, classify_leaf};
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
     use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
