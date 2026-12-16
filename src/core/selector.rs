@@ -316,7 +316,7 @@ impl Selector {
         })
     }
 
-    fn record_seen(&mut self, path_ref: PathRef, path: &str) {
+    fn record_seen(mut self, path_ref: PathRef, path: &str) -> Self {
         let hash = self.hasher.hash_one(path);
         match self.seen_index.entry(hash) {
             std::collections::hash_map::Entry::Vacant(slot) => {
@@ -331,6 +331,7 @@ impl Selector {
             },
         }
         self.seen_count += 1;
+        self
     }
 
     fn check_candidate_limit(&self, path: &NormalizedPath) -> Result<(), DomainError> {
@@ -436,7 +437,7 @@ impl PendingFile {
         {
             let offset = selector.path_arena.len();
             selector = selector.push_file(&path, content)?;
-            selector.record_seen(
+            selector = selector.record_seen(
                 PathRef {
                     kind: ArenaKind::Included,
                     offset,
@@ -447,7 +448,7 @@ impl PendingFile {
         } else {
             let offset = selector.skipped_path_arena.len();
             selector.skipped_path_arena.push_str(&path);
-            selector.record_seen(
+            selector = selector.record_seen(
                 PathRef {
                     kind: ArenaKind::Skipped,
                     offset,

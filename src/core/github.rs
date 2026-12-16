@@ -36,6 +36,16 @@ pub(crate) fn repository_url(owner: &GithubOwner, repo: &GithubName) -> String {
     format!("https://github.com/{owner}/{repo}")
 }
 
+fn push_percent_encoded(url: &mut String, segment: &str) {
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            url.push(b as char);
+        } else {
+            let _ = write!(url, "%{b:02X}");
+        }
+    }
+}
+
 /// Constructs the tarball download URL under `base` for the given repository and optional Git reference.
 #[must_use]
 pub(crate) fn tarball_url(
@@ -44,17 +54,15 @@ pub(crate) fn tarball_url(
     repo: &GithubName,
     reference: Option<&str>,
 ) -> String {
-    let mut url = format!("{base}/repos/{owner}/{repo}/tarball");
+    let mut url = format!("{base}/repos/");
+    push_percent_encoded(&mut url, owner);
+    url.push('/');
+    push_percent_encoded(&mut url, repo);
+    url.push_str("/tarball");
 
     if let Some(reference) = reference {
         url.push('/');
-        for b in reference.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-                url.push(b as char);
-            } else {
-                let _ = write!(url, "%{b:02X}");
-            }
-        }
+        push_percent_encoded(&mut url, reference);
     }
     url
 }
@@ -373,6 +381,24 @@ mod tests {
         assert_eq!(
             tarball_url(GITHUB_API_BASE_URL, &o, &r, Some("\u{e9}")),
             format!("{PREFIX}%C3%A9")
+        );
+        assert_eq!(
+            tarball_url(
+                GITHUB_API_BASE_URL,
+                &owner("caf\u{e9}"),
+                &name("repo"),
+                None
+            ),
+            "https://api.github.com/repos/caf%C3%A9/repo/tarball"
+        );
+        assert_eq!(
+            tarball_url(
+                GITHUB_API_BASE_URL,
+                &owner("a<b>"),
+                &name("r{c}"),
+                Some("v1")
+            ),
+            "https://api.github.com/repos/a%3Cb%3E/r%7Bc%7D/tarball/v1"
         );
     }
 
