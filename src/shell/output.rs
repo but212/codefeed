@@ -211,7 +211,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     {
         let synced = fs::File::open(parent).and_then(|dir| dir.sync_all());
         if let Some(warning) = sync_warning(parent, synced) {
-            crate::shell::write_stderr_line(&warning);
+            crate::shell::io::write_stderr_line(&warning);
         }
     }
 
