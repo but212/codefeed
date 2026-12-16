@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 
 use crate::core::error::ErrorDetail;
 use crate::core::github::{
-    AttemptState, Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, Transition,
-    api_error, format_bearer_token, is_github_api_url, retry_warning_http, retry_warning_transport,
+    Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, api_error, format_bearer_token,
+    is_github_api_url, next_retry_delay, retry_warning,
 };
 use crate::core::policy::{
     ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
@@ -44,7 +44,7 @@ fn build_agent() -> Agent {
 pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
     let auth_header = resolve_token_with(|k| env::var(k).ok());
-    let mut attempt_state = AttemptState::new();
+    let mut attempt_count = 0usize;
     let policy = RequestPolicy::new(url, auth_header.as_ref());
     loop {
         let attempt = match policy.apply(agent.get(url)).call() {
@@ -54,13 +54,12 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
             result => Attempt::from_result(result),
         };
 
-        match attempt_state.step(&attempt.outcome()) {
-            Transition::Retry { next, delay } => {
-                attempt_state = next;
-                attempt.warn(next.retry_count(), url, delay);
-                thread::sleep(delay);
-            }
-            Transition::Fail => return Err(attempt.into_error(policy.auth())),
+        if let Some(delay) = next_retry_delay(attempt_count, &attempt.outcome()) {
+            attempt_count += 1;
+            attempt.warn(attempt_count, url, delay);
+            thread::sleep(delay);
+        } else {
+            return Err(attempt.into_error(policy.auth()));
         }
     }
 }
@@ -138,11 +137,14 @@ impl Attempt {
 
     fn warn(&self, count: usize, url: &str, delay: Duration) {
         let message = match self {
-            Self::Status { response, .. } => {
-                retry_warning_http(response.status().as_u16(), count, url, delay)
-            }
+            Self::Status { response, .. } => retry_warning(
+                format_args!("HTTP status {}", response.status().as_u16()),
+                count,
+                url,
+                delay,
+            ),
             Self::Transport(error) => {
-                retry_warning_transport(&error.to_string(), count, url, delay)
+                retry_warning(format_args!("transport error: {error}"), count, url, delay)
             }
         };
         write_stderr_line(&message);

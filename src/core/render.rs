@@ -1,11 +1,12 @@
 //! Digest rendering (text and XML), token estimation, and output size cap enforcement.
 
+use std::io::{self, Write as _};
 use std::ops::Range;
 
-use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE};
+use crate::core::error::DomainError;
+use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_OUTPUT_SIZE};
 use crate::core::selector::{CollectionResult, SortedFiles};
-use crate::core::source::{DigestFormat, IngestReport, OutputTarget};
+use crate::core::source::DigestFormat;
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -17,7 +18,7 @@ pub(crate) struct RenderedDigest {
 
 /// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
 #[must_use]
-fn estimate_tokens_from_bytes(bytes: &[u8]) -> usize {
+fn estimate_tokens(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
@@ -39,16 +40,11 @@ fn estimate_tokens_from_bytes(bytes: &[u8]) -> usize {
     total.max(1)
 }
 
-/// Error returned when rendered content exceeds the buffer's limit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OutputLimitExceeded;
-
 /// In-memory buffer with value-passing operations, bounded by `limit`.
 ///
-/// `bytes.len() <= limit` holds because `push_bytes` is the only growth path. Outside `cfg(test)`,
-/// [`BoundedBuffer::with_capacity`] is the sole constructor and fixes `limit` to [`MAX_OUTPUT_SIZE`](crate::core::policy::MAX_OUTPUT_SIZE).
+/// `bytes.len() <= limit` holds because `push_bytes` and `io::Write::write` are the only growth paths.
+/// Outside `cfg(test)`, [`BoundedBuffer::with_capacity`] uses [`MAX_OUTPUT_SIZE`].
 #[derive(Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
 #[must_use]
 struct BoundedBuffer {
     bytes: Vec<u8>,
@@ -63,45 +59,36 @@ impl BoundedBuffer {
         }
     }
 
-    fn push_bytes(mut self, slice: &[u8]) -> Result<Self, OutputLimitExceeded> {
-        let new_len = self.bytes.len() + slice.len();
-        if new_len as u64 > self.limit {
-            return Err(OutputLimitExceeded);
-        }
-        self.bytes.extend_from_slice(slice);
-        Ok(self)
+    fn push_bytes(mut self, slice: &[u8]) -> Option<Self> {
+        self.write_all(slice).ok()?;
+        Some(self)
     }
 
-    fn push_str(self, s: &str) -> Result<Self, OutputLimitExceeded> {
+    fn push_str(self, s: &str) -> Option<Self> {
         self.push_bytes(s.as_bytes())
     }
 
-    fn push_usize(self, mut value: usize) -> Result<Self, OutputLimitExceeded> {
-        let mut buf = [0u8; 20];
-        let mut idx = buf.len();
-        loop {
-            idx -= 1;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "value % 10 is bounded to 0..10"
-            )]
-            {
-                buf[idx] = b'0' + (value % 10) as u8;
-            }
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        self.push_bytes(&buf[idx..])
-    }
-
     fn finish(self) -> RenderedDigest {
-        let estimated_tokens = estimate_tokens_from_bytes(&self.bytes);
+        let estimated_tokens = estimate_tokens(&self.bytes);
         RenderedDigest {
             bytes: self.bytes,
             estimated_tokens,
         }
+    }
+}
+
+impl io::Write for BoundedBuffer {
+    fn write(&mut self, slice: &[u8]) -> io::Result<usize> {
+        let new_len = self.bytes.len() + slice.len();
+        if new_len as u64 > self.limit {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        self.bytes.extend_from_slice(slice);
+        Ok(slice.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -110,7 +97,7 @@ impl CollectionResult {
     ///
     /// # Output Size Invariant
     ///
-    /// 1. `FileStorage::push` checks raw arena bytes against `MAX_OUTPUT_SIZE` early.
+    /// 1. `Selector::push_file` checks raw arena bytes against `MAX_OUTPUT_SIZE` early.
     /// 2. [`BoundedBuffer`] enforces `MAX_OUTPUT_SIZE` during rendering.
     ///
     /// Soundness requires `rendered_bytes >= raw_bytes` (`files.total_bytes()`): text adds framing/headers/tree,
@@ -124,15 +111,12 @@ impl CollectionResult {
             DigestFormat::Text => self.files.len() * 128 + 4096,
             DigestFormat::Xml => self.files.total_bytes() / 16 + self.files.len() * 64 + 4096,
         };
-        let capacity = self
-            .files
-            .total_bytes()
-            .saturating_add(extra)
-            .min(MAX_OUTPUT_SIZE_USIZE);
+        let max_cap = usize::try_from(MAX_OUTPUT_SIZE).unwrap_or(usize::MAX);
+        let capacity = self.files.total_bytes().saturating_add(extra).min(max_cap);
         let buf = BoundedBuffer::with_capacity(capacity);
         match render_digest(buf, self, format) {
-            Ok(buf) => Ok(buf.finish()),
-            Err(OutputLimitExceeded) => Err(self.files.output_too_large_error()),
+            Some(buf) => Ok(buf.finish()),
+            None => Err(self.files.output_too_large_error()),
         }
     }
 }
@@ -162,7 +146,7 @@ fn render_digest(
     mut buf: BoundedBuffer,
     collection: &CollectionResult,
     format: DigestFormat,
-) -> Result<BoundedBuffer, OutputLimitExceeded> {
+) -> Option<BoundedBuffer> {
     match format {
         DigestFormat::Text => {
             buf = buf.push_str(REPOSITORY_PREFIX)?;
@@ -174,9 +158,9 @@ fn render_digest(
                 buf = buf.push_str(NEWLINE)?;
             }
             buf = buf.push_str(FILES_PREFIX)?;
-            buf = buf.push_usize(collection.files.len())?;
+            write!(buf, "{}", collection.files.len()).ok()?;
             buf = buf.push_str(SKIPPED_PREFIX)?;
-            buf = buf.push_usize(collection.skipped)?;
+            write!(buf, "{}", collection.skipped).ok()?;
             buf = buf.push_str(METADATA_SUFFIX)?;
             buf = buf.push_str(DIRECTORY_HEADER)?;
             buf = render_tree(buf, &collection.files, &HEADER_ESCAPE)?;
@@ -195,7 +179,7 @@ fn render_digest(
                     buf = buf.push_bytes(tail)?;
                 }
             }
-            Ok(buf)
+            Some(buf)
         }
         DigestFormat::Xml => {
             buf = buf.push_str(XML_REPO_START)?;
@@ -347,7 +331,7 @@ fn write_escaped(
     mut buf: BoundedBuffer,
     value: &str,
     lut: &[Escape; 256],
-) -> Result<BoundedBuffer, OutputLimitExceeded> {
+) -> Option<BoundedBuffer> {
     let bytes = value.as_bytes();
     let mut last = 0;
     let mut i = 0;
@@ -389,7 +373,7 @@ fn render_tree(
     buf: BoundedBuffer,
     files: &SortedFiles,
     lut: &[Escape; 256],
-) -> Result<BoundedBuffer, OutputLimitExceeded> {
+) -> Option<BoundedBuffer> {
     render_level(buf, files, 0..files.len(), 0, String::new(), lut).map(|(buf, _)| buf)
 }
 
@@ -400,7 +384,7 @@ fn render_level(
     offset: usize,
     mut prefix: String,
     lut: &[Escape; 256],
-) -> Result<(BoundedBuffer, String), OutputLimitExceeded> {
+) -> Option<(BoundedBuffer, String)> {
     let mut i = range.start;
     while i < range.end {
         let first_path = files.path_at(i);
@@ -433,7 +417,7 @@ fn render_level(
         }
     }
 
-    Ok((buf, prefix))
+    Some((buf, prefix))
 }
 
 /// Returns the path component at `offset` and whether `/` follows it.
@@ -453,27 +437,12 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
         .map_or((remainder, false), |(name, _)| (name, true))
 }
 
-/// One-line summary of a finished run, naming where the digest went.
-#[must_use]
-pub(crate) fn completion_message(report: &IngestReport) -> String {
-    let included = report.included_files;
-    let skipped = report.skipped_files;
-    let tokens = report.estimated_tokens;
-    let destination = match &report.output {
-        OutputTarget::File(path) => ErrorDetail::new(path.to_string_lossy()).into_inner(),
-        OutputTarget::Stdout => "to stdout".to_string(),
-    };
-    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::path::PathBuf;
-
     use crate::core::normalized_path;
-    use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    use crate::core::policy::{ASCII_BYTES_PER_TOKEN, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE_USIZE};
     use crate::core::selector::{FileRecord, Selector};
 
     fn collection_from(
@@ -491,44 +460,6 @@ mod tests {
         let mut collection = selector.finish(label.to_string(), revision.map(str::to_string))?;
         collection.skipped = skipped;
         Ok(collection)
-    }
-
-    #[test]
-    fn completion_message_names_destination() {
-        // The summary line is a README contract. The destination is echoed to the terminal,
-        // so control characters in it must not reach the output.
-        let cases = [
-            (
-                OutputTarget::File(PathBuf::from("digest.txt")),
-                10,
-                2,
-                1500,
-                "Wrote digest.txt (10 files, 2 skipped, ~1500 tokens)",
-            ),
-            (
-                OutputTarget::Stdout,
-                5,
-                0,
-                300,
-                "Wrote to stdout (5 files, 0 skipped, ~300 tokens)",
-            ),
-            (
-                OutputTarget::File(PathBuf::from("a\x1b[2J\nb.txt")),
-                1,
-                0,
-                1,
-                "Wrote a\u{FFFD}[2J b.txt (1 files, 0 skipped, ~1 tokens)",
-            ),
-        ];
-        for (output, included_files, skipped_files, estimated_tokens, expected) in cases {
-            let report = IngestReport {
-                output,
-                included_files,
-                skipped_files,
-                estimated_tokens,
-            };
-            assert_eq!(completion_message(&report), expected);
-        }
     }
 
     #[test]
@@ -573,11 +504,7 @@ mod tests {
                 collection.files.total_bytes()
             );
             for limit in 0..full.len() as u64 {
-                assert_eq!(
-                    render_at(limit).err(),
-                    Some(OutputLimitExceeded),
-                    "{format:?} limit {limit}"
-                );
+                assert!(render_at(limit).is_none(), "{format:?} limit {limit}");
             }
             let exact = render_at(full.len() as u64).expect("exact limit succeeds");
             assert_eq!(exact.finish().bytes, full, "{format:?}");
@@ -716,16 +643,16 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 
     #[test]
     fn estimate_tokens_matches_reference_definition() {
-        assert_eq!(estimate_tokens_from_bytes(b""), 0);
-        assert_eq!(estimate_tokens_from_bytes(b"a"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abc"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abcd"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abcde"), 1);
-        assert_eq!(estimate_tokens_from_bytes(b"abcdefgh"), 2);
+        assert_eq!(estimate_tokens(b""), 0);
+        assert_eq!(estimate_tokens(b"a"), 1);
+        assert_eq!(estimate_tokens(b"abc"), 1);
+        assert_eq!(estimate_tokens(b"abcd"), 1);
+        assert_eq!(estimate_tokens(b"abcde"), 1);
+        assert_eq!(estimate_tokens(b"abcdefgh"), 2);
         // Korean text "안녕하세요" (5 characters, 15 UTF-8 bytes) -> 5 tokens
-        assert_eq!(estimate_tokens_from_bytes("안녕하세요".as_bytes()), 5);
+        assert_eq!(estimate_tokens("안녕하세요".as_bytes()), 5);
         // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
-        assert_eq!(estimate_tokens_from_bytes("Hello 안녕하세요".as_bytes()), 6);
+        assert_eq!(estimate_tokens("Hello 안녕하세요".as_bytes()), 6);
 
         // Independent reference oracle across byte distributions and lengths.
         fn reference(bytes: &[u8]) -> usize {
@@ -739,17 +666,13 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 
         for len in [1usize, 2, 3, 5, 64, 255, 4096, 4097] {
             let cycled: Vec<u8> = (0..=255u8).cycle().take(len).collect();
-            assert_eq!(
-                estimate_tokens_from_bytes(&cycled),
-                reference(&cycled),
-                "len {len}"
-            );
+            assert_eq!(estimate_tokens(&cycled), reference(&cycled), "len {len}");
         }
         for value in 0..=255u8 {
             for len in [1, 2, 3, 64, 4097] {
                 let uniform = vec![value; len];
                 assert_eq!(
-                    estimate_tokens_from_bytes(&uniform),
+                    estimate_tokens(&uniform),
                     reference(&uniform),
                     "byte {value:#04x}, len {len}"
                 );
@@ -936,10 +859,10 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         revision: Option<&str>,
         files: &[FileRecord<'_>],
         skipped: usize,
-    ) -> Result<String, OutputLimitExceeded> {
+    ) -> Option<String> {
         let collection = collection_from(label, revision, files, skipped).expect("valid fixture");
         let buf = render_digest(BoundedBuffer::with_capacity(0), &collection, format)?;
-        Ok(String::from_utf8(buf.finish().bytes).unwrap())
+        Some(String::from_utf8(buf.finish().bytes).unwrap())
     }
 
     #[test]
@@ -966,10 +889,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         )
         .unwrap();
         let digest = buf.finish();
-        assert_eq!(
-            digest.estimated_tokens,
-            estimate_tokens_from_bytes(&digest.bytes)
-        );
+        assert_eq!(digest.estimated_tokens, estimate_tokens(&digest.bytes));
         let streamed_str = std::str::from_utf8(&digest.bytes).unwrap();
 
         let expected_text = "\

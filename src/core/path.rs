@@ -57,28 +57,9 @@ pub(crate) enum Candidate<B = ()> {
     /// Normalized relative UTF-8 path within `MAX_PATH_BYTES`.
     Valid(NormalizedPath, B),
     /// Path that is not hidden but cannot be stored, because it is non-UTF-8 or longer than
-    /// `MAX_PATH_BYTES`. It is counted against the candidate budget as skipped.
-    Unstorable(UnstorablePath),
-}
-
-/// Unstorable candidate carrying its complete normalized raw-byte identity.
-///
-/// Only classification constructs it, preserving non-UTF-8 and overlong paths without lossy collisions.
-/// Its accounting prefix for candidate budgeting is derived from the first segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct UnstorablePath(Vec<u8>);
-
-impl UnstorablePath {
-    /// Borrows the complete normalized raw-byte identity.
-    #[must_use]
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    #[must_use]
-    pub(crate) fn into_identity(self) -> Vec<u8> {
-        self.0
-    }
+    /// `MAX_PATH_BYTES`. Carries its complete normalized raw-byte identity and is counted against
+    /// the candidate budget as skipped.
+    Unstorable(Vec<u8>),
 }
 
 /// Normalizes a raw tar entry path (strips root prefix, collapses slashes/`.`s) and classifies it.
@@ -129,7 +110,7 @@ pub(crate) fn normalize_tar_entry_path(
 /// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
 ///
 /// Check order per segment: hidden, user exclusion, depth (`MAX_PATH_DEPTH`), then noise/sensitive
-/// on the leaf. Produces a [`NormalizedPath`] or an [`UnstorablePath`].
+/// on the leaf. Produces a [`NormalizedPath`] or a raw-byte unstorable identity.
 fn classify_path_segments(
     rel: &[u8],
     exclude: &ExcludePatterns,
@@ -196,9 +177,9 @@ impl DirPrefix {
         Self::Unstorable(bytes)
     }
 
-    /// Converts the prefix into an [`UnstorablePath`] terminated by `name`.
+    /// Converts the prefix into a raw-byte unstorable identity terminated by `name`.
     #[must_use]
-    fn to_unstorable(&self, name: &[u8]) -> UnstorablePath {
+    fn to_unstorable(&self, name: &[u8]) -> Vec<u8> {
         let prefix = match self {
             Self::Utf8(prefix) => prefix.as_bytes(),
             Self::Unstorable(bytes) => bytes.as_slice(),
@@ -206,7 +187,7 @@ impl DirPrefix {
         let mut identity = Vec::with_capacity(prefix.len() + name.len());
         identity.extend_from_slice(prefix);
         identity.extend_from_slice(name);
-        UnstorablePath(identity)
+        identity
     }
 }
 
@@ -291,6 +272,7 @@ pub(crate) fn classify_leaf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::policy::MAX_PATH_DEPTH;
 
     #[test]
     fn leaf_and_long_paths_handle_exclusions_and_max_path_bytes() {
@@ -330,10 +312,10 @@ mod tests {
                 panic!("prefix {prefix:?}: one byte over the limit should be unstorable");
             };
             let expected_budget = if prefix.is_empty() { "./" } else { prefix };
-            assert_eq!(budget_dir_from_bytes(over.as_bytes()), expected_budget);
+            assert_eq!(budget_dir_from_bytes(&over), expected_budget);
             let expected_identity =
                 format!("{prefix}{}", "f".repeat(MAX_PATH_BYTES + 1 - prefix.len()));
-            assert_eq!(over.into_identity(), expected_identity.into_bytes());
+            assert_eq!(over, expected_identity.into_bytes());
         }
     }
 
@@ -354,9 +336,7 @@ mod tests {
             Ok(Some(Candidate::Valid(NormalizedPath(p.into()), ())))
         };
         let nonutf8 = |identity: &[u8]| -> Result<Option<Candidate>, ()> {
-            Ok(Some(Candidate::Unstorable(UnstorablePath(
-                identity.to_vec(),
-            ))))
+            Ok(Some(Candidate::Unstorable(identity.to_vec())))
         };
         let ignored = || -> Result<Option<Candidate>, ()> { Ok(None) };
         let depth_err = || -> Result<Option<Candidate>, ()> { Err(()) };
@@ -535,7 +515,7 @@ mod tests {
             (b"repo-root/Cargo.lock", None),
             (
                 b"repo-root/\xff\xfe",
-                Some(Candidate::Unstorable(UnstorablePath(b"\xff\xfe".to_vec()))),
+                Some(Candidate::Unstorable(b"\xff\xfe".to_vec())),
             ),
         ];
         let default_exclude = ExcludePatterns::default();
@@ -630,11 +610,12 @@ mod tests {
                         prop_assert!(path.split('/').all(|seg| !seg.is_empty() && seg != "."));
                     }
                     Ok(Some(Candidate::Unstorable(path))) => {
-                        let budget_dir = budget_dir_from_bytes(path.as_bytes());
+                        let budget_dir =
+                            budget_dir_from_bytes(&path);
                         prop_assert!(budget_dir.ends_with('/'));
                         prop_assert!(budget_dir.len() <= MAX_PATH_BYTES);
                         prop_assert!(!budget_dir.contains("//") && !budget_dir.starts_with('/'));
-                        prop_assert_eq!(path.into_identity(), kept.join(&b'/'));
+                        prop_assert_eq!(path, kept.join(&b'/'));
                     }
                     Ok(None) => {}
                     Err(_) => {

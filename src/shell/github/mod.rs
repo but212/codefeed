@@ -6,10 +6,9 @@ mod archive;
 pub(in crate::shell) mod archive;
 mod client;
 
-use crate::core::github::{repository_url, tarball_url};
+use crate::core::github::{GithubName, GithubOwner, repository_url, tarball_url};
 use crate::core::policy::ExcludePatterns;
 use crate::core::selector::CollectionResult;
-use crate::core::source::{GithubName, GithubOwner};
 use crate::shell::IngestError;
 
 /// Collects files from a remote GitHub repository via streaming tarball download.

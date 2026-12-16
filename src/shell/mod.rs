@@ -4,7 +4,7 @@ use std::fmt::{Display, Formatter};
 use std::io::{self, Write as _};
 use std::path::Path;
 
-use crate::core::error::{DomainError, ErrorDetail};
+use crate::core::error::{DomainError, ErrorDetail, sanitize_single_line};
 use crate::core::github::{GITHUB_API_BASE_URL, GithubApiError};
 use crate::core::source::{IngestReport, RunConfig, Source};
 
@@ -51,7 +51,7 @@ impl From<DomainError> for IngestError {
 
 /// Creates an [`IngestError::Io`] with message sanitized of control characters.
 fn sanitized_io_error(kind: io::ErrorKind, message: String) -> IngestError {
-    IngestError::Io(io::Error::new(kind, ErrorDetail::new(message).into_inner()))
+    IngestError::Io(io::Error::new(kind, sanitize_single_line(message)))
 }
 
 /// I/O failure on `path`. Keeps the error kind and names the path, which a bare `io::Error` drops.
@@ -121,8 +121,8 @@ mod tests {
 
     use tar::EntryType;
 
-    use crate::core::github::{Auth, api_error};
-    use crate::core::source::{DigestFormat, GitRef, OutputTarget};
+    use crate::core::github::{Auth, GitRef, api_error};
+    use crate::core::source::{DigestFormat, OutputTarget};
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
 
     #[test]

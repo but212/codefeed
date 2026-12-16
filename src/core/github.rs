@@ -3,17 +3,244 @@
 
 use std::fmt::{Display, Formatter, Result, Write as _};
 use std::num::IntErrorKind;
+use std::ops::Deref;
+use std::path::Path;
 use std::str;
 use std::time::{Duration, UNIX_EPOCH};
 
 use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
-use crate::core::error::ErrorDetail;
+use crate::core::error::{DomainError, sanitize_single_line};
 use crate::core::policy::{
-    MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS, TOKEN_ENV_VARS,
+    GITHUB_MANAGED_SHORTCODE_LEN, GITHUB_NAME_MAX_LEN, GITHUB_OWNER_MAX_LEN, MAX_ATTEMPTS,
+    RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS, TOKEN_ENV_VARS,
 };
-use crate::core::source::{GithubName, GithubOwner};
+
+macro_rules! impl_str_newtype {
+    ($($ty:ident),+ $(,)?) => {
+        $(
+            impl Deref for $ty {
+                type Target = str;
+
+                fn deref(&self) -> &Self::Target {
+                    &self.0
+                }
+            }
+
+            impl Display for $ty {
+                fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+                    f.write_str(&self.0)
+                }
+            }
+        )+
+    };
+}
+
+const GIT_URL_SUFFIX: &str = ".git";
+
+/// Validated GitHub repository name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GithubName(String);
+
+impl GithubName {
+    /// Creates a validated GitHub repository name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`, ends with
+    /// `.git`, exceeds the repository name length limit, or contains characters other than
+    /// ASCII alphanumerics, `-`, `.`, and `_`.
+    pub fn new(value: impl Into<String>) -> std::result::Result<Self, DomainError> {
+        let string = value.into();
+        let valid = !matches!(string.as_str(), "" | "." | "..")
+            && !string.ends_with(GIT_URL_SUFFIX)
+            && string.len() <= GITHUB_NAME_MAX_LEN
+            && string
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+        if !valid {
+            return Err(DomainError::invalid_source(
+                "invalid GitHub repository name",
+            ));
+        }
+        Ok(Self(string))
+    }
+}
+
+/// Validated GitHub user or organization name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GithubOwner(String);
+
+impl GithubOwner {
+    /// Creates a validated GitHub owner name.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use codefeed::GithubOwner;
+    ///
+    /// assert_eq!(&*GithubOwner::new("rust-lang")?, "rust-lang");
+    /// assert_eq!(&*GithubOwner::new("mona-cat_octo")?, "mona-cat_octo");
+    /// assert!(GithubOwner::new("mona-cat_").is_err());
+    /// # Ok::<(), codefeed::DomainError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` exceeds the owner name length limit
+    /// or does not contain a nonempty name made of ASCII alphanumerics and hyphens.
+    /// A managed username cannot contain leading, trailing, or consecutive hyphens in its base
+    /// name and must end with `_` followed by an ASCII alphanumeric enterprise shortcode of valid length.
+    /// The suffix counts toward the owner length limit.
+    pub fn new(value: impl Into<String>) -> std::result::Result<Self, DomainError> {
+        let name = value.into();
+        if name.len() <= GITHUB_OWNER_MAX_LEN {
+            let (username, shortcode) = name
+                .split_once('_')
+                .map_or((name.as_str(), None), |(user, code)| (user, Some(code)));
+            if !username.is_empty()
+                && username
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && shortcode.is_none_or(|code| {
+                    !username.starts_with('-')
+                        && !username.ends_with('-')
+                        && !username.contains("--")
+                        && GITHUB_MANAGED_SHORTCODE_LEN.contains(&code.len())
+                        && code.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+            {
+                return Ok(Self(name));
+            }
+        }
+        Err(DomainError::invalid_source("invalid GitHub owner name"))
+    }
+}
+
+/// Validated non-empty Git revision reference (branch, tag, or commit SHA).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitRef(String);
+
+impl GitRef {
+    /// Creates a new `GitRef`, rejecting empty, whitespace-only, `.`, and `..` strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, only whitespace, `.`, or `..`.
+    pub fn new(value: impl Into<String>) -> std::result::Result<Self, DomainError> {
+        let value = value.into();
+        let trimmed = value.trim_ascii();
+        if trimmed.is_empty() {
+            return Err(DomainError::invalid_source("--ref cannot be empty"));
+        }
+        if trimmed == "." || trimmed == ".." {
+            return Err(DomainError::invalid_source("--ref cannot be '.' or '..'"));
+        }
+        if trimmed.len() == value.len() {
+            Ok(Self(value))
+        } else {
+            Ok(Self(trimmed.to_owned()))
+        }
+    }
+}
+
+impl_str_newtype!(GithubName, GithubOwner, GitRef);
+
+/// Classifies and parses a remote URL into a validated GitHub `(owner, repo)` pair.
+///
+/// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
+/// `git@` nor a URL scheme followed by `://`. A leading `://` is a malformed URL,
+/// not a local path.
+pub(crate) fn parse_github_url(
+    value: &str,
+) -> std::result::Result<Option<(GithubOwner, GithubName)>, DomainError> {
+    if value
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
+    {
+        return Err(DomainError::unsupported_source(
+            "only local paths and public HTTPS GitHub URLs are supported",
+        ));
+    }
+    // A drive-absolute Windows path can begin with a letter followed by `://`.
+    if cfg!(windows) && Path::new(value).is_absolute() {
+        return Ok(None);
+    }
+    let Some((scheme, remainder)) = value.split_once("://") else {
+        return Ok(None);
+    };
+    let Some((first, rest)) = scheme.as_bytes().split_first() else {
+        return Err(DomainError::invalid_source(
+            "repository URL is missing a scheme",
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        if !first.is_ascii_alphabetic()
+            || !rest
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Ok(None);
+        }
+        let message = if scheme.eq_ignore_ascii_case("ssh") {
+            "only local paths and public HTTPS GitHub URLs are supported"
+        } else {
+            "only https://github.com/<owner>/<repo> is supported"
+        };
+        return Err(DomainError::unsupported_source(message));
+    }
+
+    let (authority, rest) = match remainder.find(['/', '?', '#']) {
+        Some(idx) => (&remainder[..idx], &remainder[idx..]),
+        None => (remainder, ""),
+    };
+    // Never echo a malformed URL: a misplaced delimiter can hide credentials from this check.
+    if authority.is_empty() {
+        return Err(DomainError::invalid_source(
+            "repository URL is missing a host",
+        ));
+    }
+    if authority.contains('@') {
+        return Err(DomainError::invalid_source(
+            "repository URLs cannot contain credentials",
+        ));
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) => {
+            if port != "443" {
+                return Err(DomainError::invalid_source(
+                    "repository URL port must be 443",
+                ));
+            }
+            host
+        }
+        None => authority,
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        return Err(DomainError::unsupported_source(
+            "only https://github.com/<owner>/<repo> is supported",
+        ));
+    }
+    if rest.contains(['?', '#']) {
+        return Err(DomainError::invalid_source(
+            "repository URLs cannot contain a query or fragment",
+        ));
+    }
+
+    let mut parts = rest.split('/').filter(|part| !part.is_empty());
+    let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(DomainError::invalid_source(
+            "expected https://github.com/<owner>/<repo>",
+        ));
+    };
+
+    let repo = repo_segment
+        .strip_suffix(GIT_URL_SUFFIX)
+        .unwrap_or(repo_segment);
+    Ok(Some((GithubOwner::new(owner)?, GithubName::new(repo)?)))
+}
 
 pub(crate) const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub(crate) const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -129,7 +356,7 @@ pub(crate) fn api_error(
     retry_after: Option<Duration>,
     auth: Auth,
 ) -> GithubApiError {
-    let detail = ErrorDetail::new(String::from_utf8_lossy(body));
+    let detail = sanitize_single_line(String::from_utf8_lossy(body));
     let mut message = format!("HTTP {status}: {detail}");
     if let Some(d) = retry_after {
         let _ = write!(message, " (retry available in {}s)", d.as_secs());
@@ -149,30 +376,17 @@ pub(crate) fn api_error(
     }
 }
 
-/// Warning printed before retrying a transient GitHub HTTP failure.
+/// Warning printed before retrying a transient GitHub failure.
 #[must_use]
-pub(crate) fn retry_warning_http(
-    status: u16,
+pub(crate) fn retry_warning(
+    reason: impl Display,
     attempt: usize,
     url: &str,
     delay: Duration,
 ) -> String {
+    let reason = sanitize_single_line(reason.to_string());
     format!(
-        "warning: GitHub HTTP status {status} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
-    )
-}
-
-/// Warning printed before retrying a transient GitHub transport failure.
-#[must_use]
-pub(crate) fn retry_warning_transport(
-    error_text: &str,
-    attempt: usize,
-    url: &str,
-    delay: Duration,
-) -> String {
-    let err = ErrorDetail::new(error_text);
-    format!(
-        "warning: GitHub transport error: {err} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+        "warning: GitHub {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
     )
 }
 
@@ -182,7 +396,7 @@ const fn is_retryable_http_status(status_code: u16, is_rate_limit: bool) -> bool
     matches!(status_code, 429 | 500..=599) || (status_code == 403 && is_rate_limit)
 }
 
-/// Calculates bounded exponential backoff duration for the given attempt.
+/// Calculates bounded exponential backoff duration for `attempt`.
 #[must_use]
 const fn retry_delay(attempt: usize) -> Duration {
     let shift = if attempt < 16 { attempt as u32 } else { 16 };
@@ -281,12 +495,6 @@ impl RateLimitHeaders {
             Self::NotLimited => None,
         }
     }
-
-    /// Rate-limited when `Retry-After` is present or quota is exhausted.
-    #[must_use]
-    const fn is_rate_limited(self) -> bool {
-        !matches!(self, Self::NotLimited)
-    }
 }
 
 /// Action outcome from a network / HTTP attempt.
@@ -301,54 +509,23 @@ pub(crate) enum RequestOutcome {
     },
 }
 
-/// Transition outcome from an HTTP attempt state transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Transition {
-    Retry { next: AttemptState, delay: Duration },
-    Fail,
-}
-
-/// Finite state machine managing HTTP attempt state and retry transitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AttemptState {
-    attempt: usize,
-}
-
-impl AttemptState {
-    pub(crate) const fn new() -> Self {
-        Self { attempt: 0 }
+/// Returns the backoff delay if `outcome` at zero-based `attempt` should be retried, or `None` to fail.
+#[must_use]
+pub(crate) const fn next_retry_delay(attempt: usize, outcome: &RequestOutcome) -> Option<Duration> {
+    let (retryable, server_delay) = match outcome {
+        RequestOutcome::HttpStatus { status, rate_limit } => (
+            is_retryable_http_status(*status, !matches!(rate_limit, RateLimitHeaders::NotLimited)),
+            rate_limit.retry_after(),
+        ),
+        RequestOutcome::TransportError { retryable } => (*retryable, None),
+    };
+    if attempt >= MAX_ATTEMPTS - 1 || !retryable {
+        return None;
     }
-
-    /// Number of retries scheduled so far, used in the retry warning.
-    #[must_use]
-    pub(crate) const fn retry_count(self) -> usize {
-        self.attempt
-    }
-
-    /// Advances state only when another attempt is scheduled.
-    #[must_use]
-    pub(crate) const fn step(self, outcome: &RequestOutcome) -> Transition {
-        let (retryable, server_delay) = match outcome {
-            RequestOutcome::HttpStatus { status, rate_limit } => (
-                is_retryable_http_status(*status, rate_limit.is_rate_limited()),
-                rate_limit.retry_after(),
-            ),
-            RequestOutcome::TransportError { retryable } => (*retryable, None),
-        };
-        if self.attempt >= MAX_ATTEMPTS - 1 || !retryable {
-            return Transition::Fail;
-        }
-        let delay = match server_delay {
-            Some(d) if d.as_millis() > RETRY_MAX_DELAY_MS as u128 => return Transition::Fail,
-            Some(d) => d,
-            None => retry_delay(self.attempt),
-        };
-        Transition::Retry {
-            next: Self {
-                attempt: self.attempt + 1,
-            },
-            delay,
-        }
+    match server_delay {
+        Some(d) if d.as_millis() > RETRY_MAX_DELAY_MS as u128 => None,
+        Some(d) => Some(d),
+        None => Some(retry_delay(attempt)),
     }
 }
 
@@ -571,13 +748,23 @@ mod tests {
     fn retry_messages_match_attempt_delay_and_transport_text() {
         let url = "https://api.github.com/repos/o/r/tarball";
         assert_eq!(
-            retry_warning_http(503, 1, url, Duration::from_millis(250)),
+            retry_warning(
+                format_args!("HTTP status {}", 503),
+                1,
+                url,
+                Duration::from_millis(250)
+            ),
             format!(
                 "warning: GitHub HTTP status 503 on attempt 1/{MAX_ATTEMPTS} for {url}; retrying in 250ms"
             )
         );
         assert_eq!(
-            retry_warning_transport("connection\treset\nby peer", 2, url, Duration::from_secs(1)),
+            retry_warning(
+                format_args!("transport error: {}", "connection\treset\nby peer"),
+                2,
+                url,
+                Duration::from_secs(1)
+            ),
             format!(
                 "warning: GitHub transport error: connection reset by peer on attempt 2/{MAX_ATTEMPTS} for {url}; retrying in 1s"
             )
@@ -726,7 +913,7 @@ mod tests {
                 "retry-after={retry_after:?} remaining={remaining:?} reset={reset:?} now={now}"
             );
             assert_eq!(
-                facts.is_rate_limited(),
+                !matches!(facts, RateLimitHeaders::NotLimited),
                 matches!(expected, RateLimitHeaders::Limited { .. }),
                 "retry-after={retry_after:?} remaining={remaining:?} reset={reset:?} now={now}"
             );
@@ -768,12 +955,7 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "one table of retry transitions")]
     fn decides_retry_correctly() {
-        let retry = |attempt, delay| Transition::Retry {
-            next: AttemptState { attempt },
-            delay,
-        };
         let limited = |secs| RateLimitHeaders::Limited {
             retry_after: Some(Duration::from_secs(secs)),
         };
@@ -786,7 +968,7 @@ mod tests {
                     status: 500,
                     rate_limit: RateLimitHeaders::NotLimited,
                 },
-                retry(1, retry_delay(0)),
+                Some(retry_delay(0)),
             ),
             (
                 0,
@@ -794,7 +976,7 @@ mod tests {
                     status: 429,
                     rate_limit: limited(2),
                 },
-                retry(1, Duration::from_secs(2)),
+                Some(Duration::from_secs(2)),
             ),
             (
                 0,
@@ -802,7 +984,7 @@ mod tests {
                     status: 429,
                     rate_limit: limited(10),
                 },
-                Transition::Fail,
+                None,
             ),
             (
                 0,
@@ -810,7 +992,7 @@ mod tests {
                     status: 429,
                     rate_limit: limited(max_secs),
                 },
-                retry(1, Duration::from_secs(max_secs)),
+                Some(Duration::from_secs(max_secs)),
             ),
             (
                 0,
@@ -818,7 +1000,7 @@ mod tests {
                     status: 429,
                     rate_limit: limited(max_secs + 1),
                 },
-                Transition::Fail,
+                None,
             ),
             (
                 0,
@@ -826,7 +1008,7 @@ mod tests {
                     status: 403,
                     rate_limit: RateLimitHeaders::Limited { retry_after: None },
                 },
-                retry(1, retry_delay(0)),
+                Some(retry_delay(0)),
             ),
             (
                 0,
@@ -834,7 +1016,7 @@ mod tests {
                     status: 403,
                     rate_limit: RateLimitHeaders::NotLimited,
                 },
-                Transition::Fail,
+                None,
             ),
             (
                 1,
@@ -842,7 +1024,7 @@ mod tests {
                     status: 429,
                     rate_limit: RateLimitHeaders::Limited { retry_after: None },
                 },
-                retry(2, retry_delay(1)),
+                Some(retry_delay(1)),
             ),
             (
                 2,
@@ -850,7 +1032,7 @@ mod tests {
                     status: 500,
                     rate_limit: RateLimitHeaders::NotLimited,
                 },
-                Transition::Fail,
+                None,
             ),
             (
                 0,
@@ -858,21 +1040,17 @@ mod tests {
                     status: 404,
                     rate_limit: RateLimitHeaders::NotLimited,
                 },
-                Transition::Fail,
+                None,
             ),
             (
                 0,
                 RequestOutcome::TransportError { retryable: true },
-                retry(1, retry_delay(0)),
+                Some(retry_delay(0)),
             ),
-            (
-                0,
-                RequestOutcome::TransportError { retryable: false },
-                Transition::Fail,
-            ),
+            (0, RequestOutcome::TransportError { retryable: false }, None),
         ];
         for (attempt, outcome, expected) in cases {
-            let got = AttemptState { attempt }.step(&outcome);
+            let got = next_retry_delay(attempt, &outcome);
             assert_eq!(got, expected, "attempt={attempt} outcome={outcome:?}");
         }
     }
@@ -903,5 +1081,36 @@ mod tests {
                 prop_assert_eq!(format_bearer_token(&raw), expected);
             }
         }
+    }
+
+    #[test]
+    fn git_ref_validates_and_provides_slice_access() {
+        let valid = GitRef::new("v1.0.0").unwrap();
+        assert_eq!(&*valid, "v1.0.0");
+
+        let untrimmed = GitRef::new("  main\t\n").unwrap();
+        assert_eq!(&*untrimmed, "main");
+
+        let owned_clean = GitRef::new(String::from("release/1.0")).unwrap();
+        assert_eq!(&*owned_clean, "release/1.0");
+
+        let owned_trimmed = GitRef::new(String::from("  dév\t")).unwrap();
+        assert_eq!(&*owned_trimmed, "dév");
+
+        assert!(GitRef::new("").is_err());
+        assert!(GitRef::new("   ").is_err());
+        assert!(GitRef::new("\t\n").is_err());
+        assert!(
+            matches!(GitRef::new("."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
+        );
+        assert!(
+            matches!(GitRef::new(".."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
+        );
+
+        let mut padded = String::from("  main");
+        padded.push_str(&" ".repeat(64 * 1024));
+        let reference = GitRef::new(padded).unwrap();
+        assert_eq!(&*reference, "main");
+        assert_eq!(reference.0.capacity(), String::from("main").capacity());
     }
 }

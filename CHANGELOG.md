@@ -17,6 +17,7 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 - **`Source::Github::owner` is now `GithubOwner`**: The owner field no longer accepts a `GithubName`, so repository names cannot bypass owner validation. Code that replaces the field should use `GithubOwner::new`; `Source::github` still accepts strings.
 - **String inputs use `Into<String>`**: `ErrorDetail::new`, `GitRef::new`, and `Source::with_reference` no longer require `Into<Cow<'a, str>>`. Callers that only satisfy the old bound must convert to `Cow` first or update their bound.
 - **URL-like local sources need an explicit path**: Unrecognized URL schemes and a leading `://` without a scheme now produce an error instead of selecting a local directory, even in non-Unicode CLI arguments. For a local path such as `://repo`, use `./://repo`. See [Sources](README.md#sources).
+- **`ExcludePatterns::empty` removed**: Removed the redundant empty constructor in `src/core/policy/exclude.rs`. Callers should use `ExcludePatterns::default()`.
 
 #### Added
 
@@ -29,6 +30,7 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 ### Contributors
 
 - **Internal module consolidation**: Consolidated `core/render/{mod,formats,tree}.rs` into `core/render.rs` (eliminating the `formats ↔ tree` cycle and internal `pub(super)` exposure), merged `core/storage.rs` and `CollectionResult` into `core/selector.rs` (making `FileStorage` private and restoring `shell/github/archive.rs` fan-out to `6`), merged `core/model.rs` into `core/source.rs`, merged `core/policy/{exclusions,limits}.rs` into `core/policy/mod.rs`, merged `shell/local/pipeline.rs` into `shell/local/mod.rs`, and merged `shell/error.rs` into `shell/mod.rs` (public `src/lib.rs` exports unchanged); codified boundary-driven modularization rules in [`docs/coding_convention.md`](docs/coding_convention.md#34-cohesion-and-coupling).
+- **Core abstraction simplification**: Removed `FileStorage` (moving arena fields directly into `Selector` and `SortedFiles`), `UnstorablePath` (`Candidate::Unstorable(Vec<u8>)`), `ErrorDetail::into_inner` (extracted `sanitize_single_line`), `RateLimitHeaders::is_rate_limited`, and `AttemptState`/`Transition` (replaced by `next_retry_delay` in `src/core/github.rs` and `src/shell/github/client.rs`); merged `ExcludePatterns` compilation into `compile_patterns` and overflow error construction into `output_too_large_error` (`context.md` updated to match).
 
 ---
 

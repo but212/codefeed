@@ -173,9 +173,9 @@ impl Drop for TempPath {
 #[cfg(unix)]
 fn sync_warning(parent: &Path, synced: io::Result<()>) -> Option<String> {
     synced.err().map(|err| {
-        use crate::core::error::ErrorDetail;
+        use crate::core::error::sanitize_single_line;
 
-        ErrorDetail::new(format!("warning: {}: {err}", parent.display())).into_inner()
+        sanitize_single_line(format!("warning: {}: {err}", parent.display()))
     })
 }
 

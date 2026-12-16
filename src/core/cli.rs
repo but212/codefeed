@@ -1,9 +1,9 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::core::error::DomainError;
+use crate::core::error::{DomainError, sanitize_single_line};
 use crate::core::policy::ExcludePatterns;
-use crate::core::source::{DigestFormat, OutputTarget, RunConfig, Source};
+use crate::core::source::{DigestFormat, IngestReport, OutputTarget, RunConfig, Source};
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...";
 
@@ -156,14 +156,7 @@ fn classify_arg(arg: &OsStr) -> Arg<'_> {
         b"--exclude" => (Flag::Exclude, "--exclude"),
         _ => return arg.to_str().map_or(Arg::Positional, Arg::Unknown),
     };
-    let inline = if let Some(separator) = separator {
-        let Some(value) = inline_value(arg, separator + 1) else {
-            return Arg::Positional;
-        };
-        Some(value)
-    } else {
-        None
-    };
+    let inline = separator.map(|sep| inline_value(arg, sep + 1));
     Arg::Flag {
         flag,
         spelling,
@@ -172,27 +165,26 @@ fn classify_arg(arg: &OsStr) -> Arg<'_> {
 }
 
 /// Extracts the value after the matched ASCII `flag=` prefix.
-#[cfg_attr(any(unix, windows), allow(clippy::unnecessary_wraps))]
-fn inline_value(arg: &OsStr, value_start: usize) -> Option<OsString> {
+fn inline_value(arg: &OsStr, value_start: usize) -> OsString {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        Some(OsStr::from_bytes(&arg.as_bytes()[value_start..]).to_os_string())
+        OsStr::from_bytes(&arg.as_bytes()[value_start..]).to_os_string()
     }
     #[cfg(not(unix))]
     {
         if let Some(text) = arg.to_str() {
-            return Some(OsString::from(&text[value_start..]));
+            return OsString::from(&text[value_start..]);
         }
         #[cfg(windows)]
         {
             use std::os::windows::ffi::{OsStrExt, OsStringExt};
             // Every byte of the matched ASCII prefix is also one UTF-16 code unit.
             let value: Vec<_> = arg.encode_wide().skip(value_start).collect();
-            Some(OsString::from_wide(&value))
+            OsString::from_wide(&value)
         }
         #[cfg(not(windows))]
-        None
+        OsString::from(&arg.to_string_lossy()[value_start..])
     }
 }
 
@@ -267,11 +259,62 @@ fn missing_value(flag_str: &str) -> DomainError {
     ))
 }
 
+/// One-line summary of a finished run, naming where the digest went.
+#[must_use]
+pub(crate) fn completion_message(report: &IngestReport) -> String {
+    let included = report.included_files;
+    let skipped = report.skipped_files;
+    let tokens = report.estimated_tokens;
+    let destination = match &report.output {
+        OutputTarget::File(path) => sanitize_single_line(path.to_string_lossy()),
+        OutputTarget::Stdout => "to stdout".to_string(),
+    };
+    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use crate::core::source::GitRef;
+    use crate::core::github::GitRef;
+
+    #[test]
+    fn completion_message_names_destination() {
+        // The summary line is a README contract. The destination is echoed to the terminal,
+        // so control characters in it must not reach the output.
+        let cases = [
+            (
+                OutputTarget::File(PathBuf::from("digest.txt")),
+                10,
+                2,
+                1500,
+                "Wrote digest.txt (10 files, 2 skipped, ~1500 tokens)",
+            ),
+            (
+                OutputTarget::Stdout,
+                5,
+                0,
+                300,
+                "Wrote to stdout (5 files, 0 skipped, ~300 tokens)",
+            ),
+            (
+                OutputTarget::File(PathBuf::from("a\x1b[2J\nb.txt")),
+                1,
+                0,
+                1,
+                "Wrote a\u{FFFD}[2J b.txt (1 files, 0 skipped, ~1 tokens)",
+            ),
+        ];
+        for (output, included_files, skipped_files, estimated_tokens, expected) in cases {
+            let report = IngestReport {
+                output,
+                included_files,
+                skipped_files,
+                estimated_tokens,
+            };
+            assert_eq!(completion_message(&report), expected);
+        }
+    }
 
     /// An argument value that is not valid Unicode on the current platform.
     #[cfg(unix)]

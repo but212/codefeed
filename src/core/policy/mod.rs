@@ -77,6 +77,7 @@ pub(crate) const MAX_FILE_SIZE_USIZE: usize = MAX_FILE_SIZE as usize;
 /// Maximum rendered digest size. Overflows return [`DomainError::OutputTooLarge`](crate::core::error::DomainError::OutputTooLarge).
 pub(crate) const MAX_OUTPUT_SIZE: u64 = 20 * 1024 * 1024;
 /// Companion `usize` constant for [`MAX_OUTPUT_SIZE`] used in buffer allocations and tests.
+#[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "MAX_OUTPUT_SIZE fits in usize on all supported targets"
@@ -135,9 +136,6 @@ pub(crate) const GITHUB_TIMEOUT_SECS: u64 = 30;
     reason = "compile-time assertion specifically verifies that these limits fit in usize without truncation"
 )]
 const _: () = {
-    assert!(MAX_OUTPUT_SIZE + MAX_FILE_SIZE + MAX_PATH_BYTES as u64 <= u32::MAX as u64);
-    assert!((MAX_FILE_COUNT as u64) * (MAX_PATH_BYTES as u64) <= u32::MAX as u64);
-    assert!(MAX_FILE_COUNT < u32::MAX as usize);
     assert!(MAX_FILE_SIZE <= MAX_OUTPUT_SIZE);
     assert!(MAX_PATH_BYTES as u64 <= MAX_FILE_SIZE);
     assert!(MAX_FILE_COUNT > 0);
@@ -145,6 +143,7 @@ const _: () = {
     assert!(OVERFLOW_LARGEST_FILES > 0);
     assert!(OVERFLOW_LARGEST_DIRECTORIES > 0);
     assert!(ASCII_BYTES_PER_TOKEN > 0);
+    assert!(MAX_ATTEMPTS > 0);
     assert!(GITHUB_TIMEOUT_SECS <= ARCHIVE_MAX_SECS);
     assert!(ARCHIVE_BUFFER_BYTES > 0);
     // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.

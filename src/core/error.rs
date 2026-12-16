@@ -1,6 +1,23 @@
 use std::fmt::{self, Display, Formatter};
 use std::ops::Deref;
 
+/// Replaces line breaks with spaces and other control characters with `U+FFFD` so diagnostics
+/// stay single-line without terminal escape injection (I-04).
+#[must_use]
+pub(crate) fn sanitize_single_line(text: impl Into<String>) -> String {
+    let text = text.into();
+    if !text.chars().any(char::is_control) {
+        return text;
+    }
+    text.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' => ' ',
+            c if c.is_control() => '\u{FFFD}',
+            c => c,
+        })
+        .collect()
+}
+
 /// Error text that may echo user input or a remote payload. It holds no control character (I-04):
 /// the only constructor sanitizes, so every error that stores one renders safely.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,25 +37,7 @@ impl ErrorDetail {
     /// ```
     #[must_use]
     pub fn new(text: impl Into<String>) -> Self {
-        let text = text.into();
-        if !text.chars().any(char::is_control) {
-            return Self(text);
-        }
-        Self(
-            text.chars()
-                .map(|c| match c {
-                    '\t' | '\r' | '\n' => ' ',
-                    c if c.is_control() => '\u{FFFD}',
-                    c => c,
-                })
-                .collect(),
-        )
-    }
-
-    /// Returns the sanitized error string, consuming the wrapper.
-    #[must_use]
-    pub(crate) fn into_inner(self) -> String {
-        self.0
+        Self(sanitize_single_line(text))
     }
 }
 
@@ -264,7 +263,6 @@ mod tests {
         assert_eq!(&*detail, "a\u{FFFD}[2J b");
         assert_eq!(detail, *"a\u{FFFD}[2J b");
         assert_eq!(detail.to_string(), "a\u{FFFD}[2J b");
-        assert_eq!(detail.into_inner(), "a\u{FFFD}[2J b");
     }
 
     #[test]

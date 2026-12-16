@@ -2,8 +2,7 @@
 
 use std::fmt::Display;
 
-use crate::core::cli::{CliAction, HELP, VERSION, parse};
-use crate::core::render::completion_message;
+use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
 use crate::core::source::OutputTarget;
 use crate::shell::{ingest, write_stderr_line, write_stdout_line};
 

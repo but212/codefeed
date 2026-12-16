@@ -1,250 +1,10 @@
 use std::ffi::OsStr;
-use std::fmt::{self, Display, Formatter};
-use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use crate::core::error::DomainError;
-use crate::core::policy::{
-    ExcludePatterns, GITHUB_MANAGED_SHORTCODE_LEN, GITHUB_NAME_MAX_LEN, GITHUB_OWNER_MAX_LEN,
-};
-
-const GIT_URL_SUFFIX: &str = ".git";
-
-/// Validated GitHub repository name.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GithubName(String);
-
-impl GithubName {
-    /// Creates a validated GitHub repository name.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`, ends with
-    /// `.git`, exceeds the repository name length limit, or contains characters other than
-    /// ASCII alphanumerics, `-`, `.`, and `_`.
-    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let string = value.into();
-        let valid = !matches!(string.as_str(), "" | "." | "..")
-            && !string.ends_with(GIT_URL_SUFFIX)
-            && string.len() <= GITHUB_NAME_MAX_LEN
-            && string
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
-        if !valid {
-            return Err(DomainError::invalid_source(
-                "invalid GitHub repository name",
-            ));
-        }
-        Ok(Self(string))
-    }
-}
-
-impl Deref for GithubName {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Display for GithubName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Validated GitHub user or organization name.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GithubOwner(String);
-
-impl GithubOwner {
-    /// Creates a validated GitHub owner name.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use codefeed::GithubOwner;
-    ///
-    /// assert_eq!(&*GithubOwner::new("rust-lang")?, "rust-lang");
-    /// assert_eq!(&*GithubOwner::new("mona-cat_octo")?, "mona-cat_octo");
-    /// assert!(GithubOwner::new("mona-cat_").is_err());
-    /// # Ok::<(), codefeed::DomainError>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::InvalidSource`] if `value` exceeds the owner name length limit
-    /// or does not contain a nonempty name made of ASCII alphanumerics and hyphens.
-    /// A managed username cannot contain leading, trailing, or consecutive hyphens in its base
-    /// name and must end with `_` followed by an ASCII alphanumeric enterprise shortcode of valid length.
-    /// The suffix counts toward the owner length limit.
-    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let name = value.into();
-        if name.len() <= GITHUB_OWNER_MAX_LEN {
-            let (username, shortcode) = name
-                .split_once('_')
-                .map_or((name.as_str(), None), |(user, code)| (user, Some(code)));
-            if !username.is_empty()
-                && username
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && shortcode.is_none_or(|code| {
-                    !username.starts_with('-')
-                        && !username.ends_with('-')
-                        && !username.contains("--")
-                        && GITHUB_MANAGED_SHORTCODE_LEN.contains(&code.len())
-                        && code.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-            {
-                return Ok(Self(name));
-            }
-        }
-        Err(DomainError::invalid_source("invalid GitHub owner name"))
-    }
-}
-
-impl Deref for GithubOwner {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Display for GithubOwner {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Classifies and parses a remote URL into a validated GitHub source.
-///
-/// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
-/// `git@` nor a URL scheme followed by `://`. A leading `://` is a malformed URL,
-/// not a local path.
-fn parse_github_url(value: &str) -> Result<Option<Source>, DomainError> {
-    if value
-        .as_bytes()
-        .get(..4)
-        .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
-    {
-        return Err(DomainError::unsupported_source(
-            "only local paths and public HTTPS GitHub URLs are supported",
-        ));
-    }
-    // A drive-absolute Windows path can begin with a letter followed by `://`.
-    if cfg!(windows) && Path::new(value).is_absolute() {
-        return Ok(None);
-    }
-    let Some((scheme, remainder)) = value.split_once("://") else {
-        return Ok(None);
-    };
-    let Some((first, rest)) = scheme.as_bytes().split_first() else {
-        return Err(DomainError::invalid_source(
-            "repository URL is missing a scheme",
-        ));
-    };
-    if !scheme.eq_ignore_ascii_case("https") {
-        if !first.is_ascii_alphabetic()
-            || !rest
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        {
-            return Ok(None);
-        }
-        let message = if scheme.eq_ignore_ascii_case("ssh") {
-            "only local paths and public HTTPS GitHub URLs are supported"
-        } else {
-            "only https://github.com/<owner>/<repo> is supported"
-        };
-        return Err(DomainError::unsupported_source(message));
-    }
-
-    let (authority, rest) = match remainder.find(['/', '?', '#']) {
-        Some(idx) => (&remainder[..idx], &remainder[idx..]),
-        None => (remainder, ""),
-    };
-    // Never echo a malformed URL: a misplaced delimiter can hide credentials from this check.
-    if authority.is_empty() {
-        return Err(DomainError::invalid_source(
-            "repository URL is missing a host",
-        ));
-    }
-    if authority.contains('@') {
-        return Err(DomainError::invalid_source(
-            "repository URLs cannot contain credentials",
-        ));
-    }
-    let host = match authority.split_once(':') {
-        Some((host, port)) => {
-            if port != "443" {
-                return Err(DomainError::invalid_source(
-                    "repository URL port must be 443",
-                ));
-            }
-            host
-        }
-        None => authority,
-    };
-    if !host.eq_ignore_ascii_case("github.com") {
-        return Err(DomainError::unsupported_source(
-            "only https://github.com/<owner>/<repo> is supported",
-        ));
-    }
-    if rest.contains(['?', '#']) {
-        return Err(DomainError::invalid_source(
-            "repository URLs cannot contain a query or fragment",
-        ));
-    }
-
-    let mut parts = rest.split('/').filter(|part| !part.is_empty());
-    let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(DomainError::invalid_source(
-            "expected https://github.com/<owner>/<repo>",
-        ));
-    };
-
-    let repo = repo_segment
-        .strip_suffix(GIT_URL_SUFFIX)
-        .unwrap_or(repo_segment);
-    Source::github(owner, repo, None).map(Some)
-}
-
-/// Validated non-empty Git revision reference (branch, tag, or commit SHA).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GitRef(String);
-
-impl GitRef {
-    /// Creates a new `GitRef`, rejecting empty, whitespace-only, `.`, and `..` strings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, only whitespace, `.`, or `..`.
-    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let value = value.into();
-        let trimmed = value.trim_ascii();
-        if trimmed.is_empty() {
-            return Err(DomainError::invalid_source("--ref cannot be empty"));
-        }
-        if trimmed == "." || trimmed == ".." {
-            return Err(DomainError::invalid_source("--ref cannot be '.' or '..'"));
-        }
-        if trimmed.len() == value.len() {
-            Ok(Self(value))
-        } else {
-            Ok(Self(trimmed.to_owned()))
-        }
-    }
-}
-
-impl Deref for GitRef {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
+use crate::core::github::{GitRef, GithubName, GithubOwner, parse_github_url};
+use crate::core::policy::ExcludePatterns;
 
 /// Ingestion source location.
 ///
@@ -296,8 +56,14 @@ impl Source {
     /// Parses an OS-native string argument into a [`Source`].
     pub(super) fn parse_os(value: &OsStr) -> Result<Self, DomainError> {
         // URL syntax and accepted identifiers are ASCII. Keep the original OS string for local paths.
-        let remote = parse_github_url(&value.to_string_lossy())?;
-        Ok(remote.unwrap_or_else(|| Self::Local(value.into())))
+        match parse_github_url(&value.to_string_lossy())? {
+            Some((owner, repo)) => Ok(Self::Github {
+                owner,
+                repo,
+                reference: None,
+            }),
+            None => Ok(Self::Local(value.into())),
+        }
     }
 
     /// Returns a new `Source` instance with the specified Git revision reference.
@@ -418,36 +184,7 @@ pub struct IngestReport {
 mod tests {
     use super::*;
 
-    #[test]
-    fn git_ref_validates_and_provides_slice_access() {
-        let valid = GitRef::new("v1.0.0").unwrap();
-        assert_eq!(&*valid, "v1.0.0");
-
-        let untrimmed = GitRef::new("  main\t\n").unwrap();
-        assert_eq!(&*untrimmed, "main");
-
-        let owned_clean = GitRef::new(String::from("release/1.0")).unwrap();
-        assert_eq!(&*owned_clean, "release/1.0");
-
-        let owned_trimmed = GitRef::new(String::from("  dév\t")).unwrap();
-        assert_eq!(&*owned_trimmed, "dév");
-
-        assert!(GitRef::new("").is_err());
-        assert!(GitRef::new("   ").is_err());
-        assert!(GitRef::new("\t\n").is_err());
-        assert!(
-            matches!(GitRef::new("."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
-        );
-        assert!(
-            matches!(GitRef::new(".."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
-        );
-
-        let mut padded = String::from("  main");
-        padded.push_str(&" ".repeat(64 * 1024));
-        let reference = GitRef::new(padded).unwrap();
-        assert_eq!(&*reference, "main");
-        assert_eq!(reference.0.capacity(), String::from("main").capacity());
-    }
+    use crate::core::policy::{GITHUB_NAME_MAX_LEN, GITHUB_OWNER_MAX_LEN};
 
     #[test]
     fn source_with_reference_validates_and_updates_reference() {
@@ -513,7 +250,7 @@ mod tests {
                 Source::github(expected_owner, expected_repo, None)?,
                 "{url}"
             );
-            let Some(Source::Github { owner, repo, .. }) = parse_github_url(url)? else {
+            let Some((owner, repo)) = parse_github_url(url)? else {
                 panic!("expected GitHub URL: {url}");
             };
             assert_eq!(&*owner, expected_owner, "{url}");

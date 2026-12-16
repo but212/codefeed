@@ -19,7 +19,10 @@ pub struct ExcludePatterns {
 
 impl Default for ExcludePatterns {
     fn default() -> Self {
-        Self::empty()
+        Self {
+            patterns: Vec::new(),
+            rules: Gitignore::empty(),
+        }
     }
 }
 
@@ -32,24 +35,6 @@ impl PartialEq for ExcludePatterns {
 impl Eq for ExcludePatterns {}
 
 impl ExcludePatterns {
-    /// Returns an empty exclusion pattern set that admits every path.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use codefeed::ExcludePatterns;
-    ///
-    /// let empty = ExcludePatterns::empty();
-    /// assert!(empty.is_empty());
-    /// ```
-    #[must_use]
-    pub fn empty() -> Self {
-        Self {
-            patterns: Vec::new(),
-            rules: Gitignore::empty(),
-        }
-    }
-
     /// Returns `true` when no exclusion patterns are configured.
     ///
     /// # Examples
@@ -57,7 +42,7 @@ impl ExcludePatterns {
     /// ```
     /// use codefeed::ExcludePatterns;
     ///
-    /// assert!(ExcludePatterns::empty().is_empty());
+    /// assert!(ExcludePatterns::default().is_empty());
     /// assert!(!ExcludePatterns::new(["*.log"])?.is_empty());
     /// # Ok::<(), codefeed::DomainError>(())
     /// ```
@@ -78,17 +63,12 @@ impl ExcludePatterns {
         S: Into<String>,
     {
         let mut validated = Vec::new();
-        let mut builder = user_builder();
         for s in patterns {
             let pattern = s.into();
-            let rule = trim_rule_end(&pattern);
-            check_one_rule(&pattern, rule)?;
-            builder
-                .add_line(None, rule)
-                .map_err(|err| invalid_pattern(&pattern, err))?;
+            check_one_rule(&pattern, trim_rule_end(&pattern))?;
             validated.push(pattern);
         }
-        build_rules(validated, builder)
+        compile_patterns(validated)
     }
 
     /// Combines `self` and `other` in order (`self` rules followed by `other` rules).
@@ -117,13 +97,7 @@ impl ExcludePatterns {
         }
 
         self.patterns.extend(other.patterns);
-        let mut builder = user_builder();
-        for pattern in &self.patterns {
-            builder
-                .add_line(None, trim_rule_end(pattern))
-                .map_err(|err| invalid_pattern(pattern, err))?;
-        }
-        build_rules(self.patterns, builder)
+        compile_patterns(self.patterns)
     }
 
     /// Advances `prefix` by `segment` and checks user exclusion patterns.
@@ -304,10 +278,13 @@ fn user_builder() -> GitignoreBuilder {
     builder
 }
 
-fn build_rules(
-    patterns: Vec<String>,
-    builder: GitignoreBuilder,
-) -> Result<ExcludePatterns, DomainError> {
+fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
+    let mut builder = user_builder();
+    for pattern in &patterns {
+        builder
+            .add_line(None, trim_rule_end(pattern))
+            .map_err(|err| invalid_pattern(pattern, err))?;
+    }
     let rules = builder
         .build()
         .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))?;
@@ -484,9 +461,9 @@ mod tests {
             );
         }
 
-        assert!(ExcludePatterns::empty().is_empty());
+        assert!(ExcludePatterns::default().is_empty());
         assert_eq!(
-            ExcludePatterns::empty(),
+            ExcludePatterns::default(),
             ExcludePatterns::new(Vec::<String>::new()).unwrap()
         );
         assert!(!ExcludePatterns::new(["a"]).unwrap().is_empty());
@@ -695,16 +672,21 @@ mod tests {
 
     #[test]
     fn combining_exclusions_preserves_order_and_empty_identity() -> Result<(), DomainError> {
-        let empty = ExcludePatterns::empty();
+        let empty = ExcludePatterns::default();
         assert!(empty.is_empty());
-        assert_eq!(empty, ExcludePatterns::default());
 
         let first = ExcludePatterns::new(["build/", "*.log"]).unwrap();
         let second = ExcludePatterns::new(["!keep.log", "/top"]).unwrap();
         assert!(!first.is_empty());
 
-        assert_eq!(ExcludePatterns::empty().try_combine(first.clone())?, first);
-        assert_eq!(first.clone().try_combine(ExcludePatterns::empty())?, first);
+        assert_eq!(
+            ExcludePatterns::default().try_combine(first.clone())?,
+            first
+        );
+        assert_eq!(
+            first.clone().try_combine(ExcludePatterns::default())?,
+            first
+        );
 
         let combined = first.try_combine(second)?;
         assert!(!combined.is_empty());
