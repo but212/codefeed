@@ -2,7 +2,6 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::mem;
 use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -119,9 +118,8 @@ fn render_stdout_to<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), IngestErr
     }
 }
 
-/// Path of a temporary file, unlinked on drop unless persisted. It holds no handle. The file it was
-/// created with is declared after this guard, so it drops, and closes, first.
-struct TempPath(PathBuf);
+/// Path of a temporary file, unlinked on drop unless persisted.
+struct TempPath(Option<PathBuf>);
 
 impl TempPath {
     /// Creates `.codefeed.{nanos}.{counter}.tmp` in `parent`. The name does not depend on the target,
@@ -142,7 +140,7 @@ impl TempPath {
             let counter = next_counter.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".codefeed.{timestamp}.{counter}.tmp"));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((Self(path), file)),
+                Ok(file) => return Ok((Self(Some(path)), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(io_error_at(&path, &error)),
             }
@@ -150,22 +148,26 @@ impl TempPath {
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        self.0
+            .as_deref()
+            .expect("TempPath is only cleared on persist")
     }
 
-    /// Renames the file over `target`. If the rename fails, the file stays and is unlinked on drop.
-    /// On success the guard is forgotten, so the renamed file is never unlinked.
-    fn persist(mut self, target: &Path) -> Result<(), IngestError> {
+    /// Closes `file` and renames the temporary file over `target`. If the rename fails, the file
+    /// stays armed and is unlinked on drop; on success, `Drop` becomes a no-op.
+    fn persist(mut self, file: fs::File, target: &Path) -> Result<(), IngestError> {
+        drop(file);
         fs::rename(self.path(), target).map_err(|err| io_error_at(target, &err))?;
-        drop(mem::take(&mut self.0));
-        mem::forget(self);
+        self.0 = None;
         Ok(())
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -203,8 +205,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
         .map_err(|err| io_error_at(output, &err))?;
     file.sync_all()
         .map_err(|err| io_error_at(temp.path(), &err))?;
-    drop(file);
-    temp.persist(output)?;
+    temp.persist(file, output)?;
 
     #[cfg(unix)]
     {

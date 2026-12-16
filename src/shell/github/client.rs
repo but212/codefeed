@@ -43,7 +43,9 @@ fn build_agent() -> Agent {
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
-    let auth_header = resolve_token_with(|k| env::var(k).ok());
+    let auth_header = is_github_api_url(url)
+        .then(|| resolve_token_with(|k| env::var(k).ok()))
+        .flatten();
     let mut attempt_count = 0usize;
     let policy = RequestPolicy::new(url, auth_header.as_ref());
     loop {
@@ -57,6 +59,7 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
         if let Some(delay) = next_retry_delay(attempt_count, &attempt.outcome()) {
             attempt_count += 1;
             attempt.warn(attempt_count, url, delay);
+            drop(attempt);
             thread::sleep(delay);
         } else {
             return Err(attempt.into_error(policy.auth()));

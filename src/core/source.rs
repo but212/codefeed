@@ -337,7 +337,6 @@ mod tests {
             "https://github.com/../repo",
             "https://github.com/owner/..",
             "https://github.com/owner/.git",
-            "https://github.com/owner/repo.git.git",
             "https://github.com/owner/repo?tab=readme",
             "https://github.com/owner/repo?",
             "https://github.com/owner/repo#readme",
@@ -345,8 +344,6 @@ mod tests {
             "https://github.com?tab=readme",
             "https:///owner/repo",
             "https://github.com/a/b/c",
-            "https://github.com/-owner_octo/repo",
-            "https://github.com/owner-_octo/repo",
         ] {
             assert!(
                 matches!(url.parse::<Source>(), Err(DomainError::InvalidSource(_))),
@@ -379,10 +376,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "combined identifier validation and alphabet table"
-    )]
     fn source_github_constructor_validates_identifiers() {
         let valid = Source::github("rust-lang", "cargo", None).unwrap();
         assert_eq!(
@@ -412,15 +405,11 @@ mod tests {
             ("owner", "."),
             ("..", "repo"),
             ("owner", ".."),
-            ("owner", ".git"),
-            ("owner", "repo.git"),
             ("ow/ner", "repo"),
             ("owner", "re po"),
-            ("-owner_octo", "repo"),
             ("own.er", "repo"),
             ("_octo", "repo"),
             ("owner_", "repo"),
-            ("owner-_octo", "repo"),
             ("owner_oc-to", "repo"),
             ("owner_oc_to", "repo"),
             (&over_owner, "repo"),
@@ -446,12 +435,7 @@ mod tests {
                 source
             );
         }
-        for owner in [
-            "mona-cat_x",
-            "mona-cat_oc",
-            "mona-cat_octo12345",
-            "mona--cat_octo",
-        ] {
+        for owner in ["mona-cat_x", "mona-cat_oc", "mona-cat_octo12345"] {
             assert!(
                 matches!(GithubOwner::new(owner), Err(DomainError::InvalidSource(_))),
                 "{owner}"
@@ -491,11 +475,12 @@ mod tests {
             "a..",
             "...",
             ".-",
+            ".git",
             &"x".repeat(GITHUB_NAME_MAX_LEN),
         ] {
             assert!(GithubName::new(accepted).is_ok(), "{accepted:?}");
         }
-        for rejected in ["", ".", "..", ".git", &"x".repeat(GITHUB_NAME_MAX_LEN + 1)] {
+        for rejected in ["", ".", "..", &"x".repeat(GITHUB_NAME_MAX_LEN + 1)] {
             assert!(GithubName::new(rejected).is_err(), "{rejected:?}");
         }
     }

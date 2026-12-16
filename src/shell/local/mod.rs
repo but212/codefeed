@@ -25,7 +25,6 @@ use crate::core::policy::{
 };
 use crate::core::selector::{CollectionResult, Selector};
 use crate::shell::local::walk::Walk;
-use crate::shell::output::ResolvedOutput;
 use crate::shell::{IngestError, io_error_at};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
@@ -34,12 +33,12 @@ use crate::shell::{IngestError, io_error_at};
 /// thread settles results in that same order, so `Selector` observes candidates in `cmp_path` order.
 pub(super) fn collect(
     root: &Path,
-    output: &ResolvedOutput,
+    output: Option<&Path>,
     exclude: &ExcludePatterns,
 ) -> Result<CollectionResult, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = repository_name(&canonical_root).to_string();
-    let selector = collect_with_selector(&canonical_root, output.file(), exclude, Selector::new())?;
+    let selector = collect_with_selector(&canonical_root, output, exclude, Selector::new())?;
 
     Ok(selector.finish(label, None)?)
 }
@@ -131,7 +130,7 @@ fn collect_with_selector(
 /// Only storable candidates need a worker; errors and unstorable paths settle in place.
 fn dispatch(entry: Result<Candidate<PathBuf>, IngestError>, jobs: &SyncSender<Job>) -> Slot {
     match entry? {
-        Candidate::Unstorable(key) => Ok(Candidate::Unstorable(key)),
+        Candidate::Unstorable => Ok(Candidate::Unstorable),
         Candidate::Valid(path, entry_path) => {
             let (reply, pending) = sync_channel(1);
             let job = Job { entry_path, reply };
@@ -167,7 +166,7 @@ fn worker_stopped() -> IngestError {
 /// Waits for one slot's reply and settles its candidate into `selector`.
 fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
     match slot? {
-        Candidate::Unstorable(key) => Ok(selector.admit_unstorable(key)?),
+        Candidate::Unstorable => Ok(selector.admit_unstorable()),
         Candidate::Valid(path, reply) => {
             match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
                 ReadOutcome::NotRegular => Ok(selector),
@@ -254,13 +253,11 @@ mod tests {
     use tar::EntryType;
 
     use crate::core::path::{AdmittedDir, classify_leaf};
-    use crate::core::source::OutputTarget;
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::{DigestFormat, RunConfig, Source};
+    use crate::core::source::{DigestFormat, OutputTarget, RunConfig, Source};
     use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
-    use crate::shell::output::resolve_output_target;
     use crate::shell::testing::{TempDirGuard, gzip_tarball};
 
     /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
@@ -312,9 +309,7 @@ mod tests {
     }
 
     fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
-        let output =
-            resolve_output_target(&OutputTarget::Stdout).expect("stdout target always resolves");
-        collect(root, &output, &ExcludePatterns::default())
+        collect(root, None, &ExcludePatterns::default())
     }
 
     #[test]
@@ -346,11 +341,7 @@ mod tests {
             fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
             fs::write(file, body)?;
         }
-        let local = collect(
-            &root,
-            &resolve_output_target(&OutputTarget::Stdout)?,
-            &exclude,
-        )?;
+        let local = collect(&root, None, &exclude)?;
 
         let names: Vec<String> = entries
             .iter()
@@ -724,14 +715,15 @@ mod tests {
 
         let mut selector = Selector::new();
         for index in 0..MAX_FILE_COUNT {
-            let mut raw = format!("pad_{index}").into_bytes();
-            raw.push(0xff);
-            let Some(Candidate::Unstorable(path)) =
-                classify_leaf(&AdmittedDir::root(), &raw, &ExcludePatterns::default())
-            else {
+            let name = format!("pad_{index}");
+            let Some(Candidate::Valid(path, ())) = classify_leaf(
+                &AdmittedDir::root(),
+                name.as_bytes(),
+                &ExcludePatterns::default(),
+            ) else {
                 unreachable!();
             };
-            selector = selector.admit_unstorable(path).unwrap();
+            selector = selector.admit_file(path).unwrap().settle(None).unwrap();
         }
         selector
     }
@@ -866,13 +858,13 @@ mod tests {
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let Some(Candidate::Unstorable(unstorable_path)) =
+        let Some(Candidate::Unstorable) =
             classify_leaf(&AdmittedDir::root(), b"\xff", &ExcludePatterns::default())
         else {
             unreachable!();
         };
-        let unstorable = dispatch(Ok(Candidate::Unstorable(unstorable_path)), &job_tx);
-        assert!(matches!(unstorable, Ok(Candidate::Unstorable(_))));
+        let unstorable = dispatch(Ok(Candidate::Unstorable), &job_tx);
+        assert!(matches!(unstorable, Ok(Candidate::Unstorable)));
         let res = settle(Selector::new(), unstorable).unwrap();
         let result = res.finish("t".into(), None).unwrap();
         assert_eq!(result.files.len(), 0);

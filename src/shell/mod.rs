@@ -86,7 +86,7 @@ fn ingest_from(config: &RunConfig, github_api_base: &str) -> Result<IngestReport
     let resolved_output = output::resolve_output_target(&config.output)?;
 
     let collection = match &config.source {
-        Source::Local(path) => local::collect(path, &resolved_output, &config.exclude)?,
+        Source::Local(path) => local::collect(path, resolved_output.file(), &config.exclude)?,
         Source::Github {
             owner,
             repo,

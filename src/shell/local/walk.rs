@@ -85,8 +85,8 @@ impl<'a> Walk<'a> {
                     Some(Candidate::Valid(relative, ())) => {
                         return Ok(Some(Candidate::Valid(relative, path)));
                     }
-                    Some(Candidate::Unstorable(key)) => {
-                        return Ok(Some(Candidate::Unstorable(key)));
+                    Some(Candidate::Unstorable) => {
+                        return Ok(Some(Candidate::Unstorable));
                     }
                     None => {}
                 }
@@ -326,7 +326,7 @@ mod tests {
                     assert_eq!(&*relative, relative_string(&path));
                     relative.to_string()
                 }
-                Candidate::Unstorable(_) => panic!("fixture paths are storable"),
+                Candidate::Unstorable => panic!("fixture paths are storable"),
             })
             .collect();
         let reference: Vec<String> = WalkBuilder::new(&*root)

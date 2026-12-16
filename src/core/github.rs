@@ -48,13 +48,12 @@ impl GithubName {
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`, ends with
-    /// `.git`, exceeds the repository name length limit, or contains characters other than
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
+    /// exceeds the repository name length limit, or contains characters other than
     /// ASCII alphanumerics, `-`, `.`, and `_`.
     pub fn new(value: impl Into<String>) -> std::result::Result<Self, DomainError> {
         let string = value.into();
         let valid = !matches!(string.as_str(), "" | "." | "..")
-            && !string.ends_with(GIT_URL_SUFFIX)
             && string.len() <= GITHUB_NAME_MAX_LEN
             && string
                 .bytes()
@@ -89,9 +88,8 @@ impl GithubOwner {
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidSource`] if `value` exceeds the owner name length limit
-    /// or does not contain a nonempty name made of ASCII alphanumerics and hyphens.
-    /// A managed username cannot contain leading, trailing, or consecutive hyphens in its base
-    /// name and must end with `_` followed by an ASCII alphanumeric enterprise shortcode of valid length.
+    /// or does not contain a nonempty name made of ASCII alphanumerics and hyphens, optionally
+    /// followed by `_` and an ASCII alphanumeric enterprise shortcode of valid length.
     /// The suffix counts toward the owner length limit.
     pub fn new(value: impl Into<String>) -> std::result::Result<Self, DomainError> {
         let name = value.into();
@@ -104,10 +102,7 @@ impl GithubOwner {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 && shortcode.is_none_or(|code| {
-                    !username.starts_with('-')
-                        && !username.ends_with('-')
-                        && !username.contains("--")
-                        && GITHUB_MANAGED_SHORTCODE_LEN.contains(&code.len())
+                    GITHUB_MANAGED_SHORTCODE_LEN.contains(&code.len())
                         && code.bytes().all(|b| b.is_ascii_alphanumeric())
                 })
             {
@@ -532,6 +527,15 @@ pub(crate) const fn next_retry_delay(attempt: usize, outcome: &RequestOutcome) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError>
+    {
+        assert_eq!(&*GithubOwner::new("-foo--bar-")?, "-foo--bar-");
+        assert_eq!(&*GithubOwner::new("-foo--bar-_octo")?, "-foo--bar-_octo");
+        assert_eq!(&*GithubName::new("repo.git")?, "repo.git");
+        Ok(())
+    }
 
     #[test]
     fn origin_classification_identifies_github_api_correctly() {

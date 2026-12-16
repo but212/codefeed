@@ -226,10 +226,7 @@ where
                     acc?;
                     return Err(missing_value(spelling));
                 };
-                acc = acc.and_then(|parsed| {
-                    reject_option_like(flag, spelling, &value)?;
-                    parsed.with_value(flag, value)
-                });
+                acc = acc.and_then(|parsed| parsed.with_value(flag, value));
             }
             Arg::Unknown(s) => {
                 if acc.is_ok() {
@@ -244,15 +241,7 @@ where
     acc?.finish()
 }
 
-/// Rejects dash-prefixed separate values except the stdout sentinel for output.
-fn reject_option_like(flag: Flag, spelling: &str, val: &OsStr) -> Result<(), DomainError> {
-    if val.as_encoded_bytes().starts_with(b"-") && !(flag == Flag::Output && val == STDOUT_ARG) {
-        return Err(missing_value(spelling));
-    }
-    Ok(())
-}
-
-/// The one "a value is required" message, for a flag with no value or with an option-like value.
+/// The "a value is required" message for a flag with no following argument.
 fn missing_value(flag_str: &str) -> DomainError {
     DomainError::usage(format!(
         "a value is required for '{flag_str}' but none was supplied"
@@ -407,6 +396,26 @@ mod tests {
         let config = parse_run(["codefeed", ".", "-f", "xml", "-f", "text"]);
         assert_eq!(config.format, DigestFormat::Text);
         assert_eq!(config.exclude, ExcludePatterns::default());
+
+        // Space-separated and inline `=` values accept the same dash-prefixed inputs.
+        let spaced = parse_run([
+            "codefeed",
+            "https://github.com/rust-lang/cargo",
+            "-o",
+            "-out.txt",
+            "-r",
+            "-branch",
+            "-x",
+            "-foo",
+        ]);
+        let inline = parse_run([
+            "codefeed",
+            "https://github.com/rust-lang/cargo",
+            "-o=-out.txt",
+            "-r=-branch",
+            "-x=-foo",
+        ]);
+        assert_eq!(spaced, inline);
     }
 
     #[test]
@@ -414,8 +423,7 @@ mod tests {
     fn cli_rejects_invalid_invocations() {
         const GH: &str = "https://github.com/rust-lang/cargo";
         // (argv, fragment unique to the failing branch, optional fragment that must be absent).
-        // Rows with the same flag but a different value shape exercise `reject_option_like`:
-        // only `-o -` may take a bare dash, and inline `=` bypasses option classification.
+        // Inline `=` and space-separated flag values share the same value acceptance rules.
         let cases: &[(&[&str], &str, Option<&str>)] = &[
             (&["codefeed"], "required arguments were not provided", None),
             (
@@ -491,23 +499,8 @@ mod tests {
                 None,
             ),
             (
-                &["codefeed", GH, "-r", "-"],
-                "a value is required for '-r'",
-                None,
-            ),
-            (
-                &["codefeed", GH, "--ref", "-"],
-                "a value is required for '--ref'",
-                None,
-            ),
-            (
                 &["codefeed", "--ref", "--version"],
-                "a value is required for '--ref'",
-                None,
-            ),
-            (
-                &["codefeed", ".", "-x", "-foo"],
-                "a value is required for '-x'",
+                "required arguments were not provided",
                 None,
             ),
             (
@@ -517,17 +510,12 @@ mod tests {
             ),
             (
                 &["codefeed", "--output", "--help"],
-                "a value is required for '--output'",
-                None,
-            ),
-            (
-                &["codefeed", "src", "-o", "-x"],
-                "a value is required for '-o'",
+                "required arguments were not provided",
                 None,
             ),
             (
                 &["codefeed", "src", "-f", "-"],
-                "a value is required for '-f'",
+                "invalid value '-' for '--format",
                 None,
             ),
             (
@@ -537,17 +525,12 @@ mod tests {
             ),
             (
                 &["codefeed", "src", "--format", "-"],
-                "a value is required for '--format'",
+                "invalid value '-' for '--format",
                 None,
             ),
             (
                 &["codefeed", ".", "-x"],
                 "a value is required for '-x'",
-                None,
-            ),
-            (
-                &["codefeed", ".", "--exclude", "-"],
-                "a value is required for '--exclude'",
                 None,
             ),
             (
@@ -701,7 +684,13 @@ mod tests {
             OsStr::new("-o"),
             &path,
         ];
-        assert!(matches!(parse(args), Err(DomainError::Usage(_))));
+        let CliAction::Run(spaced_config) = parse(args).unwrap() else {
+            panic!("expected Run action");
+        };
+        assert_eq!(
+            spaced_config.output,
+            OutputTarget::File(path.clone().into())
+        );
 
         for prefix in ["", "-", "--unknown="] {
             let mut raw_source = OsString::from(prefix);

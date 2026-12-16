@@ -65,8 +65,9 @@ impl ExcludePatterns {
         let mut validated = Vec::new();
         for s in patterns {
             let pattern = s.into();
-            check_one_rule(&pattern, trim_rule_end(&pattern))?;
-            validated.push(pattern);
+            let trimmed = trim_rule_end(&pattern);
+            check_one_rule(&pattern, trimmed)?;
+            validated.push(trimmed.to_owned());
         }
         compile_patterns(validated)
     }
@@ -129,8 +130,8 @@ impl ExcludePatterns {
 
 /// Compiles `bytes` as the `.gitignore` rules of `dir` after stripping leading UTF-8 BOMs.
 ///
-/// Invalid UTF-8, unsupported POSIX named character classes, and rule-set compilation failures
-/// return an error message. POSIX classes are rejected before other invalid globs are skipped.
+/// Invalid UTF-8, unsupported POSIX named character classes, invalid globs (except unclosed `[`,
+/// which Git treats as literal/non-matching), and rule-set compilation failures return an error.
 pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, String> {
     let text = str::from_utf8(bytes).map_err(|err| err.to_string())?;
     // Matches `ignore::gitignore`: every leading BOM on the first line is stripped.
@@ -140,8 +141,9 @@ pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, S
         if has_posix_class(line) {
             return Err(format!("line {}: {UNSUPPORTED_POSIX_CLASS}", index + 1));
         }
-        // An invalid glob line is skipped; the other lines still apply.
-        let _ = builder.add_line(None, trim_rule_end(line));
+        builder
+            .add_line(None, trim_rule_end(line))
+            .map_err(|err| format!("line {}: {err}", index + 1))?;
     }
     builder.build().map_err(|err| err.to_string())
 }
@@ -282,7 +284,7 @@ fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainErro
     let mut builder = user_builder();
     for pattern in &patterns {
         builder
-            .add_line(None, trim_rule_end(pattern))
+            .add_line(None, pattern)
             .map_err(|err| invalid_pattern(pattern, err))?;
     }
     let rules = builder
@@ -309,6 +311,14 @@ mod tests {
     use super::*;
     use crate::core::error::ErrorDetail;
     use crate::core::path::{AdmittedDir, admit_dir, classify_leaf};
+
+    #[test]
+    fn exclude_patterns_equality_ignores_unquoted_trailing_whitespace() -> Result<(), DomainError> {
+        let trimmed = ExcludePatterns::new(["*.log"])?;
+        let untrimmed = ExcludePatterns::new(["*.log   "])?;
+        assert_eq!(trimmed, untrimmed);
+        Ok(())
+    }
 
     /// Whether `patterns` reject the path as the walk and the classifier apply it: a directory is
     /// rejected when admitting it returns `Ok(None)`, and a file when it classifies as `None` (Ignored).
@@ -498,8 +508,8 @@ mod tests {
         let bom = compile_gitignore(dir, "\u{feff}*.bak\n".as_bytes()).expect("BOM line parses");
         assert!(bom.matched("root/x.bak", false).is_ignore());
 
-        let invalid = compile_gitignore(dir, b"[\n*.dat\n").expect("invalid glob line is skipped");
-        assert!(invalid.matched("root/z.dat", false).is_ignore());
+        let dat = compile_gitignore(dir, b"[\n*.dat\n").expect("valid gitignore lines parse");
+        assert!(dat.matched("root/z.dat", false).is_ignore());
 
         // Every leading BOM is stripped, matching `ignore::gitignore`.
         let double_bom = compile_gitignore(dir, "\u{feff}\u{feff}*.bak\n".as_bytes())

@@ -38,11 +38,7 @@ pub(in crate::shell) fn collect<R: Read>(
     let mut selector = Selector::new();
     let mut content_scratch = Vec::with_capacity(32 * 1024);
 
-    loop {
-        meter.arm();
-        let next = entries.next();
-        meter.disarm();
-        let Some(entry_res) = next else { break };
+    while let Some(entry_res) = meter.with_header_budget(|| entries.next()) {
         let mut entry = entry_res.map_err(|err: io::Error| meter.stream_error(&err))?;
         content_scratch.clear();
         match entry.header().entry_type() {
@@ -57,7 +53,7 @@ pub(in crate::shell) fn collect<R: Read>(
             }
             EntryType::Regular | EntryType::Continuous => {
                 selector = match normalize_tar_entry_path(&entry.path_bytes(), exclude)? {
-                    Some(Candidate::Unstorable(path)) => selector.admit_unstorable(path)?,
+                    Some(Candidate::Unstorable) => selector.admit_unstorable(),
                     Some(Candidate::Valid(path, ())) => {
                         let pending = selector.admit_file(path)?;
                         let bytes = if entry.size() > MAX_FILE_SIZE {
@@ -128,9 +124,9 @@ enum MeterState {
     Overrun(Overrun),
 }
 
-/// Byte meters on the decompressed stream. The header budget (I-05) is armed before an `Entries::next`
-/// call and disarmed after it, so only the reads tar makes for headers and extension bodies count
-/// against it. The total counts physical reads and reconstructed sparse holes.
+/// Byte meters on the decompressed stream. The header budget (I-05) is scoped to each `Entries::next`
+/// call via [`StreamMeter::with_header_budget`], so only the reads tar makes for headers and
+/// extension bodies count against it. The total counts physical reads and reconstructed sparse holes.
 struct StreamMeter {
     state: Cell<MeterState>,
 }
@@ -154,12 +150,17 @@ impl StreamMeter {
         }
     }
 
-    fn arm(&self) {
+    /// Arms `ARCHIVE_MAX_HEADER_BYTES` for the duration of `f` and disarms it on exit.
+    fn with_header_budget<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Disarm<'a>(&'a StreamMeter);
+        impl Drop for Disarm<'_> {
+            fn drop(&mut self) {
+                self.0.set_header_budget(None);
+            }
+        }
         self.set_header_budget(Some(ARCHIVE_MAX_HEADER_BYTES));
-    }
-
-    fn disarm(&self) {
-        self.set_header_budget(None);
+        let _disarm = Disarm(self);
+        f()
     }
 
     /// Decompressed bytes and reconstructed sparse holes charged so far.
@@ -295,17 +296,16 @@ mod tests {
         let cap = meter.read_cap(usize::MAX).unwrap();
         assert_eq!(meter.record(cap as u64), Err(Overrun::Decompressed));
         assert_eq!(meter.read_cap(1), Err(Overrun::Decompressed));
-        meter.disarm();
-        meter.arm();
-        assert_eq!(meter.read_cap(1), Err(Overrun::Decompressed));
+        meter.with_header_budget(|| {
+            assert_eq!(meter.read_cap(1), Err(Overrun::Decompressed));
+        });
         assert!(matches!(
             meter.stream_error(&io::Error::other("wrapped")),
             IngestError::Domain(DomainError::InvalidMetadata(_))
         ));
 
         let budget = StreamMeter::new();
-        budget.arm();
-        budget.disarm();
+        budget.with_header_budget(|| ());
         assert_eq!(
             budget.record(ARCHIVE_MAX_DECOMPRESSED_BYTES - MAX_FILE_SIZE / 2),
             Ok(())
@@ -513,12 +513,11 @@ mod tests {
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 2);
 
+        // Unstorable paths are counted as skipped without participating in duplicate path checks.
         let duplicate = raw_paths(&[b"r1/src/\xff/file", b"r2//src/./\xff/file"]);
-        let err = collect_default(&duplicate, "test", None).unwrap_err();
-        assert!(
-            matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(detail)) if detail.contains("duplicate entry path")),
-            "{err:?}"
-        );
+        let result = collect_default(&duplicate, "test", None).unwrap();
+        assert_eq!(result.files.len(), 0);
+        assert_eq!(result.skipped, 2);
     }
 
     #[test]
@@ -679,8 +678,7 @@ mod tests {
         let member = [b'a'; 1024];
         let stream = gzip_members(&[&member, &member]);
         let meter = StreamMeter::new();
-        meter.arm();
-        meter.disarm();
+        meter.with_header_budget(|| ());
         let mut reader = Metered {
             inner: flate2::read::MultiGzDecoder::new(stream.as_slice()),
             meter: &meter,

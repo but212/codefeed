@@ -51,7 +51,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 - `-V`, `--version`: Print `codefeed <version>` and exit `0`.
 - `--`: Treat subsequent arguments as positionals.
 
-**Parsing rules:** Options may appear before or after `<SOURCE>` up to `--`. Value options take either an inline value (`--format=xml`, `-o=output.txt`; may start with `-`, e.g. `--output=-notes.txt`) or the next token (may not start with `-`, except `-o -`); tokens in a separate value position are never parsed as options (even when rejected, as in `--output --help`). Among tokens parsed as options, the first `-h`/`--help` or `-V`/`--version` wins and preempts other argument errors.
+**Parsing rules:** Options may appear before or after `<SOURCE>` up to `--`. Value options take either an inline value (`--format=xml`, `-o=output.txt`) or the next token, and both forms accept `-`-prefixed values (e.g. `--output=-notes.txt`, `-o -notes.txt`); tokens in a separate value position are always consumed as values and never parsed as options (so `--output --help` sets `--output` to `--help`). Among tokens parsed as options, the first `-h`/`--help` or `-V`/`--version` wins and preempts other argument errors.
 
 ### Examples
 
