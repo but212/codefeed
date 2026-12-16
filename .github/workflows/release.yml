@@ -56,8 +56,8 @@ jobs:
               }
             }
             flag { print }
-          ' CHANGELOG.md > RELEASE_NOTES.md
-          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
+          ' CHANGELOG.md > "${{ runner.temp }}/RELEASE_NOTES.md"
+          if ! grep -q '[^[:space:]]' "${{ runner.temp }}/RELEASE_NOTES.md"; then
             echo "Error: CHANGELOG.md does not contain a non-empty entry for version $TAG_VERSION"
             exit 1
           fi
@@ -67,7 +67,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-notes
-          path: RELEASE_NOTES.md
+          path: ${{ runner.temp }}/RELEASE_NOTES.md
           if-no-files-found: error
 
       - name: Run test suite
