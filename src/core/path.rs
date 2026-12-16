@@ -34,10 +34,10 @@ pub(crate) enum Candidate<B = ()> {
     Unstorable,
 }
 
-/// A directory that passed hidden, user-exclusion, and depth (`<= MAX_PATH_DEPTH`) checks.
+/// A directory whose ancestors passed structural and exclusion checks.
 ///
-/// Built only by [`AdmittedDir::root`] and [`admit_dir`], so holding one guarantees every ancestor
-/// was checked and `depth <= MAX_PATH_DEPTH`.
+/// Built only by [`AdmittedDir::root`] and [`admit_dir`]; leaf depth (`<= max_path_depth`) is
+/// enforced later by [`classify_leaf`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedDir {
     depth: usize,

@@ -41,8 +41,7 @@ fn estimate_tokens(bytes: &[u8]) -> usize {
 
 /// In-memory buffer with value-passing operations, bounded by `limit`.
 ///
-/// `bytes.len() <= limit` holds because `push_bytes` and `io::Write::write` are the only growth paths.
-/// Outside `cfg(test)`, [`BoundedBuffer::with_capacity`] uses [`MAX_OUTPUT_SIZE`].
+/// `bytes.len() <= limit` holds because `push_bytes` is the only growth path.
 #[derive(Debug)]
 #[must_use]
 struct BoundedBuffer {

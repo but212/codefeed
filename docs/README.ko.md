@@ -48,7 +48,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 - `-o`, `--output <PATH|->`: 출력 대상 (기본값: `digest.txt`; `-`는 stdout으로 스트리밍).
 - `-r`, `--ref <BRANCH|TAG|COMMIT>`: GitHub 리비전 (기본값: 기본 브랜치). 빈 문자열, 공백 전용, `.`, `..`은 거부됩니다.
 - `-f`, `--format <text|xml>`: 다이제스트 포맷 (기본값: `text`).
-- `-x`, `--exclude <PATTERN>`: 소스 루트 기준 `.gitignore` 형식 패턴과 일치하는 경로를 제외합니다(반복 지정 가능, 지정 순서대로 적용; 유효하지 않거나 빈 패턴은 사용법 오류; 문법: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
+- `-x`, `--exclude <PATTERN>`: 소스 루트 기준 `.gitignore` 형식 패턴과 일치하는 경로를 제외합니다(반복 지정 가능, 지정 순서대로 적용; 유효하지 않은 패턴은 사용법 오류이며 빈 줄과 `#` 주석은 무효 규칙으로 처리; 문법: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: 사용법을 출력하고 `0`으로 종료합니다.
 - `-V`, `--version`: `codefeed <version>`을 출력하고 `0`으로 종료합니다.
 - `--`: 이후 인수를 위치 인수로 처리합니다.

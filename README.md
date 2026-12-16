@@ -46,7 +46,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 - `-o`, `--output <PATH|->`: Destination (default: `digest.txt`; `-` streams to stdout).
 - `-r`, `--ref <BRANCH|TAG|COMMIT>`: GitHub revision (default: default branch). Rejects empty, whitespace-only, `.`, and `..`.
 - `-f`, `--format <text|xml>`: Digest format (default: `text`).
-- `-x`, `--exclude <PATTERN>`: Drop paths matching a `.gitignore`-style pattern relative to source root (repeatable, applied in order; invalid or empty patterns are usage errors; syntax: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
+- `-x`, `--exclude <PATTERN>`: Drop paths matching a `.gitignore`-style pattern relative to source root (repeatable, applied in order; invalid patterns are usage errors, while blank lines and `#` comments act as no-ops; syntax: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: Print usage and exit `0`.
 - `-V`, `--version`: Print `codefeed <version>` and exit `0`.
 - `--`: Treat subsequent arguments as positionals.
