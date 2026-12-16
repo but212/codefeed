@@ -25,12 +25,11 @@ pub(crate) fn classify_test_path(raw: &[u8]) -> path::Candidate<()> {
     let mut leaf = parts.next().expect("non-empty path");
     let mut dir = path::AdmittedDir::root();
     for next in parts {
-        dir = path::admit_dir(dir, leaf, &exclude, "test")
-            .expect("valid dir")
-            .expect("non-ignored dir");
+        dir = path::admit_dir(dir, leaf, &exclude).expect("non-ignored dir");
         leaf = next;
     }
-    path::classify_leaf(&dir, leaf, &exclude)
+    path::classify_leaf(&dir, leaf, &exclude, policy::MAX_PATH_DEPTH)
+        .expect("within depth limit")
         .unwrap_or_else(|| panic!("expected non-ignored test path for {raw:?}"))
 }
 
@@ -43,7 +42,9 @@ pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
     }
 }
 
+pub(crate) mod archive;
 pub(crate) mod cli;
+pub(crate) mod config;
 pub(crate) mod error;
 pub(crate) mod github;
 pub(crate) mod path;

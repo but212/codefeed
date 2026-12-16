@@ -77,7 +77,7 @@ pub enum DomainError {
     /// CLI usage error or missing argument.
     Usage(ErrorDetail),
     /// Candidate file budget exceeded.
-    CandidateLimitExceeded(LimitExceededError),
+    CandidateLimitExceeded(Box<LimitExceededError>),
     /// Source string or CLI argument is syntactically invalid.
     InvalidSource(ErrorDetail),
     /// Source scheme or host is unsupported (e.g. non-GitHub remote or SSH).
@@ -85,8 +85,10 @@ pub enum DomainError {
     /// Repository metadata or API response payload is malformed.
     InvalidMetadata(ErrorDetail),
     /// Rendered digest exceeds the maximum allowed output size.
-    OutputTooLarge(LimitExceededError),
+    OutputTooLarge(Box<LimitExceededError>),
 }
+
+const _: () = assert!(size_of::<DomainError>() <= 32);
 
 impl DomainError {
     /// Constructs a [`Usage`](Self::Usage) error. The message is sanitized because it may echo user input.
@@ -102,10 +104,10 @@ impl DomainError {
         limit: usize,
         largest_directories: &[(&str, usize)],
     ) -> Self {
-        Self::CandidateLimitExceeded(LimitExceededError {
+        Self::CandidateLimitExceeded(Box::new(LimitExceededError {
             limit: limit as u64,
             largest: sanitized_counts(largest_directories),
-        })
+        }))
     }
 
     /// Constructs an [`InvalidSource`](Self::InvalidSource) error. The message is sanitized because it may echo user input.
@@ -130,10 +132,10 @@ impl DomainError {
     /// The file names are sanitized.
     #[cold]
     pub(crate) fn output_too_large(limit: u64, largest_files: &[(&str, usize)]) -> Self {
-        Self::OutputTooLarge(LimitExceededError {
+        Self::OutputTooLarge(Box::new(LimitExceededError {
             limit,
             largest: sanitized_counts(largest_files),
-        })
+        }))
     }
 }
 
@@ -165,13 +167,14 @@ impl Display for DomainError {
                 write!(f, "invalid repository metadata: {message}")
             }
             Self::OutputTooLarge(err) => {
-                let limit_mib = err.limit / (1024 * 1024);
-                write!(f, "digest exceeds the {limit_mib} MiB output limit")?;
+                f.write_str("digest exceeds the ")?;
+                fmt_size(f, u128::from(err.limit))?;
+                f.write_str(" output limit")?;
                 if !err.largest.is_empty() {
                     write!(f, "\nlargest files:")?;
                     for (path, size) in &err.largest {
                         write!(f, "\n  - {path} (")?;
-                        fmt_size(f, *size)?;
+                        fmt_size(f, *size as u128)?;
                         f.write_str(")")?;
                     }
                 }
@@ -182,18 +185,17 @@ impl Display for DomainError {
 }
 
 /// Formats `bytes` as a human-readable size (B/KiB/MiB, one decimal, exact ties rounded to even).
-fn fmt_size(f: &mut impl fmt::Write, bytes: usize) -> fmt::Result {
+fn fmt_size(f: &mut impl fmt::Write, bytes: u128) -> fmt::Result {
     const KIB: u128 = 1024;
     const MIB: u128 = 1024 * 1024;
 
-    let b = bytes as u128;
-    if b < KIB {
-        return write!(f, "{b} B");
+    if bytes < KIB {
+        return write!(f, "{bytes} B");
     }
 
     // Match the previous one-decimal formatter: round exact ties to even.
     let tenths = |unit: u128| {
-        let (quotient, remainder) = (b * 10 / unit, b * 10 % unit);
+        let (quotient, remainder) = (bytes * 10 / unit, bytes * 10 % unit);
         quotient
             + u128::from(
                 remainder > unit / 2 || (remainder == unit / 2 && !quotient.is_multiple_of(2)),
@@ -219,7 +221,7 @@ mod tests {
     fn format_size_boundary_cases() {
         fn formatted_size(bytes: usize) -> String {
             let mut out = String::new();
-            fmt_size(&mut out, bytes).expect("format into String");
+            fmt_size(&mut out, bytes as u128).expect("format into String");
             out
         }
 
@@ -283,7 +285,15 @@ mod tests {
 
         assert_eq!(
             DomainError::output_too_large(7 * 1024 * 1024, &[]).to_string(),
-            "digest exceeds the 7 MiB output limit"
+            "digest exceeds the 7.0 MiB output limit"
+        );
+        assert_eq!(
+            DomainError::output_too_large(512, &[]).to_string(),
+            "digest exceeds the 512 B output limit"
+        );
+        assert_eq!(
+            DomainError::output_too_large(1536, &[]).to_string(),
+            "digest exceeds the 1.5 KiB output limit"
         );
 
         let candidates =
@@ -302,7 +312,7 @@ mod tests {
         assert_eq!(
             output,
             format!(
-                "digest exceeds the {mib} MiB output limit\nlargest files:\n  - f\u{FFFD}[31m .txt (1 B)"
+                "digest exceeds the {mib}.0 MiB output limit\nlargest files:\n  - f\u{FFFD}[31m .txt (1 B)"
             )
         );
     }

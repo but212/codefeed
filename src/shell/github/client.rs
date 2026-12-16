@@ -20,7 +20,7 @@ use crate::core::github::{
 use crate::core::policy::{
     ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
 };
-use crate::shell::{IngestError, write_stderr_line};
+use crate::shell::io::{IngestError, write_stderr_line};
 
 const GITHUB_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
@@ -43,11 +43,8 @@ fn build_agent() -> Agent {
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
-    let auth_header = is_github_api_url(url)
-        .then(|| resolve_token_with(|k| env::var(k).ok()))
-        .flatten();
     let mut attempt_count = 0usize;
-    let policy = RequestPolicy::new(url, auth_header.as_ref());
+    let policy = RequestPolicy::new(url, || resolve_token_with(|k| env::var(k).ok()));
     loop {
         let attempt = match policy.apply(agent.get(url)).call() {
             Ok(resp) if resp.status().is_success() => {
@@ -68,15 +65,15 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
 }
 
 /// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-06).
-enum RequestPolicy<'a> {
-    GithubApi(Option<&'a Zeroizing<String>>),
+enum RequestPolicy {
+    GithubApi(Option<Zeroizing<String>>),
     External,
 }
 
-impl<'a> RequestPolicy<'a> {
-    fn new(url: &str, configured_token: Option<&'a Zeroizing<String>>) -> Self {
+impl RequestPolicy {
+    fn new(url: &str, resolve_token: impl FnOnce() -> Option<Zeroizing<String>>) -> Self {
         if is_github_api_url(url) {
-            Self::GithubApi(configured_token)
+            Self::GithubApi(resolve_token())
         } else {
             Self::External
         }
@@ -166,12 +163,12 @@ impl Attempt {
                     .into_reader()
                     .take(GITHUB_ERROR_BODY_BYTES)
                     .read_to_end(&mut body_bytes);
-                IngestError::Api(api_error(
+                IngestError::Api(Box::new(api_error(
                     status.as_u16(),
                     &body_bytes,
                     rate_limit.retry_after(),
                     auth,
-                ))
+                )))
             }
             Self::Transport(error) => IngestError::Http(ErrorDetail::new(error.to_string())),
         }
@@ -541,9 +538,9 @@ mod tests {
         const NON_API_URL: &str = "https://codeload.github.com/foo/bar/tar.gz";
 
         let agent = build_agent();
-        let mut auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
+        let auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
 
-        let policy_with = |url| RequestPolicy::new(url, auth_header.as_ref());
+        let policy_with = |url| RequestPolicy::new(url, || auth_header.clone());
         assert_eq!(policy_with(NON_API_URL).auth(), Auth::Anonymous);
         let non_api = policy_with(NON_API_URL).apply(agent.get(NON_API_URL));
         let non_api_headers = non_api.headers_ref();
@@ -565,8 +562,7 @@ mod tests {
             Some(GITHUB_API_VERSION)
         );
 
-        auth_header = None;
-        let policy_without = |url| RequestPolicy::new(url, auth_header.as_ref());
+        let policy_without = |url| RequestPolicy::new(url, || None);
         assert_eq!(policy_without(NON_API_URL).auth(), Auth::Anonymous);
         assert_eq!(policy_without(API_URL).auth(), Auth::Anonymous);
         let api_no_auth = policy_without(API_URL).apply(agent.get(API_URL));

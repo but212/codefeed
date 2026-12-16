@@ -6,9 +6,9 @@ use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::core::config::OutputTarget;
 use crate::core::error::DomainError;
-use crate::core::source::OutputTarget;
-use crate::shell::{IngestError, io_error_at, sanitized_io_error};
+use crate::shell::io::{IngestError, io_error_at, sanitized_io_error};
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 

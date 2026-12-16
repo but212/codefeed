@@ -6,10 +6,11 @@ mod archive;
 pub(in crate::shell) mod archive;
 mod client;
 
-use crate::core::github::{GithubName, GithubOwner, repository_url, tarball_url};
-use crate::core::policy::ExcludePatterns;
+use crate::core::github::{repository_url, tarball_url};
+use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::selector::CollectionResult;
-use crate::shell::IngestError;
+use crate::core::source::{GithubName, GithubOwner};
+use crate::shell::io::IngestError;
 
 /// Collects files from a remote GitHub repository via streaming tarball download.
 /// `api_base` is the API origin, `GITHUB_API_BASE_URL` in production.
@@ -19,11 +20,12 @@ pub(super) fn collect(
     repo: &GithubName,
     reference: Option<&str>,
     exclude: &ExcludePatterns,
+    limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
     let url = tarball_url(api_base, owner, repo, reference);
     let reader = client::stream_url(&url)?;
     let label = repository_url(owner, repo);
-    archive::collect(reader, label, reference, exclude)
+    archive::collect(reader, label, reference, exclude, limits)
 }
 
 #[cfg(test)]
@@ -69,6 +71,7 @@ mod tests {
             &repo,
             Some("main"),
             &ExcludePatterns::default(),
+            Limits::default(),
         )
         .expect("github collection succeeds");
         assert_eq!(basic.label, "https://github.com/test-owner/test-repo");
@@ -81,8 +84,15 @@ mod tests {
         assert_eq!(basic_files, [("file.txt", "hello github")]);
 
         let exclude = ExcludePatterns::new(["*.log"]).expect("valid exclude");
-        let with_pax = collect(&server.url(""), &owner, &repo, Some("feature/x"), &exclude)
-            .expect("github collection succeeds");
+        let with_pax = collect(
+            &server.url(""),
+            &owner,
+            &repo,
+            Some("feature/x"),
+            &exclude,
+            Limits::default(),
+        )
+        .expect("github collection succeeds");
         assert_eq!(
             with_pax.revision.as_deref(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
@@ -96,6 +106,7 @@ mod tests {
             &repo,
             None,
             &ExcludePatterns::default(),
+            Limits::default(),
         ) else {
             panic!("expected 404 to fail collection");
         };
@@ -107,6 +118,7 @@ mod tests {
             &repo,
             None,
             &ExcludePatterns::default(),
+            Limits::default(),
         ) else {
             panic!("expected mid-body stream drop to fail");
         };

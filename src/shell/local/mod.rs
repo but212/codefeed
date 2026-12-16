@@ -11,7 +11,7 @@
 mod walk;
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,12 +20,10 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::core::error::DomainError;
 use crate::core::path::Candidate;
-use crate::core::policy::{
-    ExcludePatterns, LOCAL_CHANNEL_CAPACITY, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_LOCAL_WORKERS,
-};
+use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
 use crate::core::selector::{CollectionResult, Selector};
+use crate::shell::io::{IngestError, io_error_at, read_capped_into};
 use crate::shell::local::walk::Walk;
-use crate::shell::{IngestError, io_error_at};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -35,10 +33,17 @@ pub(super) fn collect(
     root: &Path,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
+    limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = repository_name(&canonical_root).to_string();
-    let selector = collect_with_selector(&canonical_root, output, exclude, Selector::new())?;
+    let selector = collect_with_selector(
+        &canonical_root,
+        output,
+        exclude,
+        limits,
+        Selector::with_limits(limits),
+    )?;
 
     Ok(selector.finish(label, None)?)
 }
@@ -93,16 +98,18 @@ fn collect_with_selector(
     root: &Path,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
+    limits: Limits,
     selector: Selector,
 ) -> Result<Selector, IngestError> {
     let aborted = AtomicBool::new(false);
-    let walker = Walk::new(root, output, exclude, &aborted)?;
+    let walker = Walk::new(root, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
     let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
+    let max_file_size = limits.max_file_size;
     std::thread::scope(|s| {
         for _ in 0..local_worker_count(std::thread::available_parallelism()) {
-            s.spawn(|| run_worker(&jobs, &aborted, read_candidate));
+            s.spawn(|| run_worker(&jobs, &aborted, |path| read_candidate(path, max_file_size)));
         }
         // Senders move into the producer, so they drop before the workers are joined.
         s.spawn(move || {
@@ -186,7 +193,7 @@ fn local_worker_count(available: io::Result<NonZeroUsize>) -> usize {
 /// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
 /// metadata, open, or read (`is_unavailable_file`) or over `MAX_FILE_SIZE_USIZE` is
 /// [`ReadOutcome::Skipped`].
-fn read_candidate(entry_path: &Path) -> WorkerReply {
+fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     let meta = match fs::symlink_metadata(entry_path) {
         Ok(m) => m,
         // Unlinked or locked after discovery: the selector counts it as skipped.
@@ -200,31 +207,22 @@ fn read_candidate(entry_path: &Path) -> WorkerReply {
         return Ok(ReadOutcome::NotRegular);
     }
 
-    let Ok(capacity) = usize::try_from(meta.len()) else {
-        return Ok(ReadOutcome::Skipped);
-    };
-    if capacity > MAX_FILE_SIZE_USIZE {
+    if meta.len() > max_file_size {
         return Ok(ReadOutcome::Skipped);
     }
+    let capacity = usize::try_from(meta.len()).unwrap_or(0);
 
     let file = match fs::File::open(entry_path) {
         Ok(f) => f,
         Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
         Err(err) => return Err(io_error_at(entry_path, &err)),
     };
-    match read_capped(file, capacity) {
-        Ok(buf) => Ok(ReadOutcome::Bytes(buf)),
+    let mut buf = Vec::with_capacity(capacity);
+    match read_capped_into(file, max_file_size.saturating_add(1), &mut buf) {
+        Ok(()) => Ok(ReadOutcome::Bytes(buf)),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
         Err(err) => Err(io_error_at(entry_path, &err)),
     }
-}
-
-/// Reads at most `MAX_FILE_SIZE + 1` bytes; the extra byte lets callers detect overflow.
-/// `capacity` is the initial buffer size hint.
-fn read_capped(file: fs::File, capacity: usize) -> io::Result<Vec<u8>> {
-    let mut buf = Vec::with_capacity(capacity);
-    file.take(MAX_FILE_SIZE + 1).read_to_end(&mut buf)?;
-    Ok(buf)
 }
 
 /// Errors that make one file unavailable without invalidating the walk. Applied at metadata, open,
@@ -252,9 +250,11 @@ mod tests {
 
     use tar::EntryType;
 
-    use crate::core::path::{AdmittedDir, classify_leaf};
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::{DigestFormat, OutputTarget, RunConfig, Source};
+    use crate::core::config::{DigestFormat, OutputTarget, RunConfig};
+    use crate::core::path::{AdmittedDir, classify_leaf};
+    use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    use crate::core::source::Source;
     use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
@@ -309,7 +309,7 @@ mod tests {
     }
 
     fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
-        collect(root, None, &ExcludePatterns::default())
+        collect(root, None, &ExcludePatterns::default(), Limits::default())
     }
 
     #[test]
@@ -341,7 +341,7 @@ mod tests {
             fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
             fs::write(file, body)?;
         }
-        let local = collect(&root, None, &exclude)?;
+        let local = collect(&root, None, &exclude, Limits::default())?;
 
         let names: Vec<String> = entries
             .iter()
@@ -353,7 +353,13 @@ mod tests {
             .map(|(name, (_, body))| (name.as_str(), body, EntryType::Regular))
             .collect();
         let tarball = gzip_tarball(&tar_entries);
-        let remote = archive::collect(tarball.as_slice(), "owner/repo", None, &exclude)?;
+        let remote = archive::collect(
+            tarball.as_slice(),
+            "owner/repo",
+            None,
+            &exclude,
+            Limits::default(),
+        )?;
 
         let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();
         let remote_paths: Vec<&str> = remote.files.iter().map(|f| f.path).collect();
@@ -635,19 +641,28 @@ mod tests {
 
         // Exact-limit file is read in full; one byte over the limit is skipped at metadata.
         assert!(matches!(
-            read_candidate(&exact)?,
+            read_candidate(&exact, crate::core::policy::MAX_FILE_SIZE)?,
             ReadOutcome::Bytes(bytes) if bytes.len() == MAX_FILE_SIZE_USIZE
         ));
-        assert!(matches!(read_candidate(&over)?, ReadOutcome::Skipped));
         assert!(matches!(
-            read_candidate(&kib)?,
+            read_candidate(&over, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::Skipped
+        ));
+        assert!(matches!(
+            read_candidate(&kib, crate::core::policy::MAX_FILE_SIZE)?,
             ReadOutcome::Bytes(bytes) if bytes == kib_payload
         ));
         // Unlinked after discovery is unavailable, not an abort.
-        assert!(matches!(read_candidate(&missing)?, ReadOutcome::Skipped));
+        assert!(matches!(
+            read_candidate(&missing, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::Skipped
+        ));
         let sub = root.join("subdir");
         fs::create_dir(&sub)?;
-        assert!(matches!(read_candidate(&sub)?, ReadOutcome::NotRegular));
+        assert!(matches!(
+            read_candidate(&sub, crate::core::policy::MAX_FILE_SIZE)?,
+            ReadOutcome::NotRegular
+        ));
         Ok(())
     }
 
@@ -673,7 +688,8 @@ mod tests {
         make_fifo(&fifo)?;
 
         let is_not_regular = run_with_timeout(move || {
-            read_candidate(&fifo).map(|obs| matches!(obs, ReadOutcome::NotRegular))
+            read_candidate(&fifo, crate::core::policy::MAX_FILE_SIZE)
+                .map(|obs| matches!(obs, ReadOutcome::NotRegular))
         });
         assert!(is_not_regular?, "a FIFO is not a candidate");
         Ok(())
@@ -694,8 +710,13 @@ mod tests {
         fs::write(root.join("B.txt"), "content")?;
         fs::write(root.join("src.rs"), "content")?;
 
-        let selector =
-            collect_with_selector(&root, None, &ExcludePatterns::default(), Selector::new())?;
+        let selector = collect_with_selector(
+            &root,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+            Selector::new(),
+        )?;
         let arrived: Vec<String> = selector
             .finish("test".into(), None)?
             .files
@@ -716,10 +737,11 @@ mod tests {
         let mut selector = Selector::new();
         for index in 0..MAX_FILE_COUNT {
             let name = format!("pad_{index}");
-            let Some(Candidate::Valid(path, ())) = classify_leaf(
+            let Ok(Some(Candidate::Valid(path, ()))) = classify_leaf(
                 &AdmittedDir::root(),
                 name.as_bytes(),
                 &ExcludePatterns::default(),
+                crate::core::policy::MAX_PATH_DEPTH,
             ) else {
                 unreachable!();
             };
@@ -742,7 +764,13 @@ mod tests {
             } else {
                 Selector::new()
             };
-            collect_with_selector(&root, None, &ExcludePatterns::default(), selector)
+            collect_with_selector(
+                &root,
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
+                selector,
+            )
         };
         assert!(
             matches!(run(false), Err(IngestError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
@@ -762,7 +790,13 @@ mod tests {
             fs::write(root.join(format!("file_{file_index:03}.txt")), "content")?;
         }
 
-        let err = collect_with_selector(&root, None, &ExcludePatterns::default(), full_selector());
+        let err = collect_with_selector(
+            &root,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+            full_selector(),
+        );
         assert!(err.is_err());
         Ok(())
     }
@@ -819,10 +853,11 @@ mod tests {
         let res = settle(Selector::new(), slot);
         assert!(res.is_err());
 
-        let Some(Candidate::Valid(valid_path, ())) = classify_leaf(
+        let Ok(Some(Candidate::Valid(valid_path, ()))) = classify_leaf(
             &AdmittedDir::root(),
             b"test.txt",
             &ExcludePatterns::default(),
+            crate::core::policy::MAX_PATH_DEPTH,
         ) else {
             unreachable!();
         };
@@ -858,9 +893,12 @@ mod tests {
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let Some(Candidate::Unstorable) =
-            classify_leaf(&AdmittedDir::root(), b"\xff", &ExcludePatterns::default())
-        else {
+        let Ok(Some(Candidate::Unstorable)) = classify_leaf(
+            &AdmittedDir::root(),
+            b"\xff",
+            &ExcludePatterns::default(),
+            crate::core::policy::MAX_PATH_DEPTH,
+        ) else {
             unreachable!();
         };
         let unstorable = dispatch(Ok(Candidate::Unstorable), &job_tx);

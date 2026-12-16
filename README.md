@@ -78,7 +78,7 @@ codefeed -- -my-directory
 
 Every entry falls into one of three disjoint outcomes ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)):
 
-- **Excluded** (dropped silently, omitted from skipped counts, never read): Non-regular entries (symlinks, etc.) and path/name-only exclusions — hidden segments (`.`-prefixed, excluding source root), dependency lockfiles and sensitive credential/key names ([`src/core/policy/mod.rs`](src/core/policy/mod.rs)), in-tree `.gitignore` (local only), and `--exclude`. Filtering never inspects file contents; keep secrets in ordinary-named files out via `.gitignore` or `--exclude` ([`SECURITY.md`](SECURITY.md#non-goals)).
+- **Excluded** (dropped silently, omitted from skipped counts, never read): Non-regular entries (symlinks, etc.) and path/name-only exclusions — hidden segments (`.`-prefixed, excluding source root) and dependency lockfiles (both re-includable via `--exclude '!<pattern>'`), sensitive credential/key names including `.env*` ([`src/core/policy/mod.rs`](src/core/policy/mod.rs)), in-tree `.gitignore` (local only), and `--exclude`. Filtering never inspects file contents; keep secrets in ordinary-named files out via `.gitignore` or `--exclude` ([`SECURITY.md`](SECURITY.md#non-goals)).
 - **Skipped** (counted in summary): Regular files failing per-entry checks — exceeding `MAX_FILE_SIZE` or `MAX_PATH_BYTES`, non-UTF-8 paths, binary (NUL) or invalid UTF-8 contents, or unreadable/locked files.
 - **Included**: All remaining valid UTF-8 regular files.
 
@@ -87,7 +87,7 @@ Every entry falls into one of three disjoint outcomes ([`context.md`](context.md
 Values and enforcement: [`src/core/policy/mod.rs`](src/core/policy/mod.rs). Timeouts and retries: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **Per-entry limits skip** (counted in summary): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
-- **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (including empty local directories), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `ARCHIVE_MAX_HEADER_BYTES` (even for entries that would be excluded), and `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
+- **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (when a non-ignored candidate is reached), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `ARCHIVE_MAX_HEADER_BYTES` (even for entries that would be excluded), and `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
 - **Control-file exception**: Unsafe, unreadable, or oversized (`> MAX_FILE_SIZE`) `.gitignore` files abort the run rather than skipping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## GitHub Access & Trust

@@ -19,10 +19,10 @@ pub struct ExcludePatterns {
 
 impl Default for ExcludePatterns {
     fn default() -> Self {
-        Self {
+        compile_patterns(Vec::new()).unwrap_or_else(|_| Self {
             patterns: Vec::new(),
             rules: Gitignore::empty(),
-        }
+        })
     }
 }
 
@@ -51,11 +51,11 @@ impl ExcludePatterns {
         self.patterns.is_empty()
     }
 
-    /// Compiles `patterns` in order; each must yield exactly one rule.
+    /// Compiles `patterns` in order; blank lines, `#` comments, and bare `!` or `/` act as identity rules.
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::Usage`] for an invalid glob, empty/comment/bare-`!` pattern,
+    /// Returns [`DomainError::Usage`] for an invalid glob,
     /// unsupported POSIX character class (`[[:digit:]]`), or rule-set compilation failure.
     pub fn new<I, S>(patterns: I) -> Result<Self, DomainError>
     where
@@ -65,8 +65,20 @@ impl ExcludePatterns {
         let mut validated = Vec::new();
         for s in patterns {
             let pattern = s.into();
+            if has_posix_class(&pattern) {
+                return Err(invalid_pattern(&pattern, UNSUPPORTED_POSIX_CLASS));
+            }
             let trimmed = trim_rule_end(&pattern);
-            check_one_rule(&pattern, trimmed)?;
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let body = trimmed
+                .strip_prefix('!')
+                .unwrap_or(trimmed)
+                .trim_matches('/');
+            if body.is_empty() {
+                continue;
+            }
             validated.push(trimmed.to_owned());
         }
         compile_patterns(validated)
@@ -101,25 +113,26 @@ impl ExcludePatterns {
         compile_patterns(self.patterns)
     }
 
-    /// Advances `prefix` by `segment` and checks user exclusion patterns.
+    /// Advances `prefix` by `segment` and checks exclusion rules (default + user patterns).
     ///
-    /// Returns `Some(prefix)` when empty, `None` when excluded, or `Some(extended)` when admitted.
+    /// Returns `None` when excluded, or `Some(extended)` when admitted.
     /// Excluded directories prune all descendants (`!` cannot re-include them).
     #[must_use]
     pub(crate) fn advance(&self, prefix: String, segment: &[u8]) -> Option<String> {
-        if self.patterns.is_empty() {
-            return Some(prefix);
-        }
         let next = push_match_segment(prefix, segment);
         (!self.rules.matched(&next, true).is_ignore()).then_some(next)
     }
 
-    /// Returns `true` if leaf file `segment` directly under `parent_prefix` is excluded by user patterns.
+    /// Returns `true` if already-normalized directory path `path` is excluded.
+    #[must_use]
+    pub(crate) fn is_dir_ignored(&self, path: &str) -> bool {
+        self.rules.matched(path, true).is_ignore()
+    }
+
+    /// Returns `true` if leaf file `segment` directly under `parent_prefix` is excluded by
+    /// default or user patterns.
     #[must_use]
     pub(crate) fn excludes_leaf(&self, parent_prefix: &str, segment: &[u8]) -> bool {
-        if self.patterns.is_empty() {
-            return false;
-        }
         let sep = usize::from(!parent_prefix.is_empty());
         let mut path = String::with_capacity(parent_prefix.len() + sep + segment.len());
         path.push_str(parent_prefix);
@@ -194,28 +207,6 @@ fn push_match_segment(mut prefix: String, segment: &[u8]) -> String {
     prefix
 }
 
-/// Compiles one pattern and requires exactly one rule.
-///
-/// Rejects rules with an empty body after stripping `!` and `/` (e.g., `!`, `! `).
-fn check_one_rule(pattern: &str, rule: &str) -> Result<(), DomainError> {
-    let body = rule.strip_prefix('!').unwrap_or(rule).trim_matches('/');
-    if body.is_empty() {
-        return Err(no_rule(pattern));
-    }
-    if has_posix_class(pattern) {
-        return Err(invalid_pattern(pattern, UNSUPPORTED_POSIX_CLASS));
-    }
-    let single = user_builder()
-        .add_line(None, rule)
-        .and_then(|line| line.build())
-        .map_err(|err| invalid_pattern(pattern, err))?;
-    if single.len() == 1 {
-        Ok(())
-    } else {
-        Err(no_rule(pattern))
-    }
-}
-
 const UNSUPPORTED_POSIX_CLASS: &str = "POSIX character classes in globs are not supported";
 
 /// Detects named classes inside bracket expressions, which `globset` would match as literal text.
@@ -272,16 +263,28 @@ fn has_posix_class(pattern: &str) -> bool {
     false
 }
 
-/// Builder for user patterns, rooted at the source root. Unlike a `.gitignore` file, an unclosed `[`
-/// is an error here, since on the command line it is almost always a typo.
-fn user_builder() -> GitignoreBuilder {
-    let mut builder = GitignoreBuilder::new("");
-    builder.allow_unclosed_class(false);
-    builder
-}
+/// Conventional lockfiles excluded by default unless re-included via `--exclude '!<name>'`.
+const NOISE: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "go.sum",
+    "poetry.lock",
+    "Pipfile.lock",
+    "composer.lock",
+    "Gemfile.lock",
+];
 
 fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
-    let mut builder = user_builder();
+    let mut builder = GitignoreBuilder::new("");
+    for default_rule in std::iter::once(".*").chain(NOISE.iter().copied()) {
+        builder
+            .add_line(None, default_rule)
+            .map_err(|err| invalid_pattern(default_rule, err))?;
+    }
     for pattern in &patterns {
         builder
             .add_line(None, pattern)
@@ -291,13 +294,6 @@ fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainErro
         .build()
         .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))?;
     Ok(ExcludePatterns { patterns, rules })
-}
-
-fn no_rule(pattern: &str) -> DomainError {
-    invalid_pattern(
-        pattern,
-        "it matches nothing: blank lines, comments, and a bare '!' are not allowed",
-    )
 }
 
 fn invalid_pattern(pattern: &str, reason: impl std::fmt::Display) -> DomainError {
@@ -334,22 +330,25 @@ mod tests {
             };
             let mut dir = AdmittedDir::root();
             for next in filtered {
-                let Ok(Some(admitted)) = admit_dir(dir, leaf, patterns, "test path") else {
+                let Some(admitted) = admit_dir(dir, leaf, patterns) else {
                     return true;
                 };
                 dir = admitted;
                 leaf = next;
             }
-            return classify_leaf(&dir, leaf, patterns).is_none();
+            return !matches!(
+                classify_leaf(&dir, leaf, patterns, crate::core::policy::MAX_PATH_DEPTH),
+                Ok(Some(_))
+            );
         }
         let mut dir = AdmittedDir::root();
         for name in segments {
-            match admit_dir(dir, name, patterns, "test path") {
-                Ok(Some(admitted)) => dir = admitted,
-                _ => return true,
-            }
+            let Some(admitted) = admit_dir(dir, name, patterns) else {
+                return true;
+            };
+            dir = admitted;
         }
-        false
+        dir.depth() > crate::core::policy::MAX_PATH_DEPTH
     }
 
     /// Whether the user patterns exclude the path. It must be rejected with these patterns but not
@@ -360,10 +359,30 @@ mod tests {
     }
 
     #[test]
-    fn new_rejects_patterns_that_are_invalid_or_yield_no_rule() {
-        for pattern in [
-            "", "   ", "#note", "!", "! ", "!\t", "/ ", "!/ ", "[", "[\x1b[2J", "foo\\",
-        ] {
+    fn new_accepts_identity_and_unclosed_bracket_and_rejects_invalid_rules() {
+        // Blank lines, `#` comments, and bare `!` / `/` act as identity rules.
+        let identity = ExcludePatterns::new([
+            "",
+            "   ",
+            "#note",
+            "# comment",
+            "!",
+            "! ",
+            "!\t",
+            "/",
+            "/ ",
+            "!/",
+            "!/ ",
+        ])
+        .unwrap();
+        assert_eq!(identity, ExcludePatterns::default());
+        assert!(identity.is_empty());
+
+        // Unclosed `[` is accepted identically to `compile_gitignore` (literal/non-matching).
+        assert!(ExcludePatterns::new(["["]).is_ok());
+        assert!(ExcludePatterns::new(["[\x1b[2J"]).is_ok());
+
+        for pattern in ["foo\\", "\x1b[2Jfoo\\"] {
             let Err(err) = ExcludePatterns::new([pattern]) else {
                 panic!("expected rejection for {pattern:?}");
             };
@@ -652,11 +671,9 @@ mod tests {
                 let path = push_match_segment(prefix.to_string(), &segment);
                 prop_assert_eq!(
                     set.excludes_leaf(prefix, &segment),
-                    !set.patterns.is_empty() && set.rules.matched(&path, false).is_ignore()
+                    set.rules.matched(&path, false).is_ignore()
                 );
-                let expected_advance = if set.patterns.is_empty() {
-                    Some(prefix.to_string())
-                } else if set.rules.matched(&path, true).is_ignore() {
+                let expected_advance = if set.rules.matched(&path, true).is_ignore() {
                     None
                 } else {
                     Some(path)
@@ -664,6 +681,34 @@ mod tests {
                 prop_assert_eq!(set.advance(prefix.to_string(), &segment), expected_advance);
             }
         }
+    }
+
+    #[test]
+    fn default_hidden_and_noise_can_be_reincluded_while_env_stays_protected() {
+        let default = ExcludePatterns::default();
+        assert!(rejected(
+            &default,
+            &[b".github", b"workflows", b"ci.yml"],
+            false
+        ));
+        assert!(rejected(&default, &[b"Cargo.lock"], false));
+        assert!(rejected(&default, &[b".env"], false));
+
+        let reinclude_github = ExcludePatterns::new(["!.github/"]).unwrap();
+        assert!(!rejected(
+            &reinclude_github,
+            &[b".github", b"workflows", b"ci.yml"],
+            false
+        ));
+        assert!(rejected(&reinclude_github, &[b".github", b".env"], false));
+
+        let reinclude_lock = ExcludePatterns::new(["!Cargo.lock"]).unwrap();
+        assert!(!rejected(&reinclude_lock, &[b"Cargo.lock"], false));
+
+        // T1: `.env*` remains blocked by `SENSITIVE_PREFIXES` even when `!` is passed.
+        let reinclude_env = ExcludePatterns::new(["!.env", "!.env.local"]).unwrap();
+        assert!(rejected(&reinclude_env, &[b".env"], false));
+        assert!(rejected(&reinclude_env, &[b".env.local"], false));
     }
 
     #[test]

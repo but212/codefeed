@@ -3,8 +3,9 @@
 use std::fmt::Display;
 
 use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
-use crate::core::source::OutputTarget;
-use crate::shell::{ingest, write_stderr_line, write_stdout_line};
+use crate::core::config::OutputTarget;
+use crate::shell::ingest;
+use crate::shell::io::{write_stderr_line, write_stdout_line};
 
 /// Executes the command-line interface entry point.
 ///

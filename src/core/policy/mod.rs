@@ -10,21 +10,6 @@ pub(crate) use exclude::compile_gitignore;
 /// Environment variables holding the GitHub token, in lookup order. The first non-empty value wins.
 pub(crate) const TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
 
-/// Conventional lockfiles excluded before candidate budget accounting.
-const NOISE: &[&str] = &[
-    "Cargo.lock",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    "go.sum",
-    "poetry.lock",
-    "Pipfile.lock",
-    "composer.lock",
-    "Gemfile.lock",
-];
-
 /// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
 ///
 /// Note: `credentials` is matched as an extension here (`*.credentials`, e.g., `aws.credentials`),
@@ -32,22 +17,18 @@ const NOISE: &[&str] = &[
 const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pkcs12", "pfx", "credentials"];
 
 /// Known sensitive filename prefixes (case-insensitive) excluded prior to reading or download.
-const SENSITIVE_PREFIXES: &[&str] = &["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials"];
+const SENSITIVE_PREFIXES: &[&str] = &[
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "credentials",
+];
 
-/// Returns `true` if raw path segment bytes start with a dot (`.`), marking a hidden file or directory.
-#[must_use]
-pub(crate) const fn is_hidden_segment(segment: &[u8]) -> bool {
-    matches!(segment, [b'.', ..])
-}
-
-/// Returns `true` if `file_name` matches a known noise file or a sensitive credentials pattern.
+/// Returns `true` if `file_name` matches a sensitive credentials pattern (T1).
 #[must_use]
 pub(crate) fn is_ignored_filename(file_name: &[u8]) -> bool {
-    let is_noise = NOISE.iter().any(|&noise| noise.as_bytes() == file_name);
-    if is_noise {
-        return true;
-    }
-
     let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
         let p_bytes = prefix.as_bytes();
         file_name.len() >= p_bytes.len() && file_name[..p_bytes.len()].eq_ignore_ascii_case(p_bytes)
@@ -68,7 +49,8 @@ pub(crate) fn is_ignored_filename(file_name: &[u8]) -> bool {
 
 /// Maximum individual file size accepted. Larger files are skipped.
 pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
-/// Companion `usize` constant for [`MAX_FILE_SIZE`] used in buffer allocations and tests.
+/// Companion `usize` constant for [`MAX_FILE_SIZE`] used in tests.
+#[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "MAX_FILE_SIZE fits in usize on all supported targets"
@@ -114,12 +96,6 @@ pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
 
 /// Maximum duration in seconds allowed for whole-archive Tarball transfer.
 pub(crate) const ARCHIVE_MAX_SECS: u64 = 300;
-/// Maximum GitHub owner name length in bytes.
-pub(crate) const GITHUB_OWNER_MAX_LEN: usize = 39;
-/// Allowed length of a GitHub Enterprise Managed User shortcode in bytes.
-pub(crate) const GITHUB_MANAGED_SHORTCODE_LEN: std::ops::RangeInclusive<usize> = 3..=8;
-/// Maximum GitHub repository name length in bytes.
-pub(crate) const GITHUB_NAME_MAX_LEN: usize = 100;
 /// Maximum total HTTP request attempts.
 pub(crate) const MAX_ATTEMPTS: usize = 3;
 /// Fast byte-level token heuristic constant for English text and source code.
@@ -137,7 +113,6 @@ pub(crate) const GITHUB_TIMEOUT_SECS: u64 = 30;
 )]
 const _: () = {
     assert!(MAX_FILE_SIZE <= MAX_OUTPUT_SIZE);
-    assert!(MAX_PATH_BYTES as u64 <= MAX_FILE_SIZE);
     assert!(MAX_FILE_COUNT > 0);
     assert!(MAX_PATH_DEPTH > 0);
     assert!(OVERFLOW_LARGEST_FILES > 0);
@@ -159,24 +134,41 @@ const _: () = {
     assert!(ARCHIVE_MAX_HEADER_BYTES as usize as u64 == ARCHIVE_MAX_HEADER_BYTES);
 };
 
+/// Configurable finite resource limits for repository ingestion (T2).
+///
+/// Construct via [`Default::default`] or struct update syntax (`Limits { ..Limits::default() }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum individual file size accepted in bytes. Larger files are skipped.
+    pub max_file_size: u64,
+    /// Maximum rendered digest size in bytes.
+    pub max_output_size: u64,
+    /// Maximum candidate files evaluated before candidate budget overflows.
+    pub max_file_count: usize,
+    /// Maximum directory nesting depth.
+    pub max_path_depth: usize,
+    /// Maximum entries one local directory may list, hidden and ignored ones included.
+    pub max_dir_entries: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_size: MAX_FILE_SIZE,
+            max_output_size: MAX_OUTPUT_SIZE,
+            max_file_count: MAX_FILE_COUNT,
+            max_path_depth: MAX_PATH_DEPTH,
+            max_dir_entries: MAX_DIR_ENTRIES,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn is_ignored_filename_applies_each_rule() {
-        // Noise names match the whole final segment, case-sensitively.
-        for name in NOISE {
-            assert!(is_ignored_filename(name.as_bytes()), "{name}");
-            assert!(
-                !is_ignored_filename(name.to_ascii_uppercase().as_bytes()),
-                "{name}"
-            );
-            assert!(
-                !is_ignored_filename(format!("{name}.orig").as_bytes()),
-                "{name}"
-            );
-        }
         // Sensitive prefixes match the start of the name, ignoring ASCII case.
         for prefix in SENSITIVE_PREFIXES {
             for name in [
@@ -210,13 +202,26 @@ mod tests {
     }
 
     #[test]
-    fn is_hidden_segment_is_leading_dot() {
-        assert!(is_hidden_segment(b".git"));
-        assert!(is_hidden_segment(b".env"));
-        assert!(is_hidden_segment(b"."));
-        assert!(is_hidden_segment(b".."));
-        assert!(!is_hidden_segment(b"src"));
-        assert!(!is_hidden_segment(b""));
-        assert!(!is_hidden_segment(b"file.txt"));
+    fn limits_allows_orthogonal_and_zero_bounds() {
+        let zeroed = Limits {
+            max_file_size: 0,
+            max_output_size: 0,
+            max_file_count: 0,
+            max_path_depth: 0,
+            max_dir_entries: 0,
+        };
+        assert_eq!(zeroed.max_file_size, 0);
+        assert_eq!(zeroed.max_output_size, 0);
+        assert_eq!(zeroed.max_file_count, 0);
+        assert_eq!(zeroed.max_path_depth, 0);
+        assert_eq!(zeroed.max_dir_entries, 0);
+
+        let orthogonal = Limits {
+            max_file_size: u64::MAX,
+            max_output_size: 100,
+            ..Limits::default()
+        };
+        assert_eq!(orthogonal.max_file_size, u64::MAX);
+        assert_eq!(orthogonal.max_output_size, 100);
     }
 }

@@ -6,15 +6,15 @@ use std::io::{self, BufReader, Read};
 use flate2::bufread::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 
+use crate::core::archive::{normalize_tar_entry_path, parse_pax_comment};
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::github::parse_pax_comment;
-use crate::core::path::{Candidate, normalize_tar_entry_path};
+use crate::core::path::Candidate;
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
-    ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, MAX_FILE_SIZE,
+    ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
 };
 use crate::core::selector::{CollectionResult, Selector};
-use crate::shell::IngestError;
+use crate::shell::io::{IngestError, read_capped_into};
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
 ///
@@ -25,6 +25,7 @@ pub(in crate::shell) fn collect<R: Read>(
     label: impl Into<String>,
     default_reference: Option<&str>,
     exclude: &ExcludePatterns,
+    limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
     let meter = StreamMeter::new();
     let mut archive = Archive::new(Metered {
@@ -35,7 +36,7 @@ pub(in crate::shell) fn collect<R: Read>(
         .entries()
         .map_err(|err: io::Error| meter.stream_error(&err))?;
     let mut parsed_revision = None;
-    let mut selector = Selector::new();
+    let mut selector = Selector::with_limits(limits);
     let mut content_scratch = Vec::with_capacity(32 * 1024);
 
     while let Some(entry_res) = meter.with_header_budget(|| entries.next()) {
@@ -43,28 +44,28 @@ pub(in crate::shell) fn collect<R: Read>(
         content_scratch.clear();
         match entry.header().entry_type() {
             EntryType::XGlobalHeader => {
-                read_capped(
-                    &mut entry,
-                    ARCHIVE_PAX_GLOBAL_BYTES,
-                    &mut content_scratch,
-                    &meter,
-                )?;
+                read_capped_into(&mut entry, ARCHIVE_PAX_GLOBAL_BYTES, &mut content_scratch)
+                    .map_err(|err| meter.stream_error(&err))?;
                 parsed_revision = parsed_revision.or_else(|| parse_pax_comment(&content_scratch));
             }
             EntryType::Regular | EntryType::Continuous => {
-                selector = match normalize_tar_entry_path(&entry.path_bytes(), exclude)? {
+                selector = match normalize_tar_entry_path(
+                    &entry.path_bytes(),
+                    exclude,
+                    limits.max_path_depth,
+                )? {
                     Some(Candidate::Unstorable) => selector.admit_unstorable(),
                     Some(Candidate::Valid(path, ())) => {
                         let pending = selector.admit_file(path)?;
-                        let bytes = if entry.size() > MAX_FILE_SIZE {
+                        let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            read_capped(
+                            read_capped_into(
                                 &mut entry,
-                                MAX_FILE_SIZE + 1,
+                                limits.max_file_size.saturating_add(1),
                                 &mut content_scratch,
-                                &meter,
-                            )?;
+                            )
+                            .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
                         pending.settle(bytes)?
@@ -117,12 +118,23 @@ impl Overrun {
 enum MeterState {
     Active {
         /// Bytes left for the armed call, or `None` while disarmed (unmetered).
-        header_remaining: Option<u64>,
+        header_remaining: Option<u32>,
         /// Decompressed bytes and reconstructed sparse holes charged so far.
         total: u64,
     },
     Overrun(Overrun),
 }
+
+const _: () = assert!(size_of::<MeterState>() == 16);
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "compile-time assertion verifies ARCHIVE_MAX_HEADER_BYTES fits in u32"
+)]
+const HEADER_BUDGET_U32: u32 = {
+    assert!(ARCHIVE_MAX_HEADER_BYTES <= u32::MAX as u64);
+    ARCHIVE_MAX_HEADER_BYTES as u32
+};
 
 /// Byte meters on the decompressed stream. The header budget (I-05) is scoped to each `Entries::next`
 /// call via [`StreamMeter::with_header_budget`], so only the reads tar makes for headers and
@@ -141,7 +153,7 @@ impl StreamMeter {
         }
     }
 
-    fn set_header_budget(&self, header_remaining: Option<u64>) {
+    fn set_header_budget(&self, header_remaining: Option<u32>) {
         if let MeterState::Active { total, .. } = self.state.get() {
             self.state.set(MeterState::Active {
                 header_remaining,
@@ -158,7 +170,7 @@ impl StreamMeter {
                 self.0.set_header_budget(None);
             }
         }
-        self.set_header_budget(Some(ARCHIVE_MAX_HEADER_BYTES));
+        self.set_header_budget(Some(HEADER_BUDGET_U32));
         let _disarm = Disarm(self);
         f()
     }
@@ -176,7 +188,7 @@ impl StreamMeter {
         overrun
     }
 
-    const fn active(&self) -> Result<(Option<u64>, u64), Overrun> {
+    const fn active(&self) -> Result<(Option<u32>, u64), Overrun> {
         match self.state.get() {
             MeterState::Active {
                 header_remaining,
@@ -204,7 +216,7 @@ impl StreamMeter {
         let total_cap = (ARCHIVE_MAX_DECOMPRESSED_BYTES - total) + 1;
         let cap = match header_remaining {
             Some(0) if requested > 0 => return Err(self.fail(Overrun::Header)),
-            Some(remaining) => remaining.min(total_cap),
+            Some(remaining) => u64::from(remaining).min(total_cap),
             None => total_cap,
         };
         let allowed = cap.min(requested as u64);
@@ -222,7 +234,8 @@ impl StreamMeter {
             return Err(self.fail(Overrun::Decompressed));
         }
         self.state.set(MeterState::Active {
-            header_remaining: header_remaining.map(|remaining| remaining - read),
+            header_remaining: header_remaining
+                .map(|remaining| remaining.saturating_sub(u32::try_from(read).unwrap_or(u32::MAX))),
             total: total + read,
         });
         Ok(())
@@ -249,20 +262,6 @@ impl<R: Read> Read for Metered<'_, R> {
     }
 }
 
-/// Appends at most `limit` bytes of the entry body to `scratch`, mapping read failures through `meter`.
-fn read_capped<R: Read>(
-    entry: &mut Entry<R>,
-    limit: u64,
-    scratch: &mut Vec<u8>,
-    meter: &StreamMeter,
-) -> Result<(), IngestError> {
-    (&mut *entry)
-        .take(limit)
-        .read_to_end(scratch)
-        .map_err(|err: io::Error| meter.stream_error(&err))?;
-    Ok(())
-}
-
 /// Discards the unread body. Sparse holes count toward the stream budget even though tar generates
 /// them without reading the underlying stream. Sparse entries are never read before this call.
 fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(), IngestError> {
@@ -287,7 +286,7 @@ fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(),
 mod tests {
     use super::*;
 
-    use crate::core::policy::MAX_FILE_SIZE_USIZE;
+    use crate::core::policy::{MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE};
     use crate::shell::testing::{gzip_archive, gzip_tarball};
 
     #[test]
@@ -338,6 +337,7 @@ mod tests {
             label,
             default_reference,
             &ExcludePatterns::default(),
+            Limits::default(),
         )
     }
 
@@ -571,7 +571,13 @@ mod tests {
                 .unwrap();
             raw.extend(tail.into_inner().unwrap());
             let gzip = flate2::read::GzEncoder::new(raw.as_slice(), flate2::Compression::fast());
-            let result = collect(gzip, "test", None, &ExcludePatterns::default());
+            let result = collect(
+                gzip,
+                "test",
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
+            );
             if hole < ARCHIVE_MAX_DECOMPRESSED_BYTES {
                 let collection = result.unwrap();
                 assert_eq!(collection.skipped, 0);
@@ -627,6 +633,7 @@ mod tests {
                 "fixture",
                 None,
                 &ExcludePatterns::default(),
+                Limits::default(),
             );
             let err = result.unwrap_err();
             if admitted == MAX_FILE_COUNT {
@@ -700,6 +707,7 @@ mod tests {
             "label",
             None,
             &ExcludePatterns::default(),
+            Limits::default(),
         );
         assert!(
             matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
@@ -770,6 +778,7 @@ mod tests {
                 "label",
                 None,
                 &ExcludePatterns::default(),
+                Limits::default(),
             );
             assert!(
                 matches!(result, Err(IngestError::Http(_))),
@@ -861,6 +870,7 @@ mod tests {
                 "https://github.com/owner/repo",
                 None,
                 &ExcludePatterns::default(),
+                Limits::default(),
             );
             assert!(
                 matches!(result, Err(IngestError::Http(_))),
@@ -924,13 +934,26 @@ mod tests {
         };
         // One oversized entry is skipped, but its body is still drained from the stream.
         let at_limit = single_entry_stream(0);
-        let result = collect(at_limit, "label", None, &ExcludePatterns::default())
-            .expect("a stream of exactly the limit is accepted");
+        let result = collect(
+            at_limit,
+            "label",
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .expect("a stream of exactly the limit is accepted");
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
         let beyond_limit = single_entry_stream(1);
-        let err = collect(beyond_limit, "label", None, &ExcludePatterns::default()).unwrap_err();
+        let err = collect(
+            beyond_limit,
+            "label",
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .unwrap_err();
         assert!(
             matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(msg)) if msg.contains("ARCHIVE_MAX_DECOMPRESSED_BYTES")),
             "expected decompressed limit failure, got: {err:?}"
@@ -946,7 +969,13 @@ mod tests {
                 io::repeat(0).take(length),
                 flate2::Compression::fast(),
             );
-            let result = collect(stream, "label", None, &ExcludePatterns::default());
+            let result = collect(
+                stream,
+                "label",
+                None,
+                &ExcludePatterns::default(),
+                Limits::default(),
+            );
             if accepted {
                 let collection =
                     result.expect("trailing bytes within the stream budget are accepted");

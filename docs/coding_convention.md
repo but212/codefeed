@@ -34,7 +34,7 @@ Referentially transparent and pure: no I/O, clock, environment, network, `crate:
 
 ### 3.2 `src/shell/` (Imperative Shell)
 
-Encapsulates all I/O and process boundaries. Drives candidate traversal, worker reads, and settlement via `Selector::observe` in walk order.
+Encapsulates all I/O and process boundaries. Drives candidate traversal, worker reads, and settlement through `Selector` in walk order.
 
 ### 3.3 Type Invariants
 

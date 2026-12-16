@@ -80,7 +80,7 @@ codefeed -- -my-directory
 
 모든 항목은 상호 배타적인 세 가지 결과 중 하나로 분류됩니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)):
 
-- **제외(Excluded)** (경고 없이 생략, skipped 미집계, 내용 미읽기): 비정규 항목(심볼릭 링크 등)과 경로·이름 기반 제외 규칙 — 숨김 세그먼트(`.` 접두사, 소스 루트 제외), 의존성 잠금 파일 및 민감한 인증 정보·키 파일명([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)), 저장소 내 `.gitignore`(로컬 전용), `--exclude`. 필터링은 파일 내용을 검사하지 않으므로 평범한 이름의 파일에 든 비밀은 `.gitignore` 또는 `--exclude`로 제외하십시오([`SECURITY.md`](../SECURITY.md#non-goals)).
+- **제외(Excluded)** (경고 없이 생략, skipped 미집계, 내용 미읽기): 비정규 항목(심볼릭 링크 등)과 경로·이름 기반 제외 규칙 — 숨김 세그먼트(`.` 접두사, 소스 루트 제외) 및 의존성 잠금 파일(`--exclude '!<pattern>'`으로 재포함 가능), `.env*`를 포함한 민감한 인증 정보·키 파일명([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)), 저장소 내 `.gitignore`(로컬 전용), `--exclude`. 필터링은 파일 내용을 검사하지 않으므로 평범한 이름의 파일에 든 비밀은 `.gitignore` 또는 `--exclude`로 제외하십시오([`SECURITY.md`](../SECURITY.md#non-goals)).
 - **건너뜀(Skipped)** (요약에 집계): 항목별 검사에 실패한 정규 파일 — `MAX_FILE_SIZE` 또는 `MAX_PATH_BYTES` 초과, 비-UTF-8 경로, 바이너리(NUL) 또는 유효하지 않은 UTF-8 본문, 읽기 불가·잠금 파일.
 - **포함(Included)**: 나머지 모든 유효한 UTF-8 정규 파일.
 
@@ -89,7 +89,7 @@ codefeed -- -my-directory
 수치와 적용 세부사항: [`src/core/policy/mod.rs`](../src/core/policy/mod.rs). 타임아웃 및 재시도: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **항목별 한도는 건너뜀** (요약에 집계): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
-- **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(빈 로컬 디렉터리 포함), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `ARCHIVE_MAX_HEADER_BYTES`(제외 대상 항목에도 적용), `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
+- **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(무시되지 않은 후보 파일 도달 시), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `ARCHIVE_MAX_HEADER_BYTES`(제외 대상 항목에도 적용), `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
 - **제어 파일 예외**: 안전하지 않거나 읽을 수 없거나 `MAX_FILE_SIZE`를 초과하는 `.gitignore` 파일은 건너뛰지 않고 실행을 중단합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## GitHub 접근 및 신뢰
