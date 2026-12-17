@@ -1,4 +1,4 @@
-//! GitHub HTTP execution: TLS, authentication, retries, and response error handling.
+//! Remote HTTP execution: TLS, authentication, retries, and response error handling.
 
 use std::env;
 use std::io::Read;
@@ -13,25 +13,23 @@ use ureq::{Agent, Body, RequestBuilder};
 use zeroize::Zeroizing;
 
 use crate::core::error::ErrorDetail;
-use crate::core::github::{
-    Auth, GITHUB_API_VERSION, RateLimitHeaders, RequestOutcome, api_error, format_bearer_token,
-    is_github_api_url, next_retry_delay, retry_warning,
-};
-use crate::core::policy::{
-    ARCHIVE_MAX_SECS, GITHUB_ERROR_BODY_BYTES, GITHUB_TIMEOUT_SECS, TOKEN_ENV_VARS,
+use crate::core::policy::{ARCHIVE_MAX_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
+use crate::core::remote::{
+    Auth, RateLimitHeaders, RemoteProvider, RequestOutcome, api_error, format_bearer_token,
+    is_api_url, next_retry_delay, retry_warning,
 };
 use crate::shell::io::{IngestError, write_stderr_line};
 
-const GITHUB_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
+const REMOTE_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
 fn build_agent() -> Agent {
     let tls = TlsConfig::builder().root_certs(RootCerts::WebPki).build();
     let config = Agent::config_builder()
-        .user_agent(GITHUB_USER_AGENT)
+        .user_agent(REMOTE_USER_AGENT)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
-        .timeout_resolve(Some(Duration::from_secs(GITHUB_TIMEOUT_SECS)))
-        .timeout_connect(Some(Duration::from_secs(GITHUB_TIMEOUT_SECS)))
-        .timeout_recv_response(Some(Duration::from_secs(GITHUB_TIMEOUT_SECS)))
+        .timeout_resolve(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
+        .timeout_connect(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
+        .timeout_recv_response(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
         .timeout_recv_body(Some(Duration::from_secs(ARCHIVE_MAX_SECS)))
         .http_status_as_error(false)
         .tls_config(tls)
@@ -40,14 +38,35 @@ fn build_agent() -> Agent {
     Agent::new_with_config(config)
 }
 
+fn is_html_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media_type = ct.split(';').next().unwrap_or(ct).trim();
+            media_type.eq_ignore_ascii_case("text/html")
+        })
+}
+
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
-pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestError> {
+pub(super) fn stream_url(
+    provider: RemoteProvider,
+    url: &str,
+) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
     let mut attempt_count = 0usize;
-    let policy = RequestPolicy::new(url, || resolve_token_with(|k| env::var(k).ok()));
+    let policy = RequestPolicy::new(provider, url, || {
+        resolve_token_with(provider.token_env_vars(), |k| env::var(k).ok())
+    });
     loop {
         let attempt = match policy.apply(agent.get(url)).call() {
             Ok(resp) if resp.status().is_success() => {
+                if is_html_content_type(resp.headers()) {
+                    return Err(IngestError::Http(ErrorDetail::new(format!(
+                        "{} returned an HTML page instead of an archive (authentication may be required)",
+                        provider.label()
+                    ))));
+                }
                 return Ok(resp.into_body().into_reader());
             }
             result => Attempt::from_result(result),
@@ -55,25 +74,35 @@ pub(super) fn stream_url(url: &str) -> Result<impl Read + Send + use<>, IngestEr
 
         if let Some(delay) = next_retry_delay(attempt_count, &attempt.outcome()) {
             attempt_count += 1;
-            attempt.warn(attempt_count, url, delay);
+            attempt.warn(provider, attempt_count, url, delay);
             drop(attempt);
             thread::sleep(delay);
         } else {
-            return Err(attempt.into_error(policy.auth()));
+            return Err(attempt.into_error(provider, policy.auth()));
         }
     }
 }
 
 /// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-06).
 enum RequestPolicy {
-    GithubApi(Option<Zeroizing<String>>),
+    Api {
+        provider: RemoteProvider,
+        token: Option<Zeroizing<String>>,
+    },
     External,
 }
 
 impl RequestPolicy {
-    fn new(url: &str, resolve_token: impl FnOnce() -> Option<Zeroizing<String>>) -> Self {
-        if is_github_api_url(url) {
-            Self::GithubApi(resolve_token())
+    fn new(
+        provider: RemoteProvider,
+        url: &str,
+        resolve_token: impl FnOnce() -> Option<Zeroizing<String>>,
+    ) -> Self {
+        if is_api_url(provider, url) {
+            Self::Api {
+                provider,
+                token: resolve_token(),
+            }
         } else {
             Self::External
         }
@@ -81,14 +110,16 @@ impl RequestPolicy {
 
     const fn auth(&self) -> Auth {
         match self {
-            Self::GithubApi(Some(_)) => Auth::Token,
-            Self::GithubApi(None) | Self::External => Auth::Anonymous,
+            Self::Api { token: Some(_), .. } => Auth::Token,
+            Self::Api { token: None, .. } | Self::External => Auth::Anonymous,
         }
     }
 
     fn apply(&self, mut request: RequestBuilder<WithoutBody>) -> RequestBuilder<WithoutBody> {
-        if let Self::GithubApi(token) = self {
-            request = request.header("X-Github-Api-Version", GITHUB_API_VERSION);
+        if let Self::Api { provider, token } = self {
+            for (name, value) in provider.api_headers() {
+                request = request.header(*name, *value);
+            }
             if let Some(token) = token {
                 request = request.header("Authorization", token.as_str());
             }
@@ -135,22 +166,27 @@ impl Attempt {
         }
     }
 
-    fn warn(&self, count: usize, url: &str, delay: Duration) {
+    fn warn(&self, provider: RemoteProvider, count: usize, url: &str, delay: Duration) {
         let message = match self {
             Self::Status { response, .. } => retry_warning(
+                provider,
                 format_args!("HTTP status {}", response.status().as_u16()),
                 count,
                 url,
                 delay,
             ),
-            Self::Transport(error) => {
-                retry_warning(format_args!("transport error: {error}"), count, url, delay)
-            }
+            Self::Transport(error) => retry_warning(
+                provider,
+                format_args!("transport error: {error}"),
+                count,
+                url,
+                delay,
+            ),
         };
         write_stderr_line(&message);
     }
 
-    fn into_error(self, auth: Auth) -> IngestError {
+    fn into_error(self, provider: RemoteProvider, auth: Auth) -> IngestError {
         match self {
             Self::Status {
                 response,
@@ -161,9 +197,10 @@ impl Attempt {
                 let _ = response
                     .into_body()
                     .into_reader()
-                    .take(GITHUB_ERROR_BODY_BYTES)
+                    .take(REMOTE_ERROR_BODY_BYTES)
                     .read_to_end(&mut body_bytes);
                 IngestError::Api(Box::new(api_error(
+                    provider,
                     status.as_u16(),
                     &body_bytes,
                     rate_limit.retry_after(),
@@ -187,8 +224,8 @@ fn read_rate_limit_headers(headers: &HeaderMap, now_secs: u64) -> RateLimitHeade
     let raw = |name: &str| headers.get(name).map(HeaderValue::as_bytes);
     RateLimitHeaders::parse(
         raw("retry-after"),
-        raw("x-ratelimit-remaining"),
-        raw("x-ratelimit-reset"),
+        raw("x-ratelimit-remaining").or_else(|| raw("ratelimit-remaining")),
+        raw("x-ratelimit-reset").or_else(|| raw("ratelimit-reset")),
         now_secs,
     )
 }
@@ -200,11 +237,11 @@ fn unix_now_secs() -> u64 {
         .map_or(u64::MAX, |now| now.as_secs())
 }
 
-fn resolve_token_with<F>(mut lookup: F) -> Option<Zeroizing<String>>
+fn resolve_token_with<F>(env_vars: [&str; 2], mut lookup: F) -> Option<Zeroizing<String>>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    TOKEN_ENV_VARS.into_iter().find_map(|key| {
+    env_vars.into_iter().find_map(|key| {
         let raw = Zeroizing::new(lookup(key)?);
         format_bearer_token(&raw)
     })
@@ -218,8 +255,8 @@ mod tests {
 
     use ureq::http::StatusCode;
 
-    use crate::core::github::GithubApiError;
-    use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
+    use crate::core::policy::{GITHUB_TOKEN_ENV_VARS, MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
+    use crate::core::remote::RemoteApiError;
     use crate::shell::testing::MockServer;
 
     fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
@@ -238,7 +275,7 @@ mod tests {
         out
     }
 
-    fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a GithubApiError {
+    fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
         let IngestError::Api(api) = err else {
             panic!("{context}: expected Api error, got {err}");
         };
@@ -273,7 +310,7 @@ mod tests {
                 "rate limited",
                 Some(Duration::from_secs(3600)),
                 Some(
-                    "GitHub API error: HTTP 429: rate limited (retry available in 3600s) (set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)",
+                    "remote API error: HTTP 429: rate limited (retry available in 3600s) (set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)",
                 ),
             ),
             ("Fri, 31 Dec 9999 23:59:59 GMT", "", None, None),
@@ -286,7 +323,7 @@ mod tests {
                     body.as_bytes(),
                 )
             });
-            let Err(err) = stream_url(&server.url("/test")) else {
+            let Err(err) = stream_url(RemoteProvider::Github, &server.url("/test")) else {
                 panic!("{value}: expected the original rate-limit error");
             };
             let api = expect_api_error(&err, value);
@@ -339,7 +376,7 @@ mod tests {
             });
 
             let url = server.url("/test");
-            let mut reader = stream_url(&url)
+            let mut reader = stream_url(RemoteProvider::Github, &url)
                 .unwrap_or_else(|err| panic!("{case}: stream_url should succeed on retry: {err}"));
             let mut body = String::new();
             reader.read_to_string(&mut body).expect("read body");
@@ -355,7 +392,7 @@ mod tests {
         // (case, response, status, exact message): a 4xx is terminal, with or without remaining quota.
         let token_hint = format!(
             "(set {} to authenticate or increase rate limits)",
-            TOKEN_ENV_VARS.join(" or ")
+            GITHUB_TOKEN_ENV_VARS.join(" or ")
         );
         let cases = [
             (
@@ -388,7 +425,7 @@ mod tests {
             let server = MockServer::spawn(1, move |_index, _req, _port| response.clone());
 
             let url = server.url("/test");
-            let Err(err) = stream_url(&url) else {
+            let Err(err) = stream_url(RemoteProvider::Github, &url) else {
                 panic!("{case}: expected error");
             };
             let api = expect_api_error(&err, case);
@@ -396,13 +433,13 @@ mod tests {
             assert_eq!(api.retry_after(), None, "{case}");
             assert_eq!(
                 err.to_string(),
-                format!("GitHub API error: {message}"),
+                format!("remote API error: {message}"),
                 "{case}"
             );
 
             let requests = server.join();
             assert_eq!(requests.len(), 1, "{case}");
-            let expected_ua_header = format!("user-agent: {GITHUB_USER_AGENT}");
+            let expected_ua_header = format!("user-agent: {REMOTE_USER_AGENT}");
             assert!(
                 requests[0]
                     .to_ascii_lowercase()
@@ -420,13 +457,13 @@ mod tests {
         });
 
         let url = server.url("/test");
-        let Err(err) = stream_url(&url) else {
+        let Err(err) = stream_url(RemoteProvider::Github, &url) else {
             panic!("expected error");
         };
         let api = expect_api_error(&err, "max budget");
         assert_eq!(api.status(), 503);
         assert_eq!(api.retry_after(), None);
-        assert_eq!(err.to_string(), "GitHub API error: HTTP 503: unavailable");
+        assert_eq!(err.to_string(), "remote API error: HTTP 503: unavailable");
 
         assert_eq!(server.join().len(), MAX_ATTEMPTS);
     }
@@ -446,15 +483,46 @@ mod tests {
         let server = MockServer::spawn(1, |_index, _req, _port| b"NOT_HTTP/1.1\r\n\r\n".to_vec());
 
         let url = server.url("/test");
-        assert!(stream_url(&url).is_err());
+        assert!(stream_url(RemoteProvider::Github, &url).is_err());
 
         assert_eq!(server.join().len(), 1);
     }
 
     #[test]
+    fn rejects_html_login_page_on_2xx_response() {
+        let server = MockServer::spawn(1, |_index, _req, _port| {
+            http_response(
+                "200 OK",
+                &[("Content-Type", "text/html; charset=utf-8")],
+                b"<html>Sign in</html>",
+            )
+        });
+        let Err(err) = stream_url(RemoteProvider::Gitlab, &server.url("/archive.tar.gz")) else {
+            panic!("expected HTML response to fail");
+        };
+        assert!(matches!(err, IngestError::Http(_)), "{err}");
+        assert!(err.to_string().contains("HTML page"), "{err}");
+        assert_eq!(server.join().len(), 1);
+    }
+
+    #[test]
+    fn reads_gitlab_unprefixed_rate_limit_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
+        headers.insert("ratelimit-reset", HeaderValue::from_static("1042"));
+        let parsed = read_rate_limit_headers(&headers, 1000);
+        assert_eq!(
+            parsed,
+            RateLimitHeaders::Limited {
+                retry_after: Some(Duration::from_secs(42))
+            }
+        );
+    }
+
+    #[test]
     fn client_bounds_every_pre_response_phase() {
         let timeouts = build_agent().config().timeouts();
-        let bounded = Some(Duration::from_secs(GITHUB_TIMEOUT_SECS));
+        let bounded = Some(Duration::from_secs(REMOTE_TIMEOUT_SECS));
         assert_eq!(timeouts.resolve, bounded);
         assert_eq!(timeouts.connect, bounded);
         assert_eq!(timeouts.recv_response, bounded);
@@ -472,27 +540,47 @@ mod tests {
 
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(mock_env(env)),
+            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
             Some(Zeroizing::new("Bearer token_a".into()))
         );
 
         let env = HashMap::from([("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(mock_env(env)),
+            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
             Some(Zeroizing::new("Bearer token_b".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "   "), ("GH_TOKEN", "valid_token")]);
         assert_eq!(
-            resolve_token_with(mock_env(env)),
+            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
             Some(Zeroizing::new("Bearer valid_token".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "")]);
-        assert_eq!(resolve_token_with(mock_env(env)), None);
+        assert_eq!(
+            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
+            None
+        );
 
         let env = HashMap::new();
-        assert_eq!(resolve_token_with(mock_env(env)), None);
+        assert_eq!(
+            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
+            None
+        );
+
+        let gl_env = HashMap::from([("GITLAB_TOKEN", "gl_a"), ("GL_TOKEN", "gl_b")]);
+        assert_eq!(
+            resolve_token_with(crate::core::policy::GITLAB_TOKEN_ENV_VARS, mock_env(gl_env)),
+            Some(Zeroizing::new("Bearer gl_a".into()))
+        );
+        let gl_fallback = HashMap::from([("GL_TOKEN", "gl_b")]);
+        assert_eq!(
+            resolve_token_with(
+                crate::core::policy::GITLAB_TOKEN_ENV_VARS,
+                mock_env(gl_fallback)
+            ),
+            Some(Zeroizing::new("Bearer gl_b".into()))
+        );
     }
 
     #[test]
@@ -533,16 +621,30 @@ mod tests {
     }
 
     #[test]
-    fn github_client_request_headers_for_api_and_non_api_origin() {
-        const API_URL: &str = "https://api.github.com/repos/foo/bar/tarball";
+    fn remote_client_request_headers_for_api_and_non_api_origin() {
+        const GH_API_URL: &str = "https://api.github.com/repos/foo/bar/tarball";
+        const GL_API_URL: &str =
+            "https://gitlab.com/api/v4/projects/group%2Frepo/repository/archive.tar.gz";
         const NON_API_URL: &str = "https://codeload.github.com/foo/bar/tar.gz";
 
         let agent = build_agent();
         let auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
 
-        let policy_with = |url| RequestPolicy::new(url, || auth_header.clone());
-        assert_eq!(policy_with(NON_API_URL).auth(), Auth::Anonymous);
-        let non_api = policy_with(NON_API_URL).apply(agent.get(NON_API_URL));
+        let policy_with = |provider, url| RequestPolicy::new(provider, url, || auth_header.clone());
+        assert_eq!(
+            policy_with(RemoteProvider::Github, NON_API_URL).auth(),
+            Auth::Anonymous
+        );
+        assert_eq!(
+            policy_with(RemoteProvider::Github, GL_API_URL).auth(),
+            Auth::Anonymous
+        );
+        assert_eq!(
+            policy_with(RemoteProvider::Gitlab, GH_API_URL).auth(),
+            Auth::Anonymous
+        );
+        let non_api =
+            policy_with(RemoteProvider::Github, NON_API_URL).apply(agent.get(NON_API_URL));
         let non_api_headers = non_api.headers_ref();
         assert_eq!(non_api_headers.and_then(|h| h.get("Authorization")), None);
         assert_eq!(
@@ -550,22 +652,44 @@ mod tests {
             None
         );
 
-        assert_eq!(policy_with(API_URL).auth(), Auth::Token);
-        let api = policy_with(API_URL).apply(agent.get(API_URL));
-        let api_headers = api.headers_ref();
         assert_eq!(
-            header_str(api_headers, "Authorization"),
+            policy_with(RemoteProvider::Github, GH_API_URL).auth(),
+            Auth::Token
+        );
+        let gh_api = policy_with(RemoteProvider::Github, GH_API_URL).apply(agent.get(GH_API_URL));
+        let gh_headers = gh_api.headers_ref();
+        assert_eq!(
+            header_str(gh_headers, "Authorization"),
             Some("Bearer test_token")
         );
         assert_eq!(
-            header_str(api_headers, "X-Github-Api-Version"),
-            Some(GITHUB_API_VERSION)
+            header_str(gh_headers, "X-Github-Api-Version"),
+            Some("2022-11-28")
         );
 
-        let policy_without = |url| RequestPolicy::new(url, || None);
-        assert_eq!(policy_without(NON_API_URL).auth(), Auth::Anonymous);
-        assert_eq!(policy_without(API_URL).auth(), Auth::Anonymous);
-        let api_no_auth = policy_without(API_URL).apply(agent.get(API_URL));
+        assert_eq!(
+            policy_with(RemoteProvider::Gitlab, GL_API_URL).auth(),
+            Auth::Token
+        );
+        let gl_api = policy_with(RemoteProvider::Gitlab, GL_API_URL).apply(agent.get(GL_API_URL));
+        let gl_headers = gl_api.headers_ref();
+        assert_eq!(
+            header_str(gl_headers, "Authorization"),
+            Some("Bearer test_token")
+        );
+        assert_eq!(gl_headers.and_then(|h| h.get("X-Github-Api-Version")), None);
+
+        let policy_without = |provider, url| RequestPolicy::new(provider, url, || None);
+        assert_eq!(
+            policy_without(RemoteProvider::Github, NON_API_URL).auth(),
+            Auth::Anonymous
+        );
+        assert_eq!(
+            policy_without(RemoteProvider::Github, GH_API_URL).auth(),
+            Auth::Anonymous
+        );
+        let api_no_auth =
+            policy_without(RemoteProvider::Github, GH_API_URL).apply(agent.get(GH_API_URL));
         let api_no_auth_headers = api_no_auth.headers_ref();
         assert_eq!(
             api_no_auth_headers.and_then(|h| h.get("Authorization")),
@@ -573,7 +697,7 @@ mod tests {
         );
         assert_eq!(
             header_str(api_no_auth_headers, "X-Github-Api-Version"),
-            Some(GITHUB_API_VERSION)
+            Some("2022-11-28")
         );
     }
 }

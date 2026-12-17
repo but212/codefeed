@@ -8,7 +8,9 @@ pub use exclude::ExcludePatterns;
 pub(crate) use exclude::compile_gitignore;
 
 /// Environment variables holding the GitHub token, in lookup order. The first non-empty value wins.
-pub(crate) const TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+pub(crate) const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+/// Environment variables holding the GitLab token, in lookup order. The first non-empty value wins.
+pub(crate) const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
 
 /// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
 ///
@@ -86,8 +88,8 @@ pub(crate) const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
 pub(crate) const ARCHIVE_MAX_HEADER_BYTES: u64 = 64 * 1024;
 /// Bytes of a PAX global header read for its `comment=<sha>` revision record.
 pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
-/// Bytes of a non-success GitHub API response body kept for the error message.
-pub(crate) const GITHUB_ERROR_BODY_BYTES: u64 = 4 * 1024;
+/// Bytes of a non-success remote API response body kept for the error message.
+pub(crate) const REMOTE_ERROR_BODY_BYTES: u64 = 4 * 1024;
 /// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
 /// sender, which bounds the file bodies held at once to this value plus two.
 pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;
@@ -104,8 +106,8 @@ pub(crate) const ASCII_BYTES_PER_TOKEN: usize = 4;
 pub(crate) const RETRY_INITIAL_DELAY_MS: u64 = 250;
 /// Maximum delay cap in milliseconds for exponential backoff.
 pub(crate) const RETRY_MAX_DELAY_MS: u64 = 5_000;
-/// HTTP response headers timeout in seconds for GitHub API requests.
-pub(crate) const GITHUB_TIMEOUT_SECS: u64 = 30;
+/// HTTP response headers timeout in seconds for remote API requests.
+pub(crate) const REMOTE_TIMEOUT_SECS: u64 = 30;
 
 #[expect(
     clippy::cast_possible_truncation,
@@ -119,7 +121,7 @@ const _: () = {
     assert!(OVERFLOW_LARGEST_DIRECTORIES > 0);
     assert!(ASCII_BYTES_PER_TOKEN > 0);
     assert!(MAX_ATTEMPTS > 0);
-    assert!(GITHUB_TIMEOUT_SECS <= ARCHIVE_MAX_SECS);
+    assert!(REMOTE_TIMEOUT_SECS <= ARCHIVE_MAX_SECS);
     assert!(ARCHIVE_BUFFER_BYTES > 0);
     // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.
     assert!(ARCHIVE_MAX_HEADER_BYTES >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + 1024) + 512);

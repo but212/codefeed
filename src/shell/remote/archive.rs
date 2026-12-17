@@ -790,7 +790,7 @@ mod tests {
             panic!("expected error");
         };
         assert!(matches!(err, IngestError::Http(_)), "{err}");
-        assert!(err.to_string().starts_with("GitHub request failed:"));
+        assert!(err.to_string().starts_with("remote request failed:"));
     }
 
     #[test]

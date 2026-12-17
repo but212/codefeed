@@ -1,4 +1,4 @@
-//! GitHub collection orchestration: tarball URL, HTTP stream, and archive ingestion.
+//! Remote repository collection orchestration: tarball URL, HTTP stream, and archive ingestion.
 
 #[cfg(not(test))]
 mod archive;
@@ -6,25 +6,22 @@ mod archive;
 pub(in crate::shell) mod archive;
 mod client;
 
-use crate::core::github::{repository_url, tarball_url};
 use crate::core::policy::{ExcludePatterns, Limits};
+use crate::core::remote::{RemoteTarget, repository_url, tarball_url};
 use crate::core::selector::CollectionResult;
-use crate::core::source::{GithubName, GithubOwner};
 use crate::shell::io::IngestError;
 
-/// Collects files from a remote GitHub repository via streaming tarball download.
-/// `api_base` is the API origin, `GITHUB_API_BASE_URL` in production.
+/// Collects files from a remote repository via streaming tarball download.
 pub(super) fn collect(
     api_base: &str,
-    owner: &GithubOwner,
-    repo: &GithubName,
+    target: RemoteTarget<'_>,
     reference: Option<&str>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
-    let url = tarball_url(api_base, owner, repo, reference);
-    let reader = client::stream_url(&url)?;
-    let label = repository_url(owner, repo);
+    let url = tarball_url(api_base, target, reference);
+    let reader = client::stream_url(target.provider(), &url)?;
+    let label = repository_url(target);
     archive::collect(reader, label, reference, exclude, limits)
 }
 
@@ -47,6 +44,7 @@ mod tests {
             ("repo-root/app.log", b"ignored log", EntryType::Regular),
         ]);
         let truncated = gz_basic[..16].to_vec();
+        let gz_pax_gl = gz_pax.clone();
         let server = MockServer::spawn(4, move |index, _req, _port| match index {
             0 => tarball_response(&gz_basic),
             1 => tarball_response(&gz_pax),
@@ -63,12 +61,16 @@ mod tests {
             }
         });
 
+        use crate::core::source::{GithubOwner, GitlabNamespace, RepoName};
         let owner = GithubOwner::new("test-owner").unwrap();
-        let repo = GithubName::new("test-repo").unwrap();
+        let repo = RepoName::new("test-repo").unwrap();
+        let target = RemoteTarget::Github {
+            owner: &owner,
+            repo: &repo,
+        };
         let basic = collect(
             &server.url(""),
-            &owner,
-            &repo,
+            target,
             Some("main"),
             &ExcludePatterns::default(),
             Limits::default(),
@@ -86,8 +88,7 @@ mod tests {
         let exclude = ExcludePatterns::new(["*.log"]).expect("valid exclude");
         let with_pax = collect(
             &server.url(""),
-            &owner,
-            &repo,
+            target,
             Some("feature/x"),
             &exclude,
             Limits::default(),
@@ -102,8 +103,7 @@ mod tests {
 
         let Err(api_err) = collect(
             &server.url(""),
-            &owner,
-            &repo,
+            target,
             None,
             &ExcludePatterns::default(),
             Limits::default(),
@@ -114,8 +114,7 @@ mod tests {
 
         let Err(http_err) = collect(
             &server.url(""),
-            &owner,
-            &repo,
+            target,
             None,
             &ExcludePatterns::default(),
             Limits::default(),
@@ -131,6 +130,32 @@ mod tests {
         assert_eq!(
             requests[2].split_ascii_whitespace().nth(1),
             Some("/repos/test-owner/test-repo/tarball")
+        );
+
+        let gl_server =
+            MockServer::spawn(1, move |_index, _req, _port| tarball_response(&gz_pax_gl));
+        let gl_ns = GitlabNamespace::new("group/sub").unwrap();
+        let gl_repo = RepoName::new("my-proj").unwrap();
+        let gl_res = collect(
+            &gl_server.url(""),
+            RemoteTarget::Gitlab {
+                namespace: &gl_ns,
+                repo: &gl_repo,
+            },
+            Some("main"),
+            &exclude,
+            Limits::default(),
+        )
+        .expect("gitlab collection succeeds");
+        assert_eq!(gl_res.label, "https://gitlab.com/group/sub/my-proj");
+        assert_eq!(
+            gl_res.revision.as_deref(),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
+        );
+        let gl_requests = gl_server.join();
+        assert!(
+            gl_requests[0]
+                .contains("/projects/group%2Fsub%2Fmy-proj/repository/archive.tar.gz?sha=main")
         );
     }
 }

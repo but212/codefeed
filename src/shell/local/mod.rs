@@ -256,9 +256,9 @@ mod tests {
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
-    use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
+    use crate::shell::remote::archive;
     use crate::shell::testing::{TempDirGuard, gzip_tarball};
 
     /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
