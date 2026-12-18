@@ -28,7 +28,7 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::testing::{MockServer, gzip_tarball, tarball_response};
+    use crate::shell::testing::{MockServer, gzip_tarball, http_response, tarball_response};
     use tar::EntryType;
 
     #[test]
@@ -48,10 +48,7 @@ mod tests {
         let server = MockServer::spawn(4, move |index, _req, _port| match index {
             0 => tarball_response(&gz_basic),
             1 => tarball_response(&gz_pax),
-            2 => {
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
-                    .to_vec()
-            }
+            2 => http_response("404 Not Found", &[], b"not found"),
             _ => {
                 let mut response =
                     b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"

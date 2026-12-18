@@ -37,14 +37,26 @@ pub(super) fn gzip_tarball(entries: &[(&str, &[u8], EntryType)]) -> Vec<u8> {
     })
 }
 
+/// Builds a raw HTTP/1.1 response with `Content-Length` and `Connection: close`.
+pub(super) fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
+    for (name, value) in headers {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(body);
+    out
+}
+
 /// Wraps gzipped tarball bytes in an HTTP 200 response.
 pub(super) fn tarball_response(gz: &[u8]) -> Vec<u8> {
-    let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-gzip\r\nConnection: close\r\nContent-Length: "
-        .to_vec();
-    resp.extend_from_slice(gz.len().to_string().as_bytes());
-    resp.extend_from_slice(b"\r\n\r\n");
-    resp.extend_from_slice(gz);
-    resp
+    http_response("200 OK", &[("Content-Type", "application/x-gzip")], gz)
 }
 
 pub(super) struct MockServer {

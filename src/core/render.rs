@@ -457,7 +457,7 @@ mod tests {
 
     use crate::core::normalized_path;
     use crate::core::policy::{
-        ASCII_BYTES_PER_TOKEN, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
+        ASCII_BYTES_PER_TOKEN, Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
     };
     use crate::core::selector::{FileRecord, Selector};
 
@@ -467,7 +467,7 @@ mod tests {
         files: &[FileRecord<'_>],
         skipped: usize,
     ) -> Result<CollectionResult, DomainError> {
-        let mut selector = Selector::new();
+        let mut selector = Selector::with_limits(Limits::default());
         for file in files {
             selector = selector
                 .admit_file(normalized_path(file.path))?
@@ -533,7 +533,7 @@ mod tests {
         // Fill the storage cap with valid-sized files, so `Selector` accepts them and render framing exceeds it.
         let chunk = "x".repeat(MAX_FILE_SIZE_USIZE);
         let full_chunks = MAX_OUTPUT_SIZE_USIZE / MAX_FILE_SIZE_USIZE - 1;
-        let mut selector = Selector::new();
+        let mut selector = Selector::with_limits(Limits::default());
         let mut remaining = MAX_OUTPUT_SIZE_USIZE;
         for index in 0..full_chunks {
             let name = format!("chunk_{index:02}.txt");

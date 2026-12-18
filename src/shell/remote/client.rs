@@ -257,23 +257,7 @@ mod tests {
 
     use crate::core::policy::{GITHUB_TOKEN_ENV_VARS, MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
     use crate::core::remote::RemoteApiError;
-    use crate::shell::testing::MockServer;
-
-    fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-        let mut out = format!("HTTP/1.1 {status}\r\n").into_bytes();
-        for (name, value) in headers {
-            out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
-        }
-        out.extend_from_slice(
-            format!(
-                "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .as_bytes(),
-        );
-        out.extend_from_slice(body);
-        out
-    }
+    use crate::shell::testing::{MockServer, http_response};
 
     fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
         let IngestError::Api(api) = err else {

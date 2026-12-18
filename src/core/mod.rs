@@ -17,26 +17,21 @@ pub(crate) fn proptest_config() -> proptest::test_runner::Config {
     }
 }
 
-/// Classifies a `/`-separated fixture path, panicking if ignored.
+/// Builds a [`path::NormalizedPath`] from a `/`-separated fixture path, panicking if ignored or unstorable.
 #[cfg(test)]
-pub(crate) fn classify_test_path(raw: &[u8]) -> path::Candidate<()> {
+pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
     let exclude = policy::ExcludePatterns::default();
-    let mut parts = raw.split(|&b| b == b'/');
+    let mut parts = raw.as_bytes().split(|&b| b == b'/');
     let mut leaf = parts.next().expect("non-empty path");
     let mut dir = path::AdmittedDir::root();
     for next in parts {
         dir = path::admit_dir(dir, leaf, &exclude).expect("non-ignored dir");
         leaf = next;
     }
-    path::classify_leaf(&dir, leaf, &exclude, policy::MAX_PATH_DEPTH)
+    match path::classify_leaf(&dir, leaf, &exclude, policy::MAX_PATH_DEPTH)
         .expect("within depth limit")
         .unwrap_or_else(|| panic!("expected non-ignored test path for {raw:?}"))
-}
-
-/// Builds a [`path::NormalizedPath`] from a `/`-separated fixture path, panicking if ignored or unstorable.
-#[cfg(test)]
-pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
-    match classify_test_path(raw.as_bytes()) {
+    {
         path::Candidate::Valid(path, ()) => path,
         other => panic!("expected Valid test path for {raw:?}, got {other:?}"),
     }

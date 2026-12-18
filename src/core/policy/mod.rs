@@ -202,28 +202,4 @@ mod tests {
             assert!(!is_ignored_filename(name.as_bytes()), "{name}");
         }
     }
-
-    #[test]
-    fn limits_allows_orthogonal_and_zero_bounds() {
-        let zeroed = Limits {
-            max_file_size: 0,
-            max_output_size: 0,
-            max_file_count: 0,
-            max_path_depth: 0,
-            max_dir_entries: 0,
-        };
-        assert_eq!(zeroed.max_file_size, 0);
-        assert_eq!(zeroed.max_output_size, 0);
-        assert_eq!(zeroed.max_file_count, 0);
-        assert_eq!(zeroed.max_path_depth, 0);
-        assert_eq!(zeroed.max_dir_entries, 0);
-
-        let orthogonal = Limits {
-            max_file_size: u64::MAX,
-            max_output_size: 100,
-            ..Limits::default()
-        };
-        assert_eq!(orthogonal.max_file_size, u64::MAX);
-        assert_eq!(orthogonal.max_output_size, 100);
-    }
 }
