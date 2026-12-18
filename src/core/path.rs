@@ -429,8 +429,7 @@ mod tests {
                         prop_assert!(!path.is_empty());
                         prop_assert!(path.split('/').all(|seg| !seg.is_empty() && seg != "."));
                     }
-                    Ok(Some(Candidate::Unstorable)) => {}
-                    Ok(None) => {}
+                    Ok(Some(Candidate::Unstorable) | None) => {}
                     Err(_) => {
                         prop_assert!(false, "{} segments cannot exceed MAX_PATH_DEPTH", kept.len());
                     }

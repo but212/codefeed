@@ -35,6 +35,8 @@ mod tests {
 
     #[test]
     fn collect_handles_remote_tarball_errors_and_stream_drops() {
+        use crate::core::source::{GithubOwner, RepoName};
+
         let gz_basic = gzip_tarball(&[("repo-root/file.txt", b"hello github", EntryType::Regular)]);
         let gz_pax = gzip_tarball(&[
             (
@@ -46,7 +48,6 @@ mod tests {
             ("repo-root/app.log", b"ignored log", EntryType::Regular),
         ]);
         let truncated = gz_basic[..16].to_vec();
-        let gz_pax_gl = gz_pax.clone();
         let server = MockServer::spawn(4, move |index, _req, _port| match index {
             0 => tarball_response(&gz_basic),
             1 => tarball_response(&gz_pax),
@@ -60,7 +61,6 @@ mod tests {
             }
         });
 
-        use crate::core::source::{GithubOwner, GitlabNamespace, RepoName};
         let owner = GithubOwner::new("test-owner").unwrap();
         let repo = RepoName::new("test-repo").unwrap();
         let target = RemoteTarget::Github {
@@ -134,7 +134,22 @@ mod tests {
             requests[2].split_ascii_whitespace().nth(1),
             Some("/repos/test-owner/test-repo/tarball")
         );
+    }
 
+    #[test]
+    fn collect_handles_gitlab_tarball() {
+        use crate::core::source::{GitlabNamespace, RepoName};
+
+        let gz_pax_gl = gzip_tarball(&[
+            (
+                "pax_global_header",
+                b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n",
+                EntryType::XGlobalHeader,
+            ),
+            ("repo-root/src/main.rs", b"fn main() {}", EntryType::Regular),
+            ("repo-root/app.log", b"ignored log", EntryType::Regular),
+        ]);
+        let exclude = ExcludePatterns::new(["*.log"]).expect("valid exclude");
         let gl_server =
             MockServer::spawn(1, move |_index, _req, _port| tarball_response(&gz_pax_gl));
         let gl_ns = GitlabNamespace::new("group/sub").unwrap();

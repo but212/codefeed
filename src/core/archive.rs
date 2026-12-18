@@ -336,6 +336,14 @@ mod tests {
         );
         assert_eq!(norm(b"./", &default_exclude).unwrap(), TarEntry::Outside);
         assert_eq!(norm(b"./.", &default_exclude).unwrap(), TarEntry::Outside);
+    }
+
+    #[test]
+    fn rejects_invalid_and_scopes_subpath_tar_entries() {
+        let default_exclude = ExcludePatterns::default();
+        let norm = |raw: &[u8], ex: &ExcludePatterns| {
+            normalize_tar_entry_path(raw, None, ex, MAX_PATH_DEPTH)
+        };
 
         let err_cases: [&[u8]; 6] = [
             b"../etc/passwd",

@@ -235,10 +235,15 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
         return Err(DomainError::unsupported_source(message));
     }
 
-    let (authority, rest) = match remainder.find(['/', '?', '#']) {
-        Some(idx) => (&remainder[..idx], &remainder[idx..]),
-        None => (remainder, ""),
-    };
+    parse_https_remote_url(remainder).map(Some)
+}
+
+fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
+    let (authority, rest) = remainder
+        .find(['/', '?', '#'])
+        .map_or((remainder, ""), |idx| {
+            (&remainder[..idx], &remainder[idx..])
+        });
     // Never echo a malformed URL: a misplaced delimiter can hide credentials from this check.
     if authority.is_empty() {
         return Err(DomainError::invalid_source(
@@ -285,7 +290,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
         let repo = repo_segment
             .strip_suffix(GIT_URL_SUFFIX)
             .unwrap_or(repo_segment);
-        return Ok(Some(Source::github(owner, repo, None)?));
+        return Source::github(owner, repo, None);
     }
 
     let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
@@ -303,7 +308,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
     let repo = repo_segment
         .strip_suffix(GIT_URL_SUFFIX)
         .unwrap_or(repo_segment);
-    Ok(Some(Source::gitlab(namespace, repo, None)?))
+    Source::gitlab(namespace, repo, None)
 }
 
 /// Ingestion source location.

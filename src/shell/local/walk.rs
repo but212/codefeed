@@ -763,7 +763,7 @@ mod tests {
         let exclude_all = ExcludePatterns::new(["*"]).unwrap();
         let empty: Vec<_> =
             walk_with(&root, Some(&sp), &exclude_all)?.collect::<Result<Vec<_>, _>>()?;
-        assert!(empty.is_empty());
+        assert_eq!(empty, [] as [Candidate<PathBuf>; 0]);
         Ok(())
     }
 

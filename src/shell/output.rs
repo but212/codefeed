@@ -291,7 +291,7 @@ mod tests {
 
         let mut empty_sink = Vec::new();
         assert!(render_stdout_to(&mut empty_sink, b"").is_ok());
-        assert!(empty_sink.is_empty());
+        assert_eq!(empty_sink, [] as [u8; 0]);
 
         let mut written = [0; 3];
         // A fixed-size slice accepts the prefix, then returns zero for the remaining bytes.

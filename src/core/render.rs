@@ -110,10 +110,9 @@ pub(crate) fn render_collection(
         .saturating_add(extra)
         .min(max_cap);
     let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
-    match render_digest(buf, collection, format) {
-        Some(buf) => Ok(buf.finish()),
-        None => Err(collection.files.output_too_large_error(max_output_size)),
-    }
+    render_digest(buf, collection, format)
+        .map(BoundedBuffer::finish)
+        .ok_or_else(|| collection.files.output_too_large_error(max_output_size))
 }
 
 const REPOSITORY_PREFIX: &str = "Repository: ";
@@ -468,6 +467,7 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
 mod tests {
     use super::*;
 
+    use crate::ErrorDetail;
     use crate::core::normalized_path;
     use crate::core::policy::{
         ASCII_BYTES_PER_TOKEN, Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
@@ -564,7 +564,7 @@ mod tests {
         let collection = selector.finish("repo".into(), None, None)?;
         match render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
-                assert!(!err.largest.is_empty());
+                assert_ne!(err.largest, [] as [(ErrorDetail, usize); 0]);
             }
             other => panic!("expected OutputTooLarge, got {other:?}"),
         }
@@ -602,7 +602,7 @@ mod tests {
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
 
-        let mut scoped_collection = collection.clone();
+        let mut scoped_collection = collection;
         scoped_collection.subpath = Some(crate::core::source::Subpath::new("crates/core").unwrap());
         let scoped_text = String::from_utf8(
             render_collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
@@ -684,6 +684,16 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 
     #[test]
     fn estimate_tokens_matches_reference_definition() {
+        // Independent reference oracle across byte distributions and lengths.
+        fn reference(bytes: &[u8]) -> usize {
+            if bytes.is_empty() {
+                return 0;
+            }
+            let ascii = bytes.iter().filter(|&&b| b < 0x80).count();
+            let lead = bytes.iter().filter(|&&b| b >= 0xC0).count();
+            (ascii / ASCII_BYTES_PER_TOKEN + lead).max(1)
+        }
+
         assert_eq!(estimate_tokens(b""), 0);
         assert_eq!(estimate_tokens(b"a"), 1);
         assert_eq!(estimate_tokens(b"abc"), 1);
@@ -694,16 +704,6 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         assert_eq!(estimate_tokens("안녕하세요".as_bytes()), 5);
         // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
         assert_eq!(estimate_tokens("Hello 안녕하세요".as_bytes()), 6);
-
-        // Independent reference oracle across byte distributions and lengths.
-        fn reference(bytes: &[u8]) -> usize {
-            if bytes.is_empty() {
-                return 0;
-            }
-            let ascii = bytes.iter().filter(|&&b| b < 0x80).count();
-            let lead = bytes.iter().filter(|&&b| b >= 0xC0).count();
-            (ascii / ASCII_BYTES_PER_TOKEN + lead).max(1)
-        }
 
         for len in [1usize, 2, 3, 5, 64, 255, 4096, 4097] {
             let cycled: Vec<u8> = (0..=255u8).cycle().take(len).collect();

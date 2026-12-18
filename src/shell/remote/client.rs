@@ -45,7 +45,7 @@ pub(super) fn stream_url(
     url: &str,
 ) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
-    let mut attempt_count = 0usize;
+    let mut attempt_count = 0_u32;
     let policy = RequestPolicy::new(provider, url, || {
         resolve_token_with(provider.token_env_vars(), |k| env::var(k).ok())
     });
@@ -165,7 +165,7 @@ impl Attempt {
         }
     }
 
-    fn warn(&self, provider: RemoteProvider, count: usize, url: &str, delay: Duration) {
+    fn warn(&self, provider: RemoteProvider, count: u32, url: &str, delay: Duration) {
         let message = match self {
             Self::Status { response, .. } => retry_warning(
                 provider,
@@ -630,14 +630,15 @@ mod tests {
             policy_with(RemoteProvider::Github, GH_API_URL).auth(),
             Auth::Token
         );
-        let gh_api = policy_with(RemoteProvider::Github, GH_API_URL).apply(agent.get(GH_API_URL));
-        let gh_headers = gh_api.headers_ref();
+        let github_api =
+            policy_with(RemoteProvider::Github, GH_API_URL).apply(agent.get(GH_API_URL));
+        let github_headers = github_api.headers_ref();
         assert_eq!(
-            header_str(gh_headers, "Authorization"),
+            header_str(github_headers, "Authorization"),
             Some("Bearer test_token")
         );
         assert_eq!(
-            header_str(gh_headers, "X-Github-Api-Version"),
+            header_str(github_headers, "X-Github-Api-Version"),
             Some("2022-11-28")
         );
 
@@ -645,13 +646,17 @@ mod tests {
             policy_with(RemoteProvider::Gitlab, GL_API_URL).auth(),
             Auth::Token
         );
-        let gl_api = policy_with(RemoteProvider::Gitlab, GL_API_URL).apply(agent.get(GL_API_URL));
-        let gl_headers = gl_api.headers_ref();
+        let gitlab_api =
+            policy_with(RemoteProvider::Gitlab, GL_API_URL).apply(agent.get(GL_API_URL));
+        let gitlab_headers = gitlab_api.headers_ref();
         assert_eq!(
-            header_str(gl_headers, "Authorization"),
+            header_str(gitlab_headers, "Authorization"),
             Some("Bearer test_token")
         );
-        assert_eq!(gl_headers.and_then(|h| h.get("X-Github-Api-Version")), None);
+        assert_eq!(
+            gitlab_headers.and_then(|h| h.get("X-Github-Api-Version")),
+            None
+        );
 
         let policy_without = |provider, url| RequestPolicy::new(provider, url, || None);
         assert_eq!(

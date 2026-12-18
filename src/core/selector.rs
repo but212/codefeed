@@ -206,10 +206,7 @@ fn classify_content(bytes: &[u8], max_file_size: u64) -> Option<&str> {
 /// Returns the top-level directory prefix of a normalized path, or `"./"` for root-level files.
 #[must_use]
 fn first_dir_key(path: &str) -> &str {
-    match path.find('/') {
-        Some(slash) => &path[..=slash],
-        None => "./",
-    }
+    path.find('/').map_or("./", |slash| &path[..=slash])
 }
 
 #[derive(Debug, Clone, Copy)]

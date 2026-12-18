@@ -257,7 +257,7 @@ pub(crate) fn api_error(
 pub(crate) fn retry_warning(
     provider: RemoteProvider,
     reason: impl Display,
-    attempt: usize,
+    attempt: u32,
     url: &str,
     delay: Duration,
 ) -> String {
@@ -276,8 +276,8 @@ const fn is_retryable_http_status(status_code: u16, is_rate_limit: bool) -> bool
 
 /// Calculates bounded exponential backoff duration for `attempt`.
 #[must_use]
-const fn retry_delay(attempt: usize) -> Duration {
-    let shift = if attempt < 16 { attempt as u32 } else { 16 };
+const fn retry_delay(attempt: u32) -> Duration {
+    let shift = if attempt < 16 { attempt } else { 16 };
     let multiplier = 1_u64 << shift;
     let exp = RETRY_INITIAL_DELAY_MS.saturating_mul(multiplier);
     Duration::from_millis(if exp < RETRY_MAX_DELAY_MS {
@@ -292,7 +292,7 @@ const _: () = assert!(
         && RETRY_INITIAL_DELAY_MS > 0
         && RETRY_INITIAL_DELAY_MS <= RETRY_MAX_DELAY_MS
         && retry_delay(0).as_millis() == RETRY_INITIAL_DELAY_MS as u128
-        && retry_delay(usize::MAX).as_millis() == RETRY_MAX_DELAY_MS as u128
+        && retry_delay(u32::MAX).as_millis() == RETRY_MAX_DELAY_MS as u128
 );
 
 /// Rate-limit facts from one response's headers. The shell reads the raw values; this type decides.
@@ -401,7 +401,7 @@ pub(crate) enum RequestOutcome {
 
 /// Returns the backoff delay if `outcome` at zero-based `attempt` should be retried, or `None` to fail.
 #[must_use]
-pub(crate) const fn next_retry_delay(attempt: usize, outcome: &RequestOutcome) -> Option<Duration> {
+pub(crate) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> Option<Duration> {
     let (retryable, server_delay) = match outcome {
         RequestOutcome::HttpStatus { status, rate_limit } => (
             is_retryable_http_status(*status, !matches!(rate_limit, RateLimitHeaders::NotLimited)),
@@ -409,7 +409,7 @@ pub(crate) const fn next_retry_delay(attempt: usize, outcome: &RequestOutcome) -
         ),
         RequestOutcome::TransportError { retryable } => (*retryable, None),
     };
-    if attempt >= MAX_ATTEMPTS - 1 || !retryable {
+    if (attempt as u64) >= (MAX_ATTEMPTS as u64) - 1 || !retryable {
         return None;
     }
     match server_delay {
@@ -471,10 +471,6 @@ mod tests {
 
     #[test]
     fn builds_repository_and_tarball_urls() {
-        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
-        let owner = |s: &str| GithubOwner::new(s).unwrap();
-        let name = |s: &str| RepoName::new(s).unwrap();
-        let gl_ns = |s: &str| GitlabNamespace::new(s).unwrap();
         fn gh<'a>(o: &'a GithubOwner, r: &'a RepoName) -> RemoteTarget<'a> {
             RemoteTarget::Github { owner: o, repo: r }
         }
@@ -484,6 +480,9 @@ mod tests {
                 repo: r,
             }
         }
+        let owner = |s: &str| GithubOwner::new(s).unwrap();
+        let name = |s: &str| RepoName::new(s).unwrap();
+        let gl_ns = |s: &str| GitlabNamespace::new(s).unwrap();
 
         assert_eq!(
             repository_url(gh(&owner("but212"), &name("codefeed"))),
@@ -565,6 +564,16 @@ mod tests {
             ),
             "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=main&path=crates%2Fcore"
         );
+    }
+
+    #[test]
+    fn encodes_tarball_url_components() {
+        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
+        fn gh<'a>(o: &'a GithubOwner, r: &'a RepoName) -> RemoteTarget<'a> {
+            RemoteTarget::Github { owner: o, repo: r }
+        }
+        let owner = |s: &str| GithubOwner::new(s).unwrap();
+        let name = |s: &str| RepoName::new(s).unwrap();
 
         let o = owner("o");
         let r = name("r");
@@ -594,10 +603,11 @@ mod tests {
             ),
             "https://api.github.com/repos/caf%C3%A9/repo/tarball"
         );
+        let encoded_repo = concat!("r{", "c}");
         assert_eq!(
             tarball_url(
                 GITHUB_API_BASE_URL,
-                gh(&owner("a<b>"), &name("r{c}")),
+                gh(&owner("a<b>"), &name(encoded_repo)),
                 Some("v1"),
                 None,
             ),
@@ -607,11 +617,11 @@ mod tests {
 
     #[test]
     fn api_error_message_keeps_literal_contract_text() {
+        const TOKEN_HINT: &str =
+            "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
         // Literal anchors for the oracle in `api_error_message_is_exact_for_every_http_status_code_and_auth`.
         assert_eq!(GITHUB_TOKEN_ENV_VARS, ["GITHUB_TOKEN", "GH_TOKEN"]);
         assert_eq!(GITLAB_TOKEN_ENV_VARS, ["GITLAB_TOKEN", "GL_TOKEN"]);
-        const TOKEN_HINT: &str =
-            "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
         let err = api_error(
             RemoteProvider::Github,
             429,
@@ -789,6 +799,15 @@ mod tests {
     )]
     fn rate_limit_headers_parse_resolves_quota_and_retry_state() {
         const DATE: u64 = 784_111_777;
+        const NOW: u64 = 1_000_000;
+        // (retry-after, x-ratelimit-remaining, x-ratelimit-reset, now, expected)
+        type Row<'a> = (
+            Option<&'a [u8]>,
+            Option<&'a [u8]>,
+            Option<&'a [u8]>,
+            u64,
+            RateLimitHeaders,
+        );
         for value in [
             "Sun, 06 Nov 1994 08:49:37 GMT",
             "Sunday, 06-Nov-94 08:49:37 GMT",
@@ -836,15 +855,6 @@ mod tests {
             );
         }
 
-        const NOW: u64 = 1_000_000;
-        // (retry-after, x-ratelimit-remaining, x-ratelimit-reset, now, expected)
-        type Row<'a> = (
-            Option<&'a [u8]>,
-            Option<&'a [u8]>,
-            Option<&'a [u8]>,
-            u64,
-            RateLimitHeaders,
-        );
         let limited = |secs| RateLimitHeaders::Limited {
             retry_after: Some(Duration::from_secs(secs)),
         };

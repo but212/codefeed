@@ -747,7 +747,12 @@ mod tests {
                 "expected local path source after --: {raw_opt:?}"
             );
         }
+    }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cli_last_wins_overwrites_earlier_invalid_scalar_values() {
+        const GH: &str = "https://github.com/owner/repo";
         // Scalar flag last-wins symmetry: earlier invalid values (domain or encoding) are overwritten.
         let config = parse_run(["codefeed", ".", "-f", "yaml", "-f", "text"]);
         assert_eq!(config.format, DigestFormat::Text);
