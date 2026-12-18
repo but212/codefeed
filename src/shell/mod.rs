@@ -1,16 +1,16 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
 use crate::core::config::{IngestReport, RunConfig};
-use crate::core::github::GITHUB_API_BASE_URL;
+use crate::core::remote::RemoteTarget;
 use crate::core::render::render_collection;
 use crate::core::source::Source;
 use crate::shell::io::IngestError;
 
 pub(crate) mod cli;
-mod github;
 pub(crate) mod io;
 mod local;
 mod output;
+mod remote;
 #[cfg(test)]
 mod testing;
 
@@ -23,13 +23,20 @@ mod testing;
 ///
 /// Returns [`IngestError`] on invalid sources, budget/size limit overflow, I/O errors, or network errors.
 pub fn ingest(config: &RunConfig) -> Result<IngestReport, IngestError> {
-    ingest_from(config, GITHUB_API_BASE_URL)
+    ingest_from(config, None)
 }
 
-/// [`ingest`] with the GitHub API origin passed in, so tests can serve GitHub sources locally.
-fn ingest_from(config: &RunConfig, github_api_base: &str) -> Result<IngestReport, IngestError> {
+/// [`ingest`] with an optional API base override, so tests can serve remote sources locally.
+fn ingest_from(
+    config: &RunConfig,
+    remote_api_base: Option<&str>,
+) -> Result<IngestReport, IngestError> {
     let resolved_output = output::resolve_output_target(&config.output)?;
 
+    let collect_remote = |target: RemoteTarget<'_>, reference: Option<&str>| {
+        let base = remote_api_base.unwrap_or_else(|| target.provider().api_base_url());
+        remote::collect(base, target, reference, &config.exclude, config.limits)
+    };
     let collection = match &config.source {
         Source::Local(path) => {
             local::collect(path, resolved_output.file(), &config.exclude, config.limits)?
@@ -38,13 +45,14 @@ fn ingest_from(config: &RunConfig, github_api_base: &str) -> Result<IngestReport
             owner,
             repo,
             reference,
-        } => github::collect(
-            github_api_base,
-            owner,
+        } => collect_remote(RemoteTarget::Github { owner, repo }, reference.as_deref())?,
+        Source::Gitlab {
+            namespace,
             repo,
+            reference,
+        } => collect_remote(
+            RemoteTarget::Gitlab { namespace, repo },
             reference.as_deref(),
-            &config.exclude,
-            config.limits,
         )?,
     };
 
@@ -73,7 +81,7 @@ mod tests {
 
     use crate::core::config::{DigestFormat, OutputTarget};
     use crate::core::error::{DomainError, ErrorDetail};
-    use crate::core::github::{Auth, api_error};
+    use crate::core::remote::{Auth, RemoteProvider, api_error};
     use crate::core::source::GitRef;
     use crate::shell::io::io_error_at;
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
@@ -121,7 +129,7 @@ mod tests {
                 }
                 let gz = archive.clone();
                 let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&gz));
-                let result = ingest_from(&config, &server.url(""));
+                let result = ingest_from(&config, Some(&server.url("")));
                 server.join();
                 assert!(matches!(result, Err(IngestError::Http(_))), "{result:?}");
                 if let Some(contents) = previous {
@@ -144,8 +152,8 @@ mod tests {
 
         let config = RunConfig::new(source, OutputTarget::Stdout, DigestFormat::Text);
 
-        let report =
-            ingest_from(&config, &server.url("")).expect("ingest should succeed for github source");
+        let report = ingest_from(&config, Some(&server.url("")))
+            .expect("ingest should succeed for github source");
 
         assert_eq!(report.included_files, 1);
         assert_eq!(report.skipped_files, 0);
@@ -191,8 +199,14 @@ mod tests {
         );
         let cases: [(IngestError, String); 4] = [
             (
-                IngestError::Api(Box::new(api_error(500, b"boom", None, Auth::Anonymous))),
-                "GitHub API error: HTTP 500: boom".into(),
+                IngestError::Api(Box::new(api_error(
+                    RemoteProvider::Github,
+                    500,
+                    b"boom",
+                    None,
+                    Auth::Anonymous,
+                ))),
+                "remote API error: HTTP 500: boom".into(),
             ),
             (wrapped, "bad flag".into()),
             (
@@ -201,7 +215,7 @@ mod tests {
             ),
             (
                 IngestError::Http(ErrorDetail::new("timeout")),
-                "GitHub request failed: timeout".into(),
+                "remote request failed: timeout".into(),
             ),
         ];
         for (error, expected) in cases {

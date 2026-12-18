@@ -5,7 +5,7 @@ use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 
 use crate::core::error::{DomainError, ErrorDetail, sanitize_single_line};
-use crate::core::github::GithubApiError;
+use crate::core::remote::RemoteApiError;
 
 /// Error returned by ingestion. Domain rule failures stay in [`DomainError`]; effect failures
 /// (filesystem, network) are added here by the shell, so core never constructs them.
@@ -16,10 +16,10 @@ pub enum IngestError {
     Domain(DomainError),
     /// Local filesystem I/O failure.
     Io(io::Error),
-    /// Network transport or connection failure contacting GitHub.
+    /// Network transport or connection failure contacting a remote repository host.
     Http(ErrorDetail),
-    /// GitHub returned a non-success HTTP status.
-    Api(Box<GithubApiError>),
+    /// Remote repository API returned a non-success HTTP status.
+    Api(Box<RemoteApiError>),
 }
 
 const _: () = assert!(size_of::<IngestError>() <= 40);
@@ -29,8 +29,8 @@ impl Display for IngestError {
         match self {
             Self::Domain(error) => write!(f, "{error}"),
             Self::Io(error) => write!(f, "filesystem error: {error}"),
-            Self::Http(message) => write!(f, "GitHub request failed: {message}"),
-            Self::Api(error) => write!(f, "GitHub API error: {error}"),
+            Self::Http(message) => write!(f, "remote request failed: {message}"),
+            Self::Api(error) => write!(f, "remote API error: {error}"),
         }
     }
 }

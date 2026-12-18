@@ -1,4 +1,4 @@
-//! Input source parsing and validated GitHub repository identifiers.
+//! Input source parsing and validated GitHub/GitLab repository identifiers.
 
 use std::ffi::OsStr;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -39,25 +39,31 @@ fn is_url_path_segment(value: &str) -> bool {
             .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
 }
 
-/// Validated GitHub repository name.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GithubName(String);
+/// Validates a single URL path segment, returning `DomainError::InvalidSource` on failure.
+fn validate_url_segment(
+    value: impl Into<String>,
+    err_msg: &'static str,
+) -> Result<String, DomainError> {
+    let string = value.into();
+    if !is_url_path_segment(&string) {
+        return Err(DomainError::invalid_source(err_msg));
+    }
+    Ok(string)
+}
 
-impl GithubName {
-    /// Creates a validated GitHub repository name.
+/// Validated remote repository name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RepoName(String);
+
+impl RepoName {
+    /// Creates a validated remote repository name.
     ///
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
-    /// or contains URL path delimiters (`/`, `\`, `?`, `#`), whitespace, or control characters.
+    /// or contains URL path delimiters (`/`, `\`, `?`, `#`, `%`), whitespace, or control characters.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let string = value.into();
-        if !is_url_path_segment(&string) {
-            return Err(DomainError::invalid_source(
-                "invalid GitHub repository name",
-            ));
-        }
-        Ok(Self(string))
+        validate_url_segment(value, "invalid repository name").map(Self)
     }
 }
 
@@ -84,11 +90,7 @@ impl GithubOwner {
     /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
     /// or contains URL path delimiters (`/`, `\`, `?`, `#`), whitespace, or control characters.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let name = value.into();
-        if !is_url_path_segment(&name) {
-            return Err(DomainError::invalid_source("invalid GitHub owner name"));
-        }
-        Ok(Self(name))
+        validate_url_segment(value, "invalid GitHub owner name").map(Self)
     }
 }
 
@@ -119,21 +121,41 @@ impl GitRef {
     }
 }
 
-impl_str_newtype!(GithubName, GithubOwner, GitRef);
+/// Validated GitLab user, group, or nested subgroup namespace (`group` or `group/subgroup`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GitlabNamespace(String);
 
-/// Classifies and parses a remote URL into a validated GitHub `(owner, repo)` pair.
+impl GitlabNamespace {
+    /// Creates a validated GitLab namespace path (one or more `/`-separated segments).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty,
+    /// or any segment is empty, `.`, `..`, or contains URL path delimiters, whitespace, or control characters.
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
+        let namespace = value.into();
+        if namespace.is_empty() || !namespace.split('/').all(is_url_path_segment) {
+            return Err(DomainError::invalid_source("invalid GitLab namespace"));
+        }
+        Ok(Self(namespace))
+    }
+}
+
+impl_str_newtype!(RepoName, GithubOwner, GitlabNamespace, GitRef);
+
+/// Classifies and parses a remote URL into a validated [`Source`].
 ///
 /// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
 /// `git@` nor a URL scheme followed by `://`. A leading `://` is a malformed URL,
 /// not a local path.
-fn parse_github_url(value: &str) -> Result<Option<(GithubOwner, GithubName)>, DomainError> {
+fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
     if value
         .as_bytes()
         .get(..4)
         .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
     {
         return Err(DomainError::unsupported_source(
-            "only local paths and public HTTPS GitHub URLs are supported",
+            "only local paths and public HTTPS GitHub/GitLab URLs are supported",
         ));
     }
     // A drive-absolute Windows path can begin with a letter followed by `://`.
@@ -157,9 +179,9 @@ fn parse_github_url(value: &str) -> Result<Option<(GithubOwner, GithubName)>, Do
             return Ok(None);
         }
         let message = if scheme.eq_ignore_ascii_case("ssh") {
-            "only local paths and public HTTPS GitHub URLs are supported"
+            "only local paths and public HTTPS GitHub/GitLab URLs are supported"
         } else {
-            "only https://github.com/<owner>/<repo> is supported"
+            "only https://github.com/<owner>/<repo> and https://gitlab.com/<namespace>/<repo> are supported"
         };
         return Err(DomainError::unsupported_source(message));
     }
@@ -190,9 +212,11 @@ fn parse_github_url(value: &str) -> Result<Option<(GithubOwner, GithubName)>, Do
         }
         None => authority,
     };
-    if !host.eq_ignore_ascii_case("github.com") {
+    let is_github = host.eq_ignore_ascii_case("github.com");
+    let is_gitlab = host.eq_ignore_ascii_case("gitlab.com");
+    if !is_github && !is_gitlab {
         return Err(DomainError::unsupported_source(
-            "only https://github.com/<owner>/<repo> is supported",
+            "only https://github.com/<owner>/<repo> and https://gitlab.com/<namespace>/<repo> are supported",
         ));
     }
     if rest.contains(['?', '#']) {
@@ -201,17 +225,36 @@ fn parse_github_url(value: &str) -> Result<Option<(GithubOwner, GithubName)>, Do
         ));
     }
 
-    let mut parts = rest.split('/').filter(|part| !part.is_empty());
-    let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next()) else {
+    if is_github {
+        let mut parts = rest.split('/').filter(|part| !part.is_empty());
+        let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(DomainError::invalid_source(
+                "expected https://github.com/<owner>/<repo>",
+            ));
+        };
+        let repo = repo_segment
+            .strip_suffix(GIT_URL_SUFFIX)
+            .unwrap_or(repo_segment);
+        return Ok(Some(Source::github(owner, repo, None)?));
+    }
+
+    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+    let Some((repo_segment, ns_parts)) = parts.split_last().filter(|(_, ns)| !ns.is_empty()) else {
         return Err(DomainError::invalid_source(
-            "expected https://github.com/<owner>/<repo>",
+            "expected https://gitlab.com/<namespace>/<repo>",
         ));
     };
-
+    if ns_parts.contains(&"-") {
+        return Err(DomainError::invalid_source(
+            "GitLab web paths containing '/-/' are not supported",
+        ));
+    }
+    let namespace = ns_parts.join("/");
     let repo = repo_segment
         .strip_suffix(GIT_URL_SUFFIX)
         .unwrap_or(repo_segment);
-    Ok(Some((GithubOwner::new(owner)?, GithubName::new(repo)?)))
+    Ok(Some(Source::gitlab(namespace, repo, None)?))
 }
 
 /// Ingestion source location.
@@ -219,11 +262,11 @@ fn parse_github_url(value: &str) -> Result<Option<(GithubOwner, GithubName)>, Do
 /// A repository name cannot replace the owner of a GitHub source, even through a mutable match:
 ///
 /// ```compile_fail,E0308
-/// use codefeed::{GithubName, Source};
+/// use codefeed::{RepoName, Source};
 ///
 /// let mut source = Source::github("rust-lang", "cargo", None).unwrap();
 /// if let Source::Github { owner, .. } = &mut source {
-///     *owner = GithubName::new("not_an_owner").unwrap();
+///     *owner = RepoName::new("not_an_owner").unwrap();
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,8 +279,18 @@ pub enum Source {
         /// Repository owner (user or organization).
         owner: GithubOwner,
         /// Repository name.
-        repo: GithubName,
+        repo: RepoName,
         /// Optional GitHub branch, tag, or commit SHA.
+        reference: Option<GitRef>,
+    },
+    /// Public or authenticated GitLab repository (`gitlab.com`).
+    #[non_exhaustive]
+    Gitlab {
+        /// Repository namespace (`group` or `group/subgroup/...`).
+        namespace: GitlabNamespace,
+        /// Repository (project) name.
+        repo: RepoName,
+        /// Optional GitLab branch, tag, or commit SHA.
         reference: Option<GitRef>,
     },
 }
@@ -248,7 +301,7 @@ impl Source {
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidSource`] if `owner` or `repo` fails the validation of
-    /// [`GithubOwner::new`] or [`GithubName::new`], respectively.
+    /// [`GithubOwner::new`] or [`RepoName::new`], respectively.
     pub fn github(
         owner: impl Into<String>,
         repo: impl Into<String>,
@@ -256,7 +309,25 @@ impl Source {
     ) -> Result<Self, DomainError> {
         Ok(Self::Github {
             owner: GithubOwner::new(owner)?,
-            repo: GithubName::new(repo)?,
+            repo: RepoName::new(repo)?,
+            reference,
+        })
+    }
+
+    /// Creates a new validated [`Source::Gitlab`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `namespace` or `repo` fails the validation of
+    /// [`GitlabNamespace::new`] or [`RepoName::new`], respectively.
+    pub fn gitlab(
+        namespace: impl Into<String>,
+        repo: impl Into<String>,
+        reference: Option<GitRef>,
+    ) -> Result<Self, DomainError> {
+        Ok(Self::Gitlab {
+            namespace: GitlabNamespace::new(namespace)?,
+            repo: RepoName::new(repo)?,
             reference,
         })
     }
@@ -264,22 +335,15 @@ impl Source {
     /// Parses an OS-native string argument into a [`Source`].
     pub(super) fn parse_os(value: &OsStr) -> Result<Self, DomainError> {
         let Some(utf8) = value.to_str() else {
-            // Non-UTF-8 inputs cannot form valid GitHub URLs, but still reject URL-like schemes.
-            if parse_github_url(&value.to_string_lossy())?.is_some() {
+            // Non-UTF-8 inputs cannot form valid remote URLs, but still reject URL-like schemes.
+            if parse_remote_url(&value.to_string_lossy())?.is_some() {
                 return Err(DomainError::invalid_source(
                     "repository URL must be valid utf-8",
                 ));
             }
             return Ok(Self::Local(value.into()));
         };
-        match parse_github_url(utf8)? {
-            Some((owner, repo)) => Ok(Self::Github {
-                owner,
-                repo,
-                reference: None,
-            }),
-            None => Ok(Self::Local(value.into())),
-        }
+        Ok(parse_remote_url(utf8)?.unwrap_or_else(|| Self::Local(value.into())))
     }
 
     /// Returns a new `Source` instance with the specified Git revision reference.
@@ -310,7 +374,7 @@ impl Source {
             Self::Local(_) => {
                 if reference.is_some() {
                     Err(DomainError::invalid_source(
-                        "--ref is only valid for GitHub sources",
+                        "--ref is only valid for remote sources",
                     ))
                 } else {
                     Ok(self)
@@ -320,6 +384,16 @@ impl Source {
                 let reference = reference.map(GitRef::new).transpose()?;
                 Ok(Self::Github {
                     owner,
+                    repo,
+                    reference,
+                })
+            }
+            Self::Gitlab {
+                namespace, repo, ..
+            } => {
+                let reference = reference.map(GitRef::new).transpose()?;
+                Ok(Self::Gitlab {
+                    namespace,
                     repo,
                     reference,
                 })
@@ -345,7 +419,7 @@ mod tests {
     {
         assert_eq!(&*GithubOwner::new("-foo--bar-")?, "-foo--bar-");
         assert_eq!(&*GithubOwner::new("-foo--bar-_octo")?, "-foo--bar-_octo");
-        assert_eq!(&*GithubName::new("repo.git")?, "repo.git");
+        assert_eq!(&*RepoName::new("repo.git")?, "repo.git");
         Ok(())
     }
 
@@ -398,12 +472,12 @@ mod tests {
 
         let local_err = local.clone().with_reference(Some("main")).unwrap_err();
         assert!(
-            matches!(local_err, DomainError::InvalidSource(msg) if msg.contains("--ref is only valid for GitHub sources"))
+            matches!(local_err, DomainError::InvalidSource(msg) if msg.contains("--ref is only valid for remote sources"))
         );
 
         let local_empty_err = local.with_reference(Some("")).unwrap_err();
         assert!(
-            matches!(local_empty_err, DomainError::InvalidSource(msg) if msg.contains("--ref is only valid for GitHub sources"))
+            matches!(local_empty_err, DomainError::InvalidSource(msg) if msg.contains("--ref is only valid for remote sources"))
         );
 
         let gh_empty_err = gh.with_reference(Some("")).unwrap_err();
@@ -414,7 +488,7 @@ mod tests {
 
     #[test]
     fn parses_public_github_repository_and_local_paths() -> Result<(), Box<dyn std::error::Error>> {
-        let name = GithubName::new("codefeed-2.0")?;
+        let name = RepoName::new("codefeed-2.0")?;
         assert_eq!(&*name, "codefeed-2.0");
 
         let cases = [
@@ -444,10 +518,47 @@ mod tests {
                 Source::github(expected_owner, expected_repo, None)?,
                 "{url}"
             );
-            let Some((owner, repo)) = parse_github_url(url)? else {
+            let Some(Source::Github {
+                owner,
+                repo,
+                reference: None,
+            }) = parse_remote_url(url)?
+            else {
                 panic!("expected GitHub URL: {url}");
             };
             assert_eq!(&*owner, expected_owner, "{url}");
+            assert_eq!(&*repo, expected_repo, "{url}");
+        }
+
+        let gitlab_cases = [
+            ("https://gitlab.com/group/repo", "group", "repo"),
+            ("https://gitlab.com/group/repo.git", "group", "repo"),
+            (
+                "https://gitlab.com/group/subgroup/repo",
+                "group/subgroup",
+                "repo",
+            ),
+            ("https://gitlab.com/a/b/c/d/repo.git", "a/b/c/d", "repo"),
+            ("https://gitlab.com:443/group/repo", "group", "repo"),
+            ("HTTPS://GitLab.com/group/repo", "group", "repo"),
+            ("https://gitlab.com/group/-", "group", "-"),
+            ("https://gitlab.com/group/-.git", "group", "-"),
+        ];
+        for (url, expected_ns, expected_repo) in gitlab_cases {
+            assert_eq!(
+                url.parse::<Source>()?,
+                Source::gitlab(expected_ns, expected_repo, None)?,
+                "{url}"
+            );
+            let Some(Source::Gitlab {
+                namespace: ns,
+                repo,
+                reference: None,
+            }) = parse_remote_url(url)?
+            else {
+                panic!("expected GitLab URL: {url}");
+            };
+            assert_eq!(&*ns, expected_ns, "{url}");
             assert_eq!(&*repo, expected_repo, "{url}");
         }
 
@@ -457,7 +568,7 @@ mod tests {
             "./://repo",
             "/tmp/cache://repo",
         ] {
-            assert_eq!(parse_github_url(path)?, None);
+            assert_eq!(parse_remote_url(path)?, None);
             assert_eq!(path.parse::<Source>()?, Source::Local(PathBuf::from(path)));
         }
         #[cfg(windows)]
@@ -515,10 +626,10 @@ mod tests {
             );
             assert!(
                 matches!(
-                    parse_github_url(url),
+                    parse_remote_url(url),
                     Err(DomainError::UnsupportedSource(_))
                 ),
-                "expected unsupported source for parse_github_url({url})"
+                "expected unsupported source for parse_remote_url({url})"
             );
         }
 
@@ -542,16 +653,26 @@ mod tests {
             "https://github.com?tab=readme",
             "https:///owner/repo",
             "https://github.com/a/b/c",
+            "https://gitlab.com/only-group",
+            "https://gitlab.com/group/repo/-/tree/main",
+            "https://gitlab.com/group/-/repo",
+            "https://gitlab.com/group/repo?plain=1",
+            "https://gitlab.com/group/repo#L1",
+            "https://gitlab.com/group/.git",
         ] {
             assert!(
                 matches!(url.parse::<Source>(), Err(DomainError::InvalidSource(_))),
                 "expected invalid source for Source::from_str({url})"
             );
             assert!(
-                matches!(parse_github_url(url), Err(DomainError::InvalidSource(_))),
-                "expected invalid source for parse_github_url({url})"
+                matches!(parse_remote_url(url), Err(DomainError::InvalidSource(_))),
+                "expected invalid source for parse_remote_url({url})"
             );
         }
+
+        // Deeply nested GitLab subgroup namespaces are accepted without an artificial depth cap.
+        let deep_ns = format!("https://gitlab.com/{}/repo", vec!["g"; 25].join("/"));
+        assert!(deep_ns.parse::<Source>().is_ok());
 
         for url in [
             "https://tok@github.com/owner/repo",
@@ -559,6 +680,7 @@ mod tests {
             "https://user:tok?part@github.com/owner/repo",
             "https://user:tok#part@github.com/owner/repo",
             "://user:tok@github.com/owner/repo",
+            "https://tok@gitlab.com/group/repo",
         ] {
             let Err(error) = url.parse::<Source>() else {
                 panic!("expected error for: {url}");
@@ -567,7 +689,7 @@ mod tests {
             assert!(!message.contains("tok"), "credentials leaked: {message}");
         }
 
-        let err = parse_github_url("https://github.com:99999/o/r\x1b[2J").unwrap_err();
+        let err = parse_remote_url("https://github.com:99999/o/r\x1b[2J").unwrap_err();
         let rendered = err.to_string();
         assert!(!rendered.contains('\x1b'), "ESC leaked: {rendered:?}");
         assert_eq!(rendered, "invalid source: repository URL port must be 443");
@@ -580,7 +702,7 @@ mod tests {
             valid,
             Source::Github {
                 owner: GithubOwner::new("rust-lang").unwrap(),
-                repo: GithubName::new("cargo").unwrap(),
+                repo: RepoName::new("cargo").unwrap(),
                 reference: None,
             }
         );
@@ -634,12 +756,12 @@ mod tests {
             let url_safe =
                 byte > 0x20 && byte != 0x7F && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'%');
             assert_eq!(
-                GithubName::new(format!("a{c}b")).is_ok(),
+                RepoName::new(format!("a{c}b")).is_ok(),
                 url_safe,
                 "embedded {c:?}"
             );
             assert_eq!(
-                GithubName::new(c.to_string()).is_ok(),
+                RepoName::new(c.to_string()).is_ok(),
                 url_safe && c != '.',
                 "single {c:?}"
             );
@@ -658,10 +780,10 @@ mod tests {
             ".git",
             &"x".repeat(150),
         ] {
-            assert!(GithubName::new(accepted).is_ok(), "{accepted:?}");
+            assert!(RepoName::new(accepted).is_ok(), "{accepted:?}");
         }
-        for rejected in ["", ".", "..", "a/b", "a\\b", "a?b", "a#b", "a b"] {
-            assert!(GithubName::new(rejected).is_err(), "{rejected:?}");
+        for rejected in ["", ".."] {
+            assert!(RepoName::new(rejected).is_err(), "{rejected:?}");
         }
     }
 }

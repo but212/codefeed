@@ -9,7 +9,7 @@
 
 **English** | [한국어](docs/README.ko.md)
 
-Fast CLI converting a local directory or public GitHub repository into a single text digest for LLMs.
+Fast CLI converting a local directory or GitHub/GitLab repository into a single text digest for LLMs.
 
 ## Sources
 
@@ -17,6 +17,7 @@ Fast CLI converting a local directory or public GitHub repository into a single 
 
 - **Local directory**: `./path/to/project`. If a relative path looks like a URL (`cache://repo`), prefix it with `./` (`./cache://repo`) to select the local directory.
 - **GitHub repository**: canonical `https://github.com/{owner}/{repo}` (optional trailing `.git`; `user@`, queries, fragments, and empty or non-443 ports are rejected).
+- **GitLab repository**: canonical `https://gitlab.com/{namespace}/{repo}` including nested subgroups (optional trailing `.git`; `/-/` web paths, `user@`, queries, fragments, and empty or non-443 ports are rejected).
 
 Any other protocol or host must be cloned locally first:
 
@@ -44,7 +45,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 ### Options
 
 - `-o`, `--output <PATH|->`: Destination (default: `digest.txt`; `-` streams to stdout).
-- `-r`, `--ref <BRANCH|TAG|COMMIT>`: GitHub revision (default: default branch). Rejects empty, whitespace-only, `.`, and `..`.
+- `-r`, `--ref <BRANCH|TAG|COMMIT>`: Remote GitHub/GitLab revision (default: default branch). Rejects empty, whitespace-only, `.`, and `..`.
 - `-f`, `--format <text|xml>`: Digest format (default: `text`).
 - `-x`, `--exclude <PATTERN>`: Drop paths matching a `.gitignore`-style pattern relative to source root (repeatable, applied in order; invalid patterns are usage errors, while blank lines and `#` comments act as no-ops; syntax: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: Print usage and exit `0`.
@@ -69,7 +70,7 @@ codefeed -- -my-directory
 - **Buffered delivery**: Collection and rendering finish in memory before anything is emitted; failures produce no digest.
   - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)` to stdout (`<PATH>` as given).
   - **Stream** (`-o -`): Digest to stdout, summary to stderr (a downstream write failure can leave a partial stream).
-- **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources.
+- **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources; `Repository: https://gitlab.com/{namespace}/{repo}` for GitLab sources.
 - **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with full XML 1.0 escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [`src/core/policy/mod.rs`](src/core/policy/mod.rs) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
 - **Exit status**: `0` on success, help, version, or broken stdout pipe; `1` on usage or ingest error.
@@ -90,10 +91,12 @@ Values and enforcement: [`src/core/policy/mod.rs`](src/core/policy/mod.rs). Time
 - **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (when a non-ignored candidate is reached), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `ARCHIVE_MAX_HEADER_BYTES` (even for entries that would be excluded), and `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
 - **Control-file exception**: Unsafe, unreadable, or oversized (`> MAX_FILE_SIZE`) `.gitignore` files abort the run rather than skipping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 
-## GitHub Access & Trust
+## Remote Access & Trust
 
-- **Authentication**: Public repositories require no credentials. Private access or higher rate limits read `GITHUB_TOKEN` first, falling back to `GH_TOKEN` when unset, empty, or whitespace-only.
-- **Strict origin & TLS**: Tokens are sent as `Authorization: Bearer <token>` exclusively to `https://api.github.com` (never on redirects). GitHub TLS validates strictly against bundled Mozilla root certificates; OS stores and proxy CAs are rejected ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
+- **Authentication**: Public repositories require no credentials. For private access or higher rate limits:
+  - **GitHub**: reads `GITHUB_TOKEN` first, falling back to `GH_TOKEN` when unset, empty, or whitespace-only.
+  - **GitLab**: reads `GITLAB_TOKEN` first, falling back to `GL_TOKEN` when unset, empty, or whitespace-only.
+- **Strict origin & TLS**: Tokens are sent as `Authorization: Bearer <token>` exclusively to `https://api.github.com` (for GitHub) or `https://gitlab.com/api/v4` (for GitLab), and never on redirects. Remote TLS validates strictly against bundled Mozilla root certificates; OS stores and proxy CAs are rejected ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## Documentation
 

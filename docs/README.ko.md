@@ -11,7 +11,7 @@
 
 > 이 문서는 [`README.md`](../README.md)의 번역본입니다. 내용이 다르면 `README.md`가 우선합니다.
 
-로컬 디렉터리나 공개 GitHub 저장소를 LLM을 위한 단일 텍스트 다이제스트로 변환하는 빠른 CLI 도구입니다.
+로컬 디렉터리나 GitHub/GitLab 저장소를 LLM을 위한 단일 텍스트 다이제스트로 변환하는 빠른 CLI 도구입니다.
 
 ## 소스
 
@@ -19,6 +19,7 @@
 
 - **로컬 디렉터리**: `./path/to/project`. 상대 경로가 URL처럼 보이면(`cache://repo`) 앞에 `./`를 붙여 로컬 디렉터리를 지정합니다(`./cache://repo`).
 - **GitHub 저장소**: 정규 `https://github.com/{owner}/{repo}` (끝의 `.git` 선택 허용; `user@`, 쿼리, 프래그먼트, 비어 있거나 443이 아닌 포트는 거부).
+- **GitLab 저장소**: 정규 `https://gitlab.com/{namespace}/{repo}` — 중첩 서브그룹 지원 (끝의 `.git` 선택 허용; `/-/` 웹 경로, `user@`, 쿼리, 프래그먼트, 비어 있거나 443이 아닌 포트는 거부).
 
 그 외 프로토콜이나 호스트는 로컬로 먼저 클론해야 합니다:
 
@@ -46,7 +47,7 @@ codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exc
 ### 옵션
 
 - `-o`, `--output <PATH|->`: 출력 대상 (기본값: `digest.txt`; `-`는 stdout으로 스트리밍).
-- `-r`, `--ref <BRANCH|TAG|COMMIT>`: GitHub 리비전 (기본값: 기본 브랜치). 빈 문자열, 공백 전용, `.`, `..`은 거부됩니다.
+- `-r`, `--ref <BRANCH|TAG|COMMIT>`: 원격 GitHub/GitLab 리비전 (기본값: 기본 브랜치). 빈 문자열, 공백 전용, `.`, `..`은 거부됩니다.
 - `-f`, `--format <text|xml>`: 다이제스트 포맷 (기본값: `text`).
 - `-x`, `--exclude <PATTERN>`: 소스 루트 기준 `.gitignore` 형식 패턴과 일치하는 경로를 제외합니다(반복 지정 가능, 지정 순서대로 적용; 유효하지 않은 패턴은 사용법 오류이며 빈 줄과 `#` 주석은 무효 규칙으로 처리; 문법: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: 사용법을 출력하고 `0`으로 종료합니다.
@@ -71,7 +72,7 @@ codefeed -- -my-directory
 - **버퍼링 후 일괄 전달**: 수집과 렌더링이 메모리에서 완료된 뒤에만 출력하며, 실패 시 다이제스트를 생성하지 않습니다.
   - **파일** (`-o <PATH>`): Unix 권한을 보존하는 원자적(atomic) 교체(상위 디렉터리 동기화 실패 시 중단 없이 경고; [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)). stdout에 `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)`를 출력합니다(`<PATH>`는 입력값 그대로).
   - **스트림** (`-o -`): 다이제스트는 stdout, 요약은 stderr로 출력합니다(전송 중 쓰기 실패 시 부분 스트림이 남을 수 있음).
-- **헤더**: 로컬 소스는 `Repository: <디렉터리 이름>`, GitHub 소스는 `Repository: https://github.com/{owner}/{repo}`.
+- **헤더**: 로컬 소스는 `Repository: <디렉터리 이름>`, GitHub 소스는 `Repository: https://github.com/{owner}/{repo}`, GitLab 소스는 `Repository: https://gitlab.com/{namespace}/{repo}`.
 - **포맷**: `text`는 헤더와 경로만 이스케이프하고 UTF-8 파일 본문을 원문 그대로 출력합니다(ANSI 유지). `xml`은 `<repository>`, `<directory_structure>`, `<files>` 구조에 XML 1.0 전체 이스케이프를 적용합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 - **토큰 수**: 휴리스틱 추정치(`floor(ASCII 바이트 / 비율)`([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)) + 비-ASCII 문자당 1토큰; 비어 있지 않은 다이제스트는 최소 1, 빈 다이제스트는 0)이며 엄밀한 토크나이저 카운트가 아닙니다.
 - **종료 코드**: 성공, 도움말, 버전 출력, 또는 broken stdout pipe 시 `0`; 사용법 또는 수집 오류 시 `1`.
@@ -92,10 +93,12 @@ codefeed -- -my-directory
 - **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(무시되지 않은 후보 파일 도달 시), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `ARCHIVE_MAX_HEADER_BYTES`(제외 대상 항목에도 적용), `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
 - **제어 파일 예외**: 안전하지 않거나 읽을 수 없거나 `MAX_FILE_SIZE`를 초과하는 `.gitignore` 파일은 건너뛰지 않고 실행을 중단합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 
-## GitHub 접근 및 신뢰
+## 원격 저장소 접근 및 신뢰
 
-- **인증**: 공개 저장소는 인증이 필요하지 않습니다. 비공개 저장소 접근 또는 속도 제한 상향 시 `GITHUB_TOKEN`을 우선 확인하고, 없거나 빈 값·공백 전용이면 `GH_TOKEN`으로 폴백합니다.
-- **엄격한 출처 및 TLS**: 토큰은 `https://api.github.com`에만 `Authorization: Bearer <token>`으로 전송되며 리다이렉트 대상으로는 전송되지 않습니다. GitHub TLS는 내장된 Mozilla 루트 인증서만 신뢰하며 OS 저장소나 프록시 CA는 거부됩니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
+- **인증**: 공개 저장소는 인증이 필요하지 않습니다. 비공개 저장소 접근 또는 속도 제한 상향 시:
+  - **GitHub**: `GITHUB_TOKEN`을 우선 확인하고, 없거나 빈 값·공백 전용이면 `GH_TOKEN`으로 폴백합니다.
+  - **GitLab**: `GITLAB_TOKEN`을 우선 확인하고, 없거나 빈 값·공백 전용이면 `GL_TOKEN`으로 폴백합니다.
+- **엄격한 출처 및 TLS**: 토큰은 GitHub의 경우 `https://api.github.com`에만, GitLab의 경우 `https://gitlab.com/api/v4`에만 `Authorization: Bearer <token>`으로 전송되며 리다이렉트 대상으로는 전송되지 않습니다. 원격 TLS는 내장된 Mozilla 루트 인증서만 신뢰하며 OS 저장소나 프록시 CA는 거부됩니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## 문서
 

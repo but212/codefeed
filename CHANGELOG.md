@@ -8,6 +8,21 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 
 ---
 
+## [Unreleased]
+
+### Library consumers and CLI users
+
+#### Breaking
+
+- **`GithubApiError` renamed to `RemoteApiError`**: Replaced `GithubApiError` with `RemoteApiError` in `src/lib.rs` and `IngestError::Api(Box<RemoteApiError>)` (`src/shell/io.rs`); `IngestError::Http` and `IngestError::Api` display messages now use provider-neutral prefixes (`remote request failed` / `remote API error`).
+- **`GithubName` replaced by `RepoName`, `Source::Gitlab` variant added**: Unified `GithubName` and the new GitLab repository name into `RepoName` across `Source::Github`, `Source::Gitlab`, and `src/lib.rs`; added `#[non_exhaustive] Source::Gitlab { namespace, repo, reference }` along with `GitlabNamespace` and `Source::gitlab` (`src/core/source.rs`, `src/lib.rs`).
+
+#### Added
+
+- **GitLab (`gitlab.com`) repository support**: Accepts `https://gitlab.com/<namespace>/<repo>` URLs (including nested subgroups and optional `.git` suffix; rejecting `/-/` web paths), authenticates via `GITLAB_TOKEN` / `GL_TOKEN` exclusively to `https://gitlab.com/api/v4` (`I-06`), parses unprefixed `RateLimit-Remaining` / `RateLimit-Reset` headers, and guards against `text/html` login redirects on 2xx responses.
+
+---
+
 ## [0.11.0]
 
 ### Library consumers and CLI users

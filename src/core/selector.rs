@@ -301,12 +301,6 @@ impl Selector {
         }
     }
 
-    /// Creates a `Selector` with default limits.
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::with_limits(Limits::default())
-    }
-
     fn contains_seen(&self, path: &str) -> bool {
         let hash = self.hasher.hash_one(path);
         self.seen_index.get(&hash).is_some_and(|bucket| {
@@ -529,7 +523,7 @@ mod tests {
         ];
 
         for (paths, overflow, expected) in cases {
-            let mut selector = Selector::new();
+            let mut selector = Selector::with_limits(Limits::default());
             for path in &paths {
                 selector = selector.admit_file(normalized_path(path))?.settle(None)?;
             }
@@ -546,14 +540,17 @@ mod tests {
         }
 
         // Unstorable entries do not consume storable MAX_FILE_COUNT slots and have no separate cap.
-        let mut selector = Selector::new();
+        let mut selector = Selector::with_limits(Limits::default());
         for _ in 0..=MAX_FILE_COUNT {
             selector = selector.admit_unstorable();
         }
         for i in 0..MAX_FILE_COUNT {
-            selector = observe(selector, text(&format!("file_{i}.txt")))?;
+            selector = observe(
+                selector,
+                file(&format!("file_{i}.txt"), Some(b"content".to_vec())),
+            )?;
         }
-        let err = observe(selector, text("overflow.txt")).unwrap_err();
+        let err = observe(selector, file("overflow.txt", Some(b"content".to_vec()))).unwrap_err();
         assert!(matches!(err, DomainError::CandidateLimitExceeded(..)));
         Ok(())
     }
@@ -562,15 +559,11 @@ mod tests {
         Candidate::Valid(normalized_path(path), body)
     }
 
-    fn text(path: &str) -> Candidate<Option<Vec<u8>>> {
-        file(path, Some(b"content".to_vec()))
-    }
-
     #[test]
     fn output_overflow_includes_largest_files_diagnostic() -> Result<(), Box<dyn std::error::Error>>
     {
         let chunk = vec![b'x'; MAX_FILE_SIZE_USIZE];
-        let mut selector = Selector::new();
+        let mut selector = Selector::with_limits(Limits::default());
         // Fill the output to one file short of its limit; the next file overflows it.
         for i in 0..MAX_OUTPUT_SIZE_USIZE / MAX_FILE_SIZE_USIZE - 1 {
             selector = observe(
@@ -592,47 +585,45 @@ mod tests {
     #[test]
     fn observe_counts_candidates_by_content_outcome() -> Result<(), Box<dyn std::error::Error>> {
         type ObservationCase = (Candidate<Option<Vec<u8>>>, usize, usize);
-        let valid =
-            |path: &str, body: Option<Vec<u8>>| Candidate::Valid(normalized_path(path), body);
         let mut long_utf8 = vec![b'a'; 4095];
         long_utf8.extend_from_slice("€tail\n".as_bytes());
         let mut long_utf8_nul = vec![b'a'; 4095];
         long_utf8_nul.extend_from_slice("€\0tail\n".as_bytes());
         // (candidate, included, skipped)
         let cases: [ObservationCase; 10] = [
-            (valid("a.txt", Some(b"hello".to_vec())), 1, 0),
-            (valid("bin.bin", Some(vec![0, 1])), 0, 1),
-            (valid("long_utf8.txt", Some(long_utf8)), 1, 0),
-            (valid("long_utf8_nul.bin", Some(long_utf8_nul)), 0, 1),
-            (valid("bad_utf8", Some(vec![0xff])), 0, 1),
+            (file("a.txt", Some(b"hello".to_vec())), 1, 0),
+            (file("bin.bin", Some(vec![0, 1])), 0, 1),
+            (file("long_utf8.txt", Some(long_utf8)), 1, 0),
+            (file("long_utf8_nul.bin", Some(long_utf8_nul)), 0, 1),
+            (file("bad_utf8", Some(vec![0xff])), 0, 1),
             (
-                valid("exact.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE])),
+                file("exact.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE])),
                 1,
                 0,
             ),
             (
-                valid("over.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE + 1])),
+                file("over.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE + 1])),
                 0,
                 1,
             ),
-            (valid("skipped.txt", None), 0, 1),
-            (valid("empty.txt", Some(Vec::new())), 1, 0),
+            (file("skipped.txt", None), 0, 1),
+            (file("empty.txt", Some(Vec::new())), 1, 0),
             (Candidate::Unstorable, 0, 1),
         ];
         for (candidate, included, skipped) in cases {
             let label = format!("{candidate:?}");
-            let selector = observe(Selector::new(), candidate)?;
+            let selector = observe(Selector::with_limits(Limits::default()), candidate)?;
             let collection = selector.finish("test".into(), None)?;
             assert_eq!(collection.files.len(), included, "{label}");
             assert_eq!(collection.skipped, skipped, "{label}");
         }
 
-        let empty = Selector::new().finish("test".into(), None)?;
+        let empty = Selector::with_limits(Limits::default()).finish("test".into(), None)?;
         assert_eq!(empty.files.len(), 0);
         assert_eq!(empty.skipped, 0);
 
         let observations = [
-            text("a.txt"),
+            file("a.txt", Some(b"content".to_vec())),
             file("bin.bin", Some(b"\0".to_vec())),
             file("bad_utf8", Some(b"\xff".to_vec())),
             file("skipped.txt", None),
@@ -641,7 +632,7 @@ mod tests {
         ];
         let selector = observations
             .into_iter()
-            .try_fold(Selector::new(), observe)?;
+            .try_fold(Selector::with_limits(Limits::default()), observe)?;
         let collection = selector.finish("test".into(), None)?;
         assert_eq!(collection.files.len(), 2);
         assert_eq!(collection.skipped, 4);
@@ -659,9 +650,12 @@ mod tests {
             (None, None),
         ];
         for (first, second) in cases {
-            let err = observe(Selector::new(), file("a.txt", first))
-                .and_then(|selector| observe(selector, file("a.txt", second)))
-                .unwrap_err();
+            let err = observe(
+                Selector::with_limits(Limits::default()),
+                file("a.txt", first),
+            )
+            .and_then(|selector| observe(selector, file("a.txt", second)))
+            .unwrap_err();
             assert!(
                 matches!(&err, DomainError::InvalidMetadata(msg) if msg == "duplicate entry path: a.txt")
             );
@@ -672,7 +666,7 @@ mod tests {
             (file("a", None), file("a/b", Some(b"nested".to_vec()))),
             (file("a/b", Some(b"nested".to_vec())), file("a", None)),
         ] {
-            let selector = observe(Selector::new(), first)?;
+            let selector = observe(Selector::with_limits(Limits::default()), first)?;
             let collection = observe(selector, second)?.finish("test".into(), None)?;
             assert_eq!(collection.files.len(), 1);
             assert_eq!(collection.files.iter().next().unwrap().path, "a/b");
@@ -767,7 +761,7 @@ mod tests {
 
     #[test]
     fn file_storage_maintains_continuous_arena_and_zero_copy_views() -> Result<(), DomainError> {
-        let selector = Selector::new()
+        let selector = Selector::with_limits(Limits::default())
             .push_file(&normalized_path("path/to/first.rs"), "pub fn first() {}")?
             .push_file(&normalized_path("second.txt"), "second content\n")?;
         let storage =
@@ -794,7 +788,7 @@ mod tests {
 
         let reconstructed = collected
             .into_iter()
-            .try_fold(Selector::new(), |acc, record| {
+            .try_fold(Selector::with_limits(Limits::default()), |acc, record| {
                 acc.push_file(&normalized_path(record.path), record.content)
             })?;
         let reconstructed = SortedFiles::new(
@@ -818,7 +812,7 @@ mod tests {
             ),
         ];
         for (pushed, expected) in sort_cases {
-            let mut selector = Selector::new();
+            let mut selector = Selector::with_limits(Limits::default());
             for path in pushed {
                 selector = selector.push_file(&normalized_path(path), "content")?;
             }
@@ -852,7 +846,7 @@ mod tests {
     }
 
     fn sorted_from(paths: &[&str]) -> Result<SortedFiles, DomainError> {
-        let mut selector = Selector::new();
+        let mut selector = Selector::with_limits(Limits::default());
         for path in paths {
             selector = selector.push_file(&normalized_path(path), "x")?;
         }
@@ -927,7 +921,7 @@ mod tests {
         let cases = [(fill, true), (fill + 1, false)];
         for (content_len, fits) in cases {
             let content = "x".repeat(content_len);
-            match Selector::new().push_file(&path, &content) {
+            match Selector::with_limits(Limits::default()).push_file(&path, &content) {
                 Ok(selector) => {
                     assert!(fits, "content length {content_len} must be rejected");
                     assert_eq!(

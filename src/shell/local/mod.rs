@@ -256,9 +256,9 @@ mod tests {
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
-    use crate::shell::github::archive;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
+    use crate::shell::remote::archive;
     use crate::shell::testing::{TempDirGuard, gzip_tarball};
 
     /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
@@ -716,7 +716,7 @@ mod tests {
             None,
             &ExcludePatterns::default(),
             Limits::default(),
-            Selector::new(),
+            Selector::with_limits(Limits::default()),
         )?;
         let arrived: Vec<String> = selector
             .finish("test".into(), None)?
@@ -735,7 +735,7 @@ mod tests {
     fn full_selector() -> Selector {
         use crate::core::policy::MAX_FILE_COUNT;
 
-        let mut selector = Selector::new();
+        let mut selector = Selector::with_limits(Limits::default());
         for index in 0..MAX_FILE_COUNT {
             let name = format!("pad_{index}");
             let Ok(Some(Candidate::Valid(path, ()))) = classify_leaf(
@@ -763,7 +763,7 @@ mod tests {
             let selector = if fail_first {
                 full_selector()
             } else {
-                Selector::new()
+                Selector::with_limits(Limits::default())
             };
             collect_with_selector(
                 &root,
@@ -851,7 +851,7 @@ mod tests {
         let slot = dispatch(Err(walk_err), &job_tx);
         assert!(slot.is_err());
 
-        let res = settle(Selector::new(), slot);
+        let res = settle(Selector::with_limits(Limits::default()), slot);
         assert!(res.is_err());
 
         let Ok(Some(Candidate::Valid(valid_path, ()))) = classify_leaf(
@@ -865,13 +865,13 @@ mod tests {
         let candidate = Candidate::Valid(valid_path.clone(), PathBuf::from("test.txt"));
         let slot = dispatch(Ok(candidate), &job_tx);
         assert!(slot.is_err());
-        let res = settle(Selector::new(), slot);
+        let res = settle(Selector::with_limits(Limits::default()), slot);
         assert!(res.is_err());
 
         let (reply_tx, reply_rx) = sync_channel(1);
         drop(reply_tx);
         let res = settle(
-            Selector::new(),
+            Selector::with_limits(Limits::default()),
             Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
         );
         assert!(res.is_err());
@@ -879,7 +879,7 @@ mod tests {
         let (reply_tx, reply_rx) = sync_channel(1);
         reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
         let res = settle(
-            Selector::new(),
+            Selector::with_limits(Limits::default()),
             Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
         )
         .unwrap();
@@ -889,7 +889,11 @@ mod tests {
 
         let (reply_tx, reply_rx) = sync_channel(1);
         reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
-        let res = settle(Selector::new(), Ok(Candidate::Valid(valid_path, reply_rx))).unwrap();
+        let res = settle(
+            Selector::with_limits(Limits::default()),
+            Ok(Candidate::Valid(valid_path, reply_rx)),
+        )
+        .unwrap();
         let result = res.finish("t".into(), None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
@@ -904,7 +908,7 @@ mod tests {
         };
         let unstorable = dispatch(Ok(Candidate::Unstorable), &job_tx);
         assert!(matches!(unstorable, Ok(Candidate::Unstorable)));
-        let res = settle(Selector::new(), unstorable).unwrap();
+        let res = settle(Selector::with_limits(Limits::default()), unstorable).unwrap();
         let result = res.finish("t".into(), None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);

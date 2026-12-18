@@ -474,17 +474,17 @@ mod tests {
             ),
             (
                 &["codefeed", ".", "--exclude=[[:digit:]]", "--ref=main"],
-                "--ref is only valid for GitHub sources",
+                "--ref is only valid for remote sources",
                 None,
             ),
             (
                 &["codefeed", ".", "--ref", "main"],
-                "--ref is only valid for GitHub sources",
+                "--ref is only valid for remote sources",
                 None,
             ),
             (
                 &["codefeed", ".", "--ref", ""],
-                "--ref is only valid for GitHub sources",
+                "--ref is only valid for remote sources",
                 None,
             ),
             (

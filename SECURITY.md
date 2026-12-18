@@ -22,7 +22,7 @@ Only the latest release receives security fixes.
 ### Assumptions
 
 - **Quiescent tree:** Local source files remain unchanged during scanning. Concurrent modifications or symlink swaps are outside the threat model.
-- **Data-only GitHub archives:** Tarballs are processed strictly as untrusted data under local path-classification rules.
+- **Data-only remote archives:** GitHub and GitLab tarballs are processed strictly as untrusted data under local path-classification rules.
 
 ### Non-Goals
 
