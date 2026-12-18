@@ -44,7 +44,7 @@ pub(crate) struct AdmittedDir {
     path: DirPath,
 }
 
-const _: () = assert!(size_of::<AdmittedDir>() == 32);
+const _: () = assert!(size_of::<AdmittedDir>() <= 4 * size_of::<usize>());
 
 /// Directory path representation: unified when valid UTF-8 without `\` within `MAX_PATH_BYTES`,
 /// diverging only on `\`, invalid UTF-8, or path budget overflow.
@@ -52,7 +52,7 @@ const _: () = assert!(size_of::<AdmittedDir>() == 32);
 enum DirPath {
     /// Stores `"a/b/"` (or `""` at root); `match_prefix` is `&s[..s.len().saturating_sub(1)]`.
     Unified(String),
-    /// Diverged `(match_prefix, output)` pair, boxed so `AdmittedDir` stays 32B.
+    /// Diverged `(match_prefix, output)` pair, boxed so `AdmittedDir` stays within 4 words.
     Diverged(Box<(String, Option<String>)>),
 }
 
@@ -79,6 +79,7 @@ impl AdmittedDir {
     }
 
     /// Number of admitted ancestor directories beneath the root.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn depth(&self) -> usize {
         self.depth
@@ -175,7 +176,7 @@ pub(crate) fn classify_leaf(
     if is_ignored_filename(name) {
         return Ok(None);
     }
-    if parent.depth() > max_path_depth {
+    if parent.depth > max_path_depth {
         return Err(DomainError::invalid_metadata(
             "path exceeds maximum directory depth",
         ));
@@ -193,6 +194,31 @@ pub(crate) fn classify_leaf(
     Ok(Some(Candidate::Unstorable))
 }
 
+/// Classifies normalized relative path segments into [`Option<Candidate>`].
+///
+/// # Errors
+///
+/// Returns [`DomainError::InvalidMetadata`] when a non-ignored leaf lies beneath more than
+/// `max_path_depth` ancestor directories.
+pub(crate) fn classify_segments<'a>(
+    segments: impl Iterator<Item = &'a [u8]>,
+    exclude: &ExcludePatterns,
+    max_path_depth: usize,
+) -> Result<Option<Candidate>, DomainError> {
+    let mut it = segments.peekable();
+    let mut dir = AdmittedDir::root();
+    while let Some(seg) = it.next() {
+        if it.peek().is_none() {
+            return classify_leaf(&dir, seg, exclude, max_path_depth);
+        }
+        match admit_dir(dir, seg, exclude) {
+            Some(admitted) => dir = admitted,
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,21 +229,10 @@ mod tests {
         rel: &[u8],
         exclude: &ExcludePatterns,
     ) -> Result<Option<Candidate>, DomainError> {
-        let mut it = rel
+        let segments = rel
             .split(|&b| b == b'/')
-            .filter(|seg| !seg.is_empty() && *seg != b".")
-            .peekable();
-        let mut dir = AdmittedDir::root();
-        while let Some(seg) = it.next() {
-            if it.peek().is_none() {
-                return classify_leaf(&dir, seg, exclude, MAX_PATH_DEPTH);
-            }
-            match admit_dir(dir, seg, exclude) {
-                Some(admitted) => dir = admitted,
-                None => return Ok(None),
-            }
-        }
-        Ok(None)
+            .filter(|seg| !seg.is_empty() && *seg != b".");
+        classify_segments(segments, exclude, MAX_PATH_DEPTH)
     }
 
     #[test]

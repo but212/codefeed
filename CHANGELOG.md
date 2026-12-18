@@ -15,11 +15,13 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 #### Breaking
 
 - **`GithubApiError` renamed to `RemoteApiError`**: Replaced `GithubApiError` with `RemoteApiError` in `src/lib.rs` and `IngestError::Api(Box<RemoteApiError>)` (`src/shell/io.rs`); `IngestError::Http` and `IngestError::Api` display messages now use provider-neutral prefixes (`remote request failed` / `remote API error`).
+- **`GithubOwner` replaced by `RepoOwner`**: Unified `GithubOwner` and the unreleased `CodebergOwner` into `RepoOwner` across `Source::Github`, `Source::Codeberg`, and `src/lib.rs` (`src/core/source.rs`, `src/lib.rs`).
 - **`GithubName` replaced by `RepoName`, `Source::Gitlab` variant added**: Unified `GithubName` and the new GitLab repository name into `RepoName` across `Source::Github`, `Source::Gitlab`, and `src/lib.rs`; added `#[non_exhaustive] Source::Gitlab { namespace, repo, reference }` along with `GitlabNamespace` and `Source::gitlab` (`src/core/source.rs`, `src/lib.rs`).
 - **`RunConfig::subpath` field added**: Added `pub subpath: Option<Subpath>` to `RunConfig` (`src/core/config.rs`, initialized to `None` by `RunConfig::new`).
 
 #### Added
 
+- **Codeberg (`codeberg.org`) repository support**: Accepts `https://codeberg.org/<owner>/<repo>` URLs (with optional `.git` suffix), adds `Source::Codeberg` / `Source::codeberg` (`src/core/source.rs`, `src/lib.rs`), authenticates via `CODEBERG_TOKEN` exclusively to `https://codeberg.org/api/v1` (`I-06`), resolves omitted `--ref` via `GET /api/v1/repos/{owner}/{repo}` `default_branch` (`parse_default_branch` within `REMOTE_METADATA_BODY_BYTES`), and reuses `shell::remote::archive` for `/api/v1/repos/{owner}/{repo}/archive/{ref}.tar.gz`.
 - **GitLab (`gitlab.com`) repository support**: Accepts `https://gitlab.com/<namespace>/<repo>` URLs (including nested subgroups and optional `.git` suffix; rejecting `/-/` web paths), authenticates via `GITLAB_TOKEN` / `GL_TOKEN` exclusively to `https://gitlab.com/api/v4` (`I-06`), parses unprefixed `RateLimit-Remaining` / `RateLimit-Reset` headers, and guards against `text/html` login redirects on 2xx responses.
 - **Structural root scoping (`-p` / `--path`)**: Added `Subpath` (`I-07`, `src/core/source.rs`, `src/lib.rs`) and `-p`/`--path <SUBPATH>` CLI option (`src/core/cli.rs`) for both local and remote sources, inheriting ancestor `.gitignore` rules locally, filtering/re-rooting remote tarballs (with `path=` query optimization on GitLab), failing fast if the subpath is missing or not a directory, and emitting `Subpath: <path>` (Text) / `subpath="<path>"` (XML) headers (`src/core/render.rs`).
 

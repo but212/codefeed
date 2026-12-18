@@ -1,183 +1,14 @@
-//! Remote HTTP API protocol: URL/token helpers, retry policy, and API error types.
+//! Pure HTTP retry, rate-limit state machine, and API error formatting.
 
 use std::fmt::{Display, Formatter, Result, Write as _};
 use std::num::IntErrorKind;
 use std::time::{Duration, UNIX_EPOCH};
 
 use httpdate::parse_http_date;
-use zeroize::Zeroizing;
 
 use crate::core::error::sanitize_single_line;
 use crate::core::policy::{MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS};
-use crate::core::source::{GithubOwner, GitlabNamespace, RepoName, Subpath};
-
-/// Environment variables holding the GitHub token, in lookup order. The first non-empty value wins.
-pub(crate) const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-/// Environment variables holding the GitLab token, in lookup order. The first non-empty value wins.
-pub(crate) const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
-
-const GITHUB_API_BASE_URL: &str = "https://api.github.com";
-const GITHUB_API_VERSION: &str = "2022-11-28";
-const GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-
-/// Remote hosting provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemoteProvider {
-    Github,
-    Gitlab,
-}
-
-impl RemoteProvider {
-    /// Display name used in warnings and diagnostics.
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Github => "GitHub",
-            Self::Gitlab => "GitLab",
-        }
-    }
-
-    /// Environment variable names searched for a token, in priority order.
-    #[must_use]
-    pub(crate) const fn token_env_vars(self) -> [&'static str; 2] {
-        match self {
-            Self::Github => GITHUB_TOKEN_ENV_VARS,
-            Self::Gitlab => GITLAB_TOKEN_ENV_VARS,
-        }
-    }
-
-    /// Default API base URL for this provider.
-    #[must_use]
-    pub(crate) const fn api_base_url(self) -> &'static str {
-        match self {
-            Self::Github => GITHUB_API_BASE_URL,
-            Self::Gitlab => GITLAB_API_BASE_URL,
-        }
-    }
-
-    /// Provider-specific HTTP headers sent to the trusted API origin.
-    #[must_use]
-    pub(crate) const fn api_headers(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Github => &[("X-Github-Api-Version", GITHUB_API_VERSION)],
-            Self::Gitlab => &[],
-        }
-    }
-}
-
-/// Borrowed target repository coordinates for URL construction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemoteTarget<'a> {
-    Github {
-        owner: &'a GithubOwner,
-        repo: &'a RepoName,
-    },
-    Gitlab {
-        namespace: &'a GitlabNamespace,
-        repo: &'a RepoName,
-    },
-}
-
-impl RemoteTarget<'_> {
-    #[must_use]
-    pub(crate) const fn provider(self) -> RemoteProvider {
-        match self {
-            Self::Github { .. } => RemoteProvider::Github,
-            Self::Gitlab { .. } => RemoteProvider::Gitlab,
-        }
-    }
-}
-
-/// Returns `true` when a `Content-Type` header value has media type `text/html`.
-#[must_use]
-pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
-    content_type.is_some_and(|ct| {
-        let media_type = ct.split(';').next().unwrap_or(ct).trim();
-        media_type.eq_ignore_ascii_case("text/html")
-    })
-}
-
-/// Returns `true` when `url` targets the trusted API origin for `provider`.
-#[must_use]
-pub(crate) fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
-    let base = provider.api_base_url();
-    url.strip_prefix(base)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// Normalizes a raw token string into a `Bearer <token>` header value, returning `None` if blank.
-#[must_use]
-pub(crate) fn format_bearer_token(raw: &str) -> Option<Zeroizing<String>> {
-    let trimmed = raw.trim_ascii();
-    (!trimmed.is_empty()).then(|| Zeroizing::new(format!("Bearer {trimmed}")))
-}
-
-/// Canonical public web URL for a repository, used as the digest label for remote sources.
-#[must_use]
-pub(crate) fn repository_url(target: RemoteTarget<'_>) -> String {
-    match target {
-        RemoteTarget::Github { owner, repo } => format!("https://github.com/{owner}/{repo}"),
-        RemoteTarget::Gitlab { namespace, repo } => {
-            format!("https://gitlab.com/{namespace}/{repo}")
-        }
-    }
-}
-
-fn push_percent_encoded(url: &mut String, segment: &str) {
-    for b in segment.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            url.push(b as char);
-        } else {
-            let _ = write!(url, "%{b:02X}");
-        }
-    }
-}
-
-/// Constructs the tarball download URL under `base` for the given repository, optional Git reference, and optional subpath.
-#[must_use]
-pub(crate) fn tarball_url(
-    base: &str,
-    target: RemoteTarget<'_>,
-    reference: Option<&str>,
-    subpath: Option<&Subpath>,
-) -> String {
-    match target {
-        RemoteTarget::Github { owner, repo } => {
-            let mut url = format!("{base}/repos/");
-            push_percent_encoded(&mut url, owner);
-            url.push('/');
-            push_percent_encoded(&mut url, repo);
-            url.push_str("/tarball");
-
-            if let Some(reference) = reference {
-                url.push('/');
-                push_percent_encoded(&mut url, reference);
-            }
-            url
-        }
-        RemoteTarget::Gitlab { namespace, repo } => {
-            let mut url = format!("{base}/projects/");
-            push_percent_encoded(&mut url, namespace);
-            url.push_str("%2F");
-            push_percent_encoded(&mut url, repo);
-            url.push_str("/repository/archive.tar.gz");
-
-            let mut sep = '?';
-            if let Some(reference) = reference {
-                url.push(sep);
-                url.push_str("sha=");
-                push_percent_encoded(&mut url, reference);
-                sep = '&';
-            }
-            if let Some(subpath) = subpath {
-                url.push(sep);
-                url.push_str("path=");
-                push_percent_encoded(&mut url, subpath);
-            }
-            url
-        }
-    }
-}
+use crate::core::remote::RemoteProvider;
 
 /// Non-success remote API response. `Display` renders the message without the error-kind prefix.
 ///
@@ -424,204 +255,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_classification_identifies_api_origins_correctly() {
-        let github_cases = [
-            ("https://api.github.com/repos/owner/repo", true),
-            ("https://api.github.com", true),
-            (
-                "https://raw.githubusercontent.com/owner/repo/main/lib.rs",
-                false,
-            ),
-            ("https://raw.githubusercontent.com", false),
-            ("https://api.github.com.evil.example/x", false),
-            ("https://api.github.com@evil.example/x", false),
-            ("http://127.0.0.1:8080/repos/owner/repo", false),
-            ("https://codeload.github.com/foo/bar", false),
-            (
-                "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz",
-                false,
-            ),
-        ];
-        for (url, expected) in github_cases {
-            assert_eq!(
-                is_api_url(RemoteProvider::Github, url),
-                expected,
-                "unexpected GitHub API origin classification for: {url}"
-            );
-        }
-
-        let gitlab_cases = [
-            (
-                "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz",
-                true,
-            ),
-            ("https://gitlab.com/api/v4", true),
-            ("https://gitlab.com/api/v4.evil.example/x", false),
-            ("https://gitlab.com/users/sign_in", false),
-            ("https://api.github.com/repos/owner/repo", false),
-        ];
-        for (url, expected) in gitlab_cases {
-            assert_eq!(
-                is_api_url(RemoteProvider::Gitlab, url),
-                expected,
-                "unexpected GitLab API origin classification for: {url}"
-            );
-        }
-    }
-
-    #[test]
-    fn builds_repository_and_tarball_urls() {
-        fn gh<'a>(o: &'a GithubOwner, r: &'a RepoName) -> RemoteTarget<'a> {
-            RemoteTarget::Github { owner: o, repo: r }
-        }
-        fn gl<'a>(ns: &'a GitlabNamespace, r: &'a RepoName) -> RemoteTarget<'a> {
-            RemoteTarget::Gitlab {
-                namespace: ns,
-                repo: r,
-            }
-        }
-        let owner = |s: &str| GithubOwner::new(s).unwrap();
-        let name = |s: &str| RepoName::new(s).unwrap();
-        let gl_ns = |s: &str| GitlabNamespace::new(s).unwrap();
-
-        assert_eq!(
-            repository_url(gh(&owner("but212"), &name("codefeed"))),
-            "https://github.com/but212/codefeed"
-        );
-        assert_eq!(
-            repository_url(gl(&gl_ns("group/sub"), &name("repo"))),
-            "https://gitlab.com/group/sub/repo"
-        );
-        assert_eq!(
-            tarball_url(
-                GITHUB_API_BASE_URL,
-                gh(&owner("rust-lang"), &name("cargo")),
-                None,
-                None,
-            ),
-            "https://api.github.com/repos/rust-lang/cargo/tarball"
-        );
-        assert_eq!(
-            tarball_url(
-                GITHUB_API_BASE_URL,
-                gh(&owner("rust-lang"), &name("cargo")),
-                Some("main"),
-                None,
-            ),
-            "https://api.github.com/repos/rust-lang/cargo/tarball/main"
-        );
-        assert_eq!(
-            tarball_url(
-                GITHUB_API_BASE_URL,
-                gh(&owner("owner"), &name("repo")),
-                Some("feature/test"),
-                None,
-            ),
-            "https://api.github.com/repos/owner/repo/tarball/feature%2Ftest"
-        );
-        assert_eq!(
-            tarball_url(
-                "http://127.0.0.1:8080",
-                gh(&owner("owner"), &name("repo")),
-                Some("main"),
-                None,
-            ),
-            "http://127.0.0.1:8080/repos/owner/repo/tarball/main"
-        );
-        assert_eq!(
-            tarball_url(
-                GITLAB_API_BASE_URL,
-                gl(&gl_ns("group/sub"), &name("repo")),
-                None,
-                None,
-            ),
-            "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz"
-        );
-        assert_eq!(
-            tarball_url(
-                GITLAB_API_BASE_URL,
-                gl(&gl_ns("group/sub"), &name("repo")),
-                Some("feature/1"),
-                None,
-            ),
-            "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=feature%2F1"
-        );
-        assert_eq!(
-            tarball_url(
-                GITLAB_API_BASE_URL,
-                gl(&gl_ns("group/sub"), &name("repo")),
-                None,
-                Some(&Subpath::new("crates/core").unwrap()),
-            ),
-            "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?path=crates%2Fcore"
-        );
-        assert_eq!(
-            tarball_url(
-                GITLAB_API_BASE_URL,
-                gl(&gl_ns("group/sub"), &name("repo")),
-                Some("main"),
-                Some(&Subpath::new("crates/core").unwrap()),
-            ),
-            "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=main&path=crates%2Fcore"
-        );
-    }
-
-    #[test]
-    fn encodes_tarball_url_components() {
-        const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
-        fn gh<'a>(o: &'a GithubOwner, r: &'a RepoName) -> RemoteTarget<'a> {
-            RemoteTarget::Github { owner: o, repo: r }
-        }
-        let owner = |s: &str| GithubOwner::new(s).unwrap();
-        let name = |s: &str| RepoName::new(s).unwrap();
-
-        let o = owner("o");
-        let r = name("r");
-        for byte in 0..128u8 {
-            let c = char::from(byte);
-            let expected = if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
-                c.to_string()
-            } else {
-                format!("%{byte:02X}")
-            };
-            assert_eq!(
-                tarball_url(GITHUB_API_BASE_URL, gh(&o, &r), Some(&c.to_string()), None),
-                format!("{PREFIX}{expected}"),
-                "{c:?}"
-            );
-        }
-        assert_eq!(
-            tarball_url(GITHUB_API_BASE_URL, gh(&o, &r), Some("\u{e9}"), None),
-            format!("{PREFIX}%C3%A9")
-        );
-        assert_eq!(
-            tarball_url(
-                GITHUB_API_BASE_URL,
-                gh(&owner("caf\u{e9}"), &name("repo")),
-                None,
-                None,
-            ),
-            "https://api.github.com/repos/caf%C3%A9/repo/tarball"
-        );
-        let encoded_repo = concat!("r{", "c}");
-        assert_eq!(
-            tarball_url(
-                GITHUB_API_BASE_URL,
-                gh(&owner("a<b>"), &name(encoded_repo)),
-                Some("v1"),
-                None,
-            ),
-            "https://api.github.com/repos/a%3Cb%3E/r%7Bc%7D/tarball/v1"
-        );
-    }
-
-    #[test]
     fn api_error_message_keeps_literal_contract_text() {
         const TOKEN_HINT: &str =
             "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
-        // Literal anchors for the oracle in `api_error_message_is_exact_for_every_http_status_code_and_auth`.
-        assert_eq!(GITHUB_TOKEN_ENV_VARS, ["GITHUB_TOKEN", "GH_TOKEN"]);
-        assert_eq!(GITLAB_TOKEN_ENV_VARS, ["GITLAB_TOKEN", "GL_TOKEN"]);
+        assert_eq!(
+            RemoteProvider::Github.token_env_vars(),
+            ["GITHUB_TOKEN", "GH_TOKEN"]
+        );
+        assert_eq!(
+            RemoteProvider::Gitlab.token_env_vars(),
+            ["GITLAB_TOKEN", "GL_TOKEN"]
+        );
         let err = api_error(
             RemoteProvider::Github,
             429,
@@ -680,7 +324,6 @@ mod tests {
 
     #[test]
     fn api_error_message_is_exact_for_every_http_status_code_and_auth() {
-        // Exact message the contract requires. Only an anonymous 403 or 429 carries the token hint.
         let expected_message =
             |provider: RemoteProvider, status: u16, auth: Auth, detail: &str, retry: &str| {
                 let token_hint = match provider {
@@ -690,6 +333,9 @@ mod tests {
                     RemoteProvider::Gitlab => {
                         "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
                     }
+                    RemoteProvider::Codeberg => {
+                        "(set CODEBERG_TOKEN to authenticate or increase rate limits)"
+                    }
                 };
                 if auth == Auth::Anonymous && matches!(status, 403 | 429) {
                     format!("HTTP {status}: {detail}{retry} {token_hint}")
@@ -697,7 +343,11 @@ mod tests {
                     format!("HTTP {status}: {detail}{retry}")
                 }
             };
-        for provider in [RemoteProvider::Github, RemoteProvider::Gitlab] {
+        for provider in [
+            RemoteProvider::Github,
+            RemoteProvider::Gitlab,
+            RemoteProvider::Codeberg,
+        ] {
             for auth in [Auth::Anonymous, Auth::Token] {
                 for status in 100..=599_u16 {
                     let err = api_error(provider, status, b"x", None, auth);
@@ -762,7 +412,6 @@ mod tests {
 
     #[test]
     fn classifies_retryable_status_codes() {
-        // Retryable: 429, every 5xx, and 403 only when it signals a rate limit.
         for code in 100..=599_u16 {
             for is_rate_limit in [false, true] {
                 let expected =
@@ -774,7 +423,6 @@ mod tests {
                 );
             }
         }
-        // Literal anchors for the boundaries of the model above.
         assert!(is_retryable_http_status(403, true));
         assert!(!is_retryable_http_status(403, false));
         assert!(is_retryable_http_status(599, false));
@@ -800,7 +448,6 @@ mod tests {
     fn rate_limit_headers_parse_resolves_quota_and_retry_state() {
         const DATE: u64 = 784_111_777;
         const NOW: u64 = 1_000_000;
-        // (retry-after, x-ratelimit-remaining, x-ratelimit-reset, now, expected)
         type Row<'a> = (
             Option<&'a [u8]>,
             Option<&'a [u8]>,
@@ -827,7 +474,6 @@ mod tests {
                 );
             }
         }
-        // Pre-epoch or malformed values fall back to quota-reset, or remain Limited with no delay.
         for value in [
             &b"soon"[..],
             &b"+5"[..],
@@ -869,7 +515,6 @@ mod tests {
             ),
             (Some(b"0"), Some(b"0"), Some(b"1002400"), NOW, limited(0)),
             (None, Some(b"0"), Some(b"1002400"), NOW, limited(2400)),
-            // A reset at or before `now` is already due: no wait.
             (None, Some(b"0"), Some(b"1000000"), NOW, limited(0)),
             (Some(b"2"), Some(b"0"), Some(b"1002400"), NOW, limited(2)),
             (Some(b"2"), Some(b"59"), Some(b"1002400"), NOW, limited(2)),
@@ -882,7 +527,6 @@ mod tests {
             ),
             (None, Some(b"0"), Some(b"999"), NOW, limited(0)),
             (None, Some(b"0"), Some(b"1002400"), u64::MAX, limited(0)),
-            // An invalid hint falls back to backoff.
             (Some(b"soon"), None, None, NOW, limited_unknown),
             (Some(b"1"), None, None, 0, limited(1)),
             (Some(b"soon"), Some(b"59"), None, 0, limited_unknown),
@@ -951,7 +595,6 @@ mod tests {
         };
         let max_secs = RETRY_MAX_DELAY_MS / 1000;
         let cases = [
-            // (attempt, outcome, expected)
             (
                 0,
                 RequestOutcome::HttpStatus {
@@ -1042,34 +685,6 @@ mod tests {
         for (attempt, outcome, expected) in cases {
             let got = next_retry_delay(attempt, &outcome);
             assert_eq!(got, expected, "attempt={attempt} outcome={outcome:?}");
-        }
-    }
-
-    mod properties {
-        use super::*;
-        use proptest::prelude::*;
-
-        fn raw_token() -> impl Strategy<Value = String> {
-            let ws = "[ \t\r\n\x0c]{0,4}";
-            prop_oneof![
-                1 => Just(String::new()),
-                2 => ws,
-                3 => (ws, "[!-~\\u{00A0}]{1,16}", ws)
-                    .prop_map(|(lead, body, trail)| format!("{lead}{body}{trail}")),
-                2 => any::<String>(),
-            ]
-        }
-
-        proptest! {
-            #![proptest_config(crate::core::proptest_config())]
-
-            #[test]
-            fn format_bearer_token_trims_ascii_and_rejects_blank(raw in raw_token()) {
-                let trimmed = raw.trim_ascii();
-                let expected = (!trimmed.is_empty())
-                    .then(|| Zeroizing::new(format!("Bearer {trimmed}")));
-                prop_assert_eq!(format_bearer_token(&raw), expected);
-            }
         }
     }
 }

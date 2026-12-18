@@ -1,12 +1,9 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
-use std::fmt::Display;
-use std::io::{self, Write as _};
-
 use crate::core::config::{IngestReport, RunConfig};
-use crate::core::remote::RemoteTarget;
+use crate::core::remote::RemoteProvider;
 use crate::core::render::render_collection;
-use crate::core::source::Source;
+use crate::core::source::{RepoName, Source};
 use crate::shell::error::IngestError;
 
 pub(crate) mod cli;
@@ -14,13 +11,9 @@ pub(crate) mod error;
 mod local;
 mod output;
 mod remote;
+mod stdio;
 #[cfg(test)]
 mod testing;
-
-/// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
-pub(super) fn write_stderr_line(line: impl Display) {
-    let _ = writeln!(io::stderr().lock(), "{line}");
-}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -42,17 +35,18 @@ fn ingest_from(
     let resolved_output = output::resolve_output_target(&config.output)?;
 
     let subpath = config.subpath.as_ref();
-    let collect_remote = |target: RemoteTarget<'_>, reference: Option<&str>| {
-        let base = remote_api_base.unwrap_or_else(|| target.provider().api_base_url());
-        remote::collect(
-            base,
-            target,
-            reference,
-            subpath,
-            &config.exclude,
-            config.limits,
-        )
-    };
+    let collect_remote =
+        |provider: RemoteProvider, owner: &str, repo: &RepoName, reference: Option<&str>| {
+            let base = remote_api_base.unwrap_or_else(|| provider.api_base_url());
+            remote::collect(
+                base,
+                (provider, owner, repo),
+                reference,
+                subpath,
+                &config.exclude,
+                config.limits,
+            )
+        };
     let collection = match &config.source {
         Source::Local(path) => local::collect(
             path,
@@ -65,15 +59,22 @@ fn ingest_from(
             owner,
             repo,
             reference,
-        } => collect_remote(RemoteTarget::Github { owner, repo }, reference.as_deref())?,
+        } => collect_remote(RemoteProvider::Github, owner, repo, reference.as_deref())?,
         Source::Gitlab {
             namespace,
             repo,
             reference,
         } => collect_remote(
-            RemoteTarget::Gitlab { namespace, repo },
+            RemoteProvider::Gitlab,
+            namespace,
+            repo,
             reference.as_deref(),
         )?,
+        Source::Codeberg {
+            owner,
+            repo,
+            reference,
+        } => collect_remote(RemoteProvider::Codeberg, owner, repo, reference.as_deref())?,
     };
 
     let included_files = collection.files.len();

@@ -5,7 +5,7 @@ use std::str;
 use memchr::memchr;
 
 use crate::core::error::DomainError;
-use crate::core::path::{AdmittedDir, Candidate, NormalizedPath, admit_dir, classify_leaf};
+use crate::core::path::{Candidate, classify_segments};
 use crate::core::policy::ExcludePatterns;
 use crate::core::source::Subpath;
 
@@ -28,10 +28,8 @@ pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
 /// Outcome of normalizing and classifying one regular tar file entry path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TarEntry {
-    /// Entry is a valid normalized file path (inside `subpath` when present).
-    Valid(NormalizedPath),
-    /// Entry path is non-UTF-8 or exceeds `MAX_PATH_BYTES`.
-    Unstorable,
+    /// Entry is a valid or unstorable candidate file (inside `subpath` when present).
+    Candidate(Candidate),
     /// Entry is an ignored/excluded file beneath `subpath`, proving the directory exists.
     SubpathPresent,
     /// Entry is ignored, outside `subpath`, or the archive/subpath root itself.
@@ -138,9 +136,8 @@ pub(crate) fn normalize_tar_entry_path(
         None => (reduced.as_slice(), TarEntry::Outside),
     };
     Ok(
-        match classify_tar_segments(segments.iter().copied(), exclude, max_path_depth)? {
-            Some(Candidate::Valid(path, ())) => TarEntry::Valid(path),
-            Some(Candidate::Unstorable) => TarEntry::Unstorable,
+        match classify_segments(segments.iter().copied(), exclude, max_path_depth)? {
+            Some(candidate) => TarEntry::Candidate(candidate),
             None => on_ignored,
         },
     )
@@ -168,30 +165,6 @@ pub(crate) fn probe_tar_subpath_entry(
         return Err(DomainError::invalid_source("subpath is not a directory"));
     }
     Ok(false)
-}
-
-/// Classifies normalized tar segments into [`Option<Candidate>`].
-///
-/// Check order per segment: structural (`I-03`), exclusion rules, then sensitive name (`T1`) and
-/// depth (`max_path_depth`) when a non-ignored leaf candidate is reached.
-fn classify_tar_segments<'a>(
-    segments: impl Iterator<Item = &'a [u8]>,
-    exclude: &ExcludePatterns,
-    max_path_depth: usize,
-) -> Result<Option<Candidate>, DomainError> {
-    let mut it = segments.peekable();
-
-    let mut dir = AdmittedDir::root();
-    while let Some(seg) = it.next() {
-        if it.peek().is_none() {
-            return classify_leaf(&dir, seg, exclude, max_path_depth);
-        }
-        match admit_dir(dir, seg, exclude) {
-            Some(admitted) => dir = admitted,
-            None => return Ok(None),
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -247,19 +220,14 @@ mod tests {
 
     #[test]
     fn normalizes_archive_entry_path_correctly() {
+        let valid = |p: &str| TarEntry::Candidate(Candidate::Valid(normalized_path(p), ()));
         let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
         let exclude_cases: [(&[u8], TarEntry); 4] = [
             (b"repo-root/build/x.txt", TarEntry::Outside),
             (b"repo-root/src/main.rs", TarEntry::Outside),
-            (
-                b"repo-root/lib/src/x.rs",
-                TarEntry::Valid(normalized_path("lib/src/x.rs")),
-            ),
+            (b"repo-root/lib/src/x.rs", valid("lib/src/x.rs")),
             // The root directory itself is never matched, so the `repo-root` pattern keeps nothing out.
-            (
-                b"repo-root/lib/main.rs",
-                TarEntry::Valid(normalized_path("lib/main.rs")),
-            ),
+            (b"repo-root/lib/main.rs", valid("lib/main.rs")),
         ];
         let norm = |raw: &[u8], ex: &ExcludePatterns| {
             normalize_tar_entry_path(raw, None, ex, MAX_PATH_DEPTH)
@@ -271,38 +239,17 @@ mod tests {
         // (raw entry path, expected status). Covers root stripping, slash and `.` collapsing,
         // trailing separators, dots inside names, policy exclusion, and non-UTF-8 prefixes.
         let ok_cases: [(&[u8], TarEntry); 19] = [
-            (
-                b"but212-codefeed-c1863c8/src/main.rs",
-                TarEntry::Valid(normalized_path("src/main.rs")),
-            ),
-            (
-                b"repo-root//src/main.rs",
-                TarEntry::Valid(normalized_path("src/main.rs")),
-            ),
+            (b"but212-codefeed-c1863c8/src/main.rs", valid("src/main.rs")),
+            (b"repo-root//src/main.rs", valid("src/main.rs")),
             (
                 b"repo-root///deep//nested/./file.txt",
-                TarEntry::Valid(normalized_path("deep/nested/file.txt")),
+                valid("deep/nested/file.txt"),
             ),
-            (
-                b"repo-root/././a.rs",
-                TarEntry::Valid(normalized_path("a.rs")),
-            ),
-            (
-                b"repo-root/src/a.rs/",
-                TarEntry::Valid(normalized_path("src/a.rs")),
-            ),
-            (
-                b"repo-root/src/a.rs///",
-                TarEntry::Valid(normalized_path("src/a.rs")),
-            ),
-            (
-                b"repo-root/a..b.txt",
-                TarEntry::Valid(normalized_path("a..b.txt")),
-            ),
-            (
-                b"repo-root/dir../x",
-                TarEntry::Valid(normalized_path("dir../x")),
-            ),
+            (b"repo-root/././a.rs", valid("a.rs")),
+            (b"repo-root/src/a.rs/", valid("src/a.rs")),
+            (b"repo-root/src/a.rs///", valid("src/a.rs")),
+            (b"repo-root/a..b.txt", valid("a..b.txt")),
+            (b"repo-root/dir../x", valid("dir../x")),
             (b"but212-codefeed-c1863c8/", TarEntry::Outside),
             (b"but212-codefeed-c1863c8///", TarEntry::Outside),
             (b"but212-codefeed-c1863c8", TarEntry::Outside),
@@ -312,16 +259,13 @@ mod tests {
             // Classification itself is pinned by `path::classification_corpus_is_stable`; one
             // ignored and one unstorable row show that the archive delegates to it.
             (b"repo-root/Cargo.lock", TarEntry::Outside),
-            (b"repo-root/\xff\xfe", TarEntry::Unstorable),
+            (
+                b"repo-root/\xff\xfe",
+                TarEntry::Candidate(Candidate::Unstorable),
+            ),
             // Free-group `..` cancellation within archive root
-            (
-                b"repo-root/src/../main.rs",
-                TarEntry::Valid(normalized_path("main.rs")),
-            ),
-            (
-                b"repo-root/.hidden/../etc/passwd",
-                TarEntry::Valid(normalized_path("etc/passwd")),
-            ),
+            (b"repo-root/src/../main.rs", valid("main.rs")),
+            (b"repo-root/.hidden/../etc/passwd", valid("etc/passwd")),
             (b"repo-root/src/..", TarEntry::Outside),
         ];
         let default_exclude = ExcludePatterns::default();
@@ -332,7 +276,7 @@ mod tests {
         // Rejected: root escape (`..`, `.` root) and embedded NUL
         assert_eq!(
             norm(b"./repo-root/src/main.rs", &default_exclude).unwrap(),
-            TarEntry::Valid(normalized_path("src/main.rs"))
+            valid("src/main.rs")
         );
         assert_eq!(norm(b"./", &default_exclude).unwrap(), TarEntry::Outside);
         assert_eq!(norm(b"./.", &default_exclude).unwrap(), TarEntry::Outside);
@@ -381,7 +325,7 @@ mod tests {
                 MAX_PATH_DEPTH
             )
             .unwrap(),
-            TarEntry::Valid(normalized_path("src/lib.rs"))
+            TarEntry::Candidate(Candidate::Valid(normalized_path("src/lib.rs"), ()))
         );
         assert_eq!(
             normalize_tar_entry_path(

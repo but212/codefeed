@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
 use crate::core::config::OutputTarget;
 use crate::shell::ingest;
-use crate::shell::write_stderr_line;
+use crate::shell::stdio::write_stderr_line;
 
 /// Writes one line to stdout. A closed stdout is not an error, so the failure is dropped.
 fn write_stdout_line(line: impl Display) {

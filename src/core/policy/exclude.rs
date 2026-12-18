@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::str;
+use std::sync::OnceLock;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -19,10 +20,10 @@ pub struct ExcludePatterns {
 
 impl Default for ExcludePatterns {
     fn default() -> Self {
-        compile_patterns(Vec::new()).unwrap_or_else(|_| Self {
+        Self {
             patterns: Vec::new(),
-            rules: Gitignore::empty(),
-        })
+            rules: default_rules().clone(),
+        }
     }
 }
 
@@ -278,21 +279,34 @@ const NOISE: &[&str] = &[
     "Gemfile.lock",
 ];
 
-fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
+fn default_rules() -> &'static Gitignore {
+    static DEFAULT_RULES: OnceLock<Gitignore> = OnceLock::new();
+    DEFAULT_RULES
+        .get_or_init(|| compile_gitignore_with_defaults(&[]).unwrap_or_else(|_| Gitignore::empty()))
+}
+
+fn compile_gitignore_with_defaults(patterns: &[String]) -> Result<Gitignore, DomainError> {
     let mut builder = GitignoreBuilder::new("");
     for default_rule in std::iter::once(".*").chain(NOISE.iter().copied()) {
         builder
             .add_line(None, default_rule)
             .map_err(|err| invalid_pattern(default_rule, err))?;
     }
-    for pattern in &patterns {
+    for pattern in patterns {
         builder
             .add_line(None, pattern)
             .map_err(|err| invalid_pattern(pattern, err))?;
     }
-    let rules = builder
+    builder
         .build()
-        .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))?;
+        .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))
+}
+
+fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
+    if patterns.is_empty() {
+        return Ok(ExcludePatterns::default());
+    }
+    let rules = compile_gitignore_with_defaults(&patterns)?;
     Ok(ExcludePatterns { patterns, rules })
 }
 
@@ -306,7 +320,7 @@ fn invalid_pattern(pattern: &str, reason: impl std::fmt::Display) -> DomainError
 mod tests {
     use super::*;
     use crate::core::error::ErrorDetail;
-    use crate::core::path::{AdmittedDir, admit_dir, classify_leaf};
+    use crate::core::path::{AdmittedDir, admit_dir};
 
     #[test]
     fn exclude_patterns_equality_ignores_unquoted_trailing_whitespace() -> Result<(), DomainError> {
@@ -321,23 +335,16 @@ mod tests {
     /// Paths exceeding `MAX_PATH_DEPTH` fail admission with `Err(DomainError)`.
     fn rejected(patterns: &ExcludePatterns, segments: &[&[u8]], is_dir: bool) -> bool {
         if !is_dir {
-            let mut filtered = segments
+            let filtered = segments
                 .iter()
                 .copied()
                 .filter(|seg| !seg.is_empty() && *seg != b".");
-            let Some(mut leaf) = filtered.next() else {
-                return false;
-            };
-            let mut dir = AdmittedDir::root();
-            for next in filtered {
-                let Some(admitted) = admit_dir(dir, leaf, patterns) else {
-                    return true;
-                };
-                dir = admitted;
-                leaf = next;
-            }
             return !matches!(
-                classify_leaf(&dir, leaf, patterns, crate::core::policy::MAX_PATH_DEPTH),
+                crate::core::path::classify_segments(
+                    filtered,
+                    patterns,
+                    crate::core::policy::MAX_PATH_DEPTH
+                ),
                 Ok(Some(_))
             );
         }

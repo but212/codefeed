@@ -5,7 +5,9 @@
 
 use std::fs;
 use std::io::{self, Read as _};
-use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec;
 
@@ -16,6 +18,19 @@ use crate::core::path::{AdmittedDir, Candidate, admit_dir, classify_leaf};
 use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE, compile_gitignore};
 use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
+
+/// Resolves `root` to a canonical directory path, failing with [`DomainError::InvalidSource`]
+/// when it cannot be resolved or is not a directory.
+pub(super) fn validate_root(root: &Path) -> Result<PathBuf, IngestError> {
+    let root_display = root.display();
+    let canonical = fs::canonicalize(root)
+        .map_err(|error| DomainError::invalid_source(format!("{root_display} ({error})")))?;
+    if !canonical.is_dir() {
+        let display = canonical.display();
+        return Err(DomainError::invalid_source(format!("{display} is not a directory")).into());
+    }
+    Ok(canonical)
+}
 
 /// Depth-first walk in file-name order. The frames are the directories on the current path, innermost last.
 /// Excluded directories are pruned here, so neither their children nor their `.gitignore` is ever read.
@@ -52,15 +67,18 @@ impl<'a> Walk<'a> {
         let mut ignored_by_ancestor = false;
         if let Some(sp) = subpath {
             for seg in sp.split('/') {
-                let mut comps = Path::new(seg).components();
-                if !matches!(
-                    (comps.next(), comps.next()),
-                    (Some(Component::Normal(_)), None)
-                ) {
-                    return Err(DomainError::invalid_source(format!(
-                        "invalid --path subpath: {sp}"
-                    ))
-                    .into());
+                #[cfg(windows)]
+                {
+                    let mut comps = Path::new(seg).components();
+                    if !matches!(
+                        (comps.next(), comps.next()),
+                        (Some(Component::Normal(_)), None)
+                    ) {
+                        return Err(DomainError::invalid_source(format!(
+                            "invalid --path subpath: {sp}"
+                        ))
+                        .into());
+                    }
                 }
                 if !ignored_by_ancestor {
                     ancestor_rules.push(read_rules(&target, MAX_FILE_SIZE)?);

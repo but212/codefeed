@@ -12,19 +12,28 @@ mod walk;
 
 use std::fs;
 use std::io::{self, Read as _};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 
-use crate::core::error::DomainError;
 use crate::core::path::Candidate;
-use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
+use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::selector::{CollectionResult, Selector};
 use crate::core::source::{Subpath, local_repository_name};
 use crate::shell::error::IngestError;
-use crate::shell::local::walk::Walk;
+use crate::shell::local::walk::{Walk, validate_root};
+
+/// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
+/// sender, which bounds the file bodies held at once to this value plus two.
+const LOCAL_CHANNEL_CAPACITY: usize = 64;
+/// Maximum local read workers. Fewer available cores use fewer workers.
+const MAX_LOCAL_WORKERS: usize = 12;
+
+const _: () = {
+    assert!(LOCAL_CHANNEL_CAPACITY > 0);
+    assert!(MAX_LOCAL_WORKERS > 0);
+};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -39,29 +48,43 @@ pub(super) fn collect(
 ) -> Result<CollectionResult, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = local_repository_name(&canonical_root).to_string();
-    let selector = collect_with_selector(
-        &canonical_root,
-        subpath,
-        output,
-        exclude,
-        limits,
-        Selector::with_limits(limits),
-    )?;
+    let aborted = AtomicBool::new(false);
+    let walker = Walk::new(&canonical_root, subpath, output, exclude, &aborted, limits)?;
+    let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
+    let jobs = Mutex::new(job_rx);
+    let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
+    let max_file_size = limits.max_file_size;
+    let worker_count =
+        std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS));
+    let selector = std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| run_worker(&jobs, &aborted, |path| read_candidate(path, max_file_size)));
+        }
+        // Senders move into the producer, so they drop before the workers are joined.
+        s.spawn(move || {
+            let jobs = job_tx;
+            let slots = slot_tx;
+            for entry in walker {
+                let slot = dispatch(entry, &jobs);
+                let fatal = slot.is_err();
+                if slots.send(slot).is_err() || fatal {
+                    break;
+                }
+            }
+        });
+
+        // Consuming `slot_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
+        // disconnecting the slot channel on early error and unblocking the producer.
+        let result = slot_rx
+            .into_iter()
+            .try_fold(Selector::with_limits(limits), settle);
+        if result.is_err() {
+            aborted.store(true, Ordering::Relaxed);
+        }
+        result
+    })?;
 
     Ok(selector.finish(label, None, subpath.cloned())?)
-}
-
-/// Resolves `root` to a canonical directory path, failing with [`DomainError::InvalidSource`]
-/// when it cannot be resolved or is not a directory.
-fn validate_root(root: &Path) -> Result<PathBuf, IngestError> {
-    let root_display = root.display();
-    let canonical = fs::canonicalize(root)
-        .map_err(|error| DomainError::invalid_source(format!("{root_display} ({error})")))?;
-    if !canonical.is_dir() {
-        let display = canonical.display();
-        return Err(DomainError::invalid_source(format!("{display} is not a directory")).into());
-    }
-    Ok(canonical)
 }
 
 /// Outcome of reading one queued regular file on a worker thread.
@@ -86,48 +109,6 @@ struct Job {
 
 /// One walk entry in walk order: decided on the producer thread, or waiting for a worker.
 type Slot = Result<Candidate<Receiver<WorkerReply>>, IngestError>;
-
-/// Walks `root` in sorted order and settles each candidate into `selector` in that order.
-fn collect_with_selector(
-    root: &Path,
-    subpath: Option<&Subpath>,
-    output: Option<&Path>,
-    exclude: &ExcludePatterns,
-    limits: Limits,
-    selector: Selector,
-) -> Result<Selector, IngestError> {
-    let aborted = AtomicBool::new(false);
-    let walker = Walk::new(root, subpath, output, exclude, &aborted, limits)?;
-    let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
-    let jobs = Mutex::new(job_rx);
-    let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
-    let max_file_size = limits.max_file_size;
-    std::thread::scope(|s| {
-        for _ in 0..local_worker_count(std::thread::available_parallelism()) {
-            s.spawn(|| run_worker(&jobs, &aborted, |path| read_candidate(path, max_file_size)));
-        }
-        // Senders move into the producer, so they drop before the workers are joined.
-        s.spawn(move || {
-            let jobs = job_tx;
-            let slots = slot_tx;
-            for entry in walker {
-                let slot = dispatch(entry, &jobs);
-                let fatal = slot.is_err();
-                if slots.send(slot).is_err() || fatal {
-                    break;
-                }
-            }
-        });
-
-        // Consuming `slot_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
-        // disconnecting the slot channel on early error and unblocking the producer.
-        let result = slot_rx.into_iter().try_fold(selector, settle);
-        if result.is_err() {
-            aborted.store(true, Ordering::Relaxed);
-        }
-        result
-    })
-}
 
 /// Only storable candidates need a worker; errors and unstorable paths settle in place.
 fn dispatch(entry: Result<Candidate<PathBuf>, IngestError>, jobs: &SyncSender<Job>) -> Slot {
@@ -177,11 +158,6 @@ fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
             }
         }
     }
-}
-
-/// Read worker count: available cores capped at `MAX_LOCAL_WORKERS`, or 1 when unknown.
-fn local_worker_count(available: io::Result<NonZeroUsize>) -> usize {
-    available.map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS))
 }
 
 /// Reads one regular file's metadata and body. `Ok(ReadOutcome::NotRegular)` when the entry is a
@@ -250,6 +226,7 @@ mod tests {
 
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::config::{DigestFormat, OutputTarget, RunConfig};
+    use crate::core::error::DomainError;
     use crate::core::path::{AdmittedDir, classify_leaf};
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
@@ -700,16 +677,14 @@ mod tests {
         fs::write(root.join("B.txt"), "content")?;
         fs::write(root.join("src.rs"), "content")?;
 
-        let selector = collect_with_selector(
+        let collection = collect(
             &root,
             None,
             None,
             &ExcludePatterns::default(),
             Limits::default(),
-            Selector::with_limits(Limits::default()),
         )?;
-        let arrived: Vec<String> = selector
-            .finish("test".into(), None, None)?
+        let arrived: Vec<String> = collection
             .files
             .iter()
             .map(|file| file.path.to_owned())
@@ -722,25 +697,6 @@ mod tests {
         Ok(())
     }
 
-    fn full_selector() -> Selector {
-        use crate::core::policy::MAX_FILE_COUNT;
-
-        let mut selector = Selector::with_limits(Limits::default());
-        for index in 0..MAX_FILE_COUNT {
-            let name = format!("pad_{index}");
-            let Ok(Some(Candidate::Valid(path, ()))) = classify_leaf(
-                &AdmittedDir::root(),
-                name.as_bytes(),
-                &ExcludePatterns::default(),
-                crate::core::policy::MAX_PATH_DEPTH,
-            ) else {
-                unreachable!();
-            };
-            selector = selector.admit_file(path).unwrap().settle(None).unwrap();
-        }
-        selector
-    }
-
     #[test]
     fn earlier_candidate_error_wins_over_later_walk_error() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -750,19 +706,15 @@ mod tests {
         fs::write(root.join("z/.gitignore"), b"\xff")?;
 
         let run = |fail_first| {
-            let selector = if fail_first {
-                full_selector()
+            let limits = if fail_first {
+                Limits {
+                    max_file_count: 0,
+                    ..Limits::default()
+                }
             } else {
-                Selector::with_limits(Limits::default())
+                Limits::default()
             };
-            collect_with_selector(
-                &root,
-                None,
-                None,
-                &ExcludePatterns::default(),
-                Limits::default(),
-                selector,
-            )
+            collect(&root, None, None, &ExcludePatterns::default(), limits)
         };
         assert!(
             matches!(run(false), Err(IngestError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
@@ -782,13 +734,15 @@ mod tests {
             fs::write(root.join(format!("file_{file_index:03}.txt")), "content")?;
         }
 
-        let err = collect_with_selector(
+        let err = collect(
             &root,
             None,
             None,
             &ExcludePatterns::default(),
-            Limits::default(),
-            full_selector(),
+            Limits {
+                max_file_count: 0,
+                ..Limits::default()
+            },
         );
         assert!(err.is_err());
         Ok(())
@@ -824,14 +778,6 @@ mod tests {
             panic!("must not read after abort");
         });
         assert!(abort_pending.recv().is_err());
-    }
-
-    #[test]
-    fn local_worker_count_caps_and_defaults() {
-        let cores = |n: usize| NonZeroUsize::new(n).unwrap();
-        assert_eq!(local_worker_count(Ok(cores(64))), MAX_LOCAL_WORKERS);
-        assert_eq!(local_worker_count(Ok(cores(4))), 4);
-        assert_eq!(local_worker_count(Err(io::Error::other("unknown"))), 1);
     }
 
     #[test]

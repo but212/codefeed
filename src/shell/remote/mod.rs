@@ -6,25 +6,59 @@ mod archive;
 pub(in crate::shell) mod archive;
 mod client;
 
-use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::remote::{RemoteTarget, repository_url, tarball_url};
+use std::borrow::Cow;
+
+use crate::core::policy::{ExcludePatterns, Limits, REMOTE_METADATA_BODY_BYTES};
+use crate::core::remote::{
+    RemoteProvider, codeberg_tarball_url, github_tarball_url, gitlab_tarball_url,
+    parse_default_branch, repo_metadata_url, repository_url,
+};
 use crate::core::selector::CollectionResult;
-use crate::core::source::Subpath;
+use crate::core::source::{RepoName, Subpath};
 use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
 pub(super) fn collect(
     api_base: &str,
-    target: RemoteTarget<'_>,
+    (provider, owner, repo): (RemoteProvider, &str, &RepoName),
     reference: Option<&str>,
     subpath: Option<&Subpath>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
-    let url = tarball_url(api_base, target, reference, subpath);
-    let reader = client::stream_url(target.provider(), &url)?;
-    let label = repository_url(target);
-    archive::collect(reader, label, reference, subpath, exclude, limits)
+    let (url, effective_ref): (String, Option<Cow<'_, str>>) = match provider {
+        RemoteProvider::Github => (
+            github_tarball_url(api_base, owner, repo, reference),
+            reference.map(Cow::Borrowed),
+        ),
+        RemoteProvider::Gitlab => (
+            gitlab_tarball_url(api_base, owner, repo, reference, subpath),
+            reference.map(Cow::Borrowed),
+        ),
+        RemoteProvider::Codeberg => {
+            let effective = match reference {
+                Some(r) => Cow::Borrowed(r),
+                None => {
+                    let meta_url = repo_metadata_url(api_base, owner, repo);
+                    let bytes =
+                        client::fetch_bytes(provider, &meta_url, REMOTE_METADATA_BODY_BYTES)?;
+                    Cow::Owned((*parse_default_branch(&bytes)?).to_owned())
+                }
+            };
+            let url = codeberg_tarball_url(api_base, owner, repo, &effective);
+            (url, Some(effective))
+        }
+    };
+    let reader = client::stream_url(provider, &url)?;
+    let label = repository_url(provider, owner, repo);
+    archive::collect(
+        reader,
+        label,
+        effective_ref.as_deref(),
+        subpath,
+        exclude,
+        limits,
+    )
 }
 
 #[cfg(test)]
@@ -35,7 +69,7 @@ mod tests {
 
     #[test]
     fn collect_handles_remote_tarball_errors_and_stream_drops() {
-        use crate::core::source::{GithubOwner, RepoName};
+        use crate::core::source::{RepoName, RepoOwner};
 
         let gz_basic = gzip_tarball(&[("repo-root/file.txt", b"hello github", EntryType::Regular)]);
         let gz_pax = gzip_tarball(&[
@@ -61,15 +95,11 @@ mod tests {
             }
         });
 
-        let owner = GithubOwner::new("test-owner").unwrap();
+        let owner = RepoOwner::new("test-owner").unwrap();
         let repo = RepoName::new("test-repo").unwrap();
-        let target = RemoteTarget::Github {
-            owner: &owner,
-            repo: &repo,
-        };
         let basic = collect(
             &server.url(""),
-            target,
+            (RemoteProvider::Github, &owner, &repo),
             Some("main"),
             None,
             &ExcludePatterns::default(),
@@ -88,7 +118,7 @@ mod tests {
         let exclude = ExcludePatterns::new(["*.log"]).expect("valid exclude");
         let with_pax = collect(
             &server.url(""),
-            target,
+            (RemoteProvider::Github, &owner, &repo),
             Some("feature/x"),
             None,
             &exclude,
@@ -104,7 +134,7 @@ mod tests {
 
         let Err(api_err) = collect(
             &server.url(""),
-            target,
+            (RemoteProvider::Github, &owner, &repo),
             None,
             None,
             &ExcludePatterns::default(),
@@ -116,7 +146,7 @@ mod tests {
 
         let Err(http_err) = collect(
             &server.url(""),
-            target,
+            (RemoteProvider::Github, &owner, &repo),
             None,
             None,
             &ExcludePatterns::default(),
@@ -156,10 +186,7 @@ mod tests {
         let gl_repo = RepoName::new("my-proj").unwrap();
         let gl_res = collect(
             &gl_server.url(""),
-            RemoteTarget::Gitlab {
-                namespace: &gl_ns,
-                repo: &gl_repo,
-            },
+            (RemoteProvider::Gitlab, &gl_ns, &gl_repo),
             Some("main"),
             None,
             &exclude,
@@ -176,5 +203,60 @@ mod tests {
             gl_requests[0]
                 .contains("/projects/group%2Fsub%2Fmy-proj/repository/archive.tar.gz?sha=main")
         );
+    }
+
+    #[test]
+    fn collect_handles_codeberg_with_explicit_and_default_ref() {
+        use crate::core::source::{RepoName, RepoOwner};
+
+        let gz_cb = gzip_tarball(&[(
+            "repo-trunk/src/lib.rs",
+            b"pub fn ok() {}",
+            EntryType::Regular,
+        )]);
+        let cb_server = MockServer::spawn(3, move |index, _req, _port| match index {
+            0 => tarball_response(&gz_cb),
+            1 => http_response(
+                "200 OK",
+                &[("Content-Type", "application/json")],
+                br#"{"default_branch":"trunk"}"#,
+            ),
+            _ => tarball_response(&gz_cb),
+        });
+        let owner = RepoOwner::new("forge").unwrap();
+        let repo = RepoName::new("app").unwrap();
+
+        let explicit = collect(
+            &cb_server.url(""),
+            (RemoteProvider::Codeberg, &owner, &repo),
+            Some("v1.0"),
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .expect("explicit ref collection succeeds");
+        assert_eq!(explicit.label, "https://codeberg.org/forge/app");
+        assert_eq!(explicit.revision.as_deref(), Some("v1.0"));
+
+        let default_ref = collect(
+            &cb_server.url(""),
+            (RemoteProvider::Codeberg, &owner, &repo),
+            None,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .expect("default branch lookup + collection succeeds");
+        assert_eq!(default_ref.label, "https://codeberg.org/forge/app");
+        assert_eq!(default_ref.revision.as_deref(), Some("trunk"));
+
+        let requests = cb_server.join();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("/repos/forge/app/archive/v1.0.tar.gz"));
+        assert_eq!(
+            requests[1].split_ascii_whitespace().nth(1),
+            Some("/repos/forge/app")
+        );
+        assert!(requests[2].contains("/repos/forge/app/archive/trunk.tar.gz"));
     }
 }

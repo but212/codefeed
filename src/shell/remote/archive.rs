@@ -10,6 +10,7 @@ use crate::core::archive::{
     TarEntry, normalize_tar_entry_path, parse_pax_comment, probe_tar_subpath_entry,
 };
 use crate::core::error::{DomainError, ErrorDetail};
+use crate::core::path::Candidate;
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
     ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
@@ -62,11 +63,11 @@ pub(in crate::shell) fn collect<R: Read>(
                     exclude,
                     limits.max_path_depth,
                 )? {
-                    TarEntry::Unstorable => {
+                    TarEntry::Candidate(Candidate::Unstorable) => {
                         saw_subpath = true;
                         selector = selector.admit_unstorable();
                     }
-                    TarEntry::Valid(path) => {
+                    TarEntry::Candidate(Candidate::Valid(path, ())) => {
                         saw_subpath = true;
                         let pending = selector.admit_file(path)?;
                         let bytes = if entry.size() > limits.max_file_size {
