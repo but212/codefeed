@@ -385,7 +385,6 @@ mod tests {
             #[test]
             fn sanitized_detail_has_no_control_characters(input in text()) {
                 let detail = ErrorDetail::new(input.as_str());
-                prop_assert_eq!(ErrorDetail::new(detail.to_string()), detail.clone());
                 prop_assert!(!detail.chars().any(char::is_control), "{:?}", detail);
                 prop_assert_eq!(detail.chars().count(), input.chars().count());
                 for (before, after) in input.chars().zip(detail.chars()) {
@@ -393,6 +392,7 @@ mod tests {
                         prop_assert_eq!(before, after);
                     }
                 }
+                prop_assert_eq!(ErrorDetail::new(detail.to_string()), detail);
             }
         }
     }

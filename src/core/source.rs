@@ -141,7 +141,56 @@ impl GitlabNamespace {
     }
 }
 
-impl_str_newtype!(RepoName, GithubOwner, GitlabNamespace, GitRef);
+/// Validated relative directory subpath for structural root scoping (`I-07`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Subpath(String);
+
+impl Subpath {
+    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
+    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
+    /// segments.
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
+        let raw = value.into();
+        if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(DomainError::invalid_source(
+                "--path must be a relative slash-separated path without control characters",
+            ));
+        }
+        let mut segments = Vec::new();
+        for seg in raw.split('/') {
+            if seg == ".." {
+                return Err(DomainError::invalid_source("invalid --path subpath"));
+            }
+            if !seg.is_empty() && seg != "." {
+                segments.push(seg);
+            }
+        }
+        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
+            return Err(DomainError::invalid_source("invalid --path subpath"));
+        }
+        let normalized_len =
+            segments.iter().map(|seg| seg.len()).sum::<usize>() + segments.len() - 1;
+        if normalized_len == raw.len() {
+            Ok(Self(raw))
+        } else {
+            Ok(Self(segments.join("/")))
+        }
+    }
+}
+
+impl_str_newtype!(RepoName, GithubOwner, GitlabNamespace, GitRef, Subpath);
+
+/// Digest label for a local repository root: its final path segment, or `"root"` when that is
+/// missing or not UTF-8. `Path::file_name` never yields an empty name.
+#[must_use]
+pub(crate) fn local_repository_name(root: &Path) -> &str {
+    root.file_name().and_then(OsStr::to_str).unwrap_or("root")
+}
 
 /// Classifies and parses a remote URL into a validated [`Source`].
 ///
@@ -186,10 +235,15 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
         return Err(DomainError::unsupported_source(message));
     }
 
-    let (authority, rest) = match remainder.find(['/', '?', '#']) {
-        Some(idx) => (&remainder[..idx], &remainder[idx..]),
-        None => (remainder, ""),
-    };
+    parse_https_remote_url(remainder).map(Some)
+}
+
+fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
+    let (authority, rest) = remainder
+        .find(['/', '?', '#'])
+        .map_or((remainder, ""), |idx| {
+            (&remainder[..idx], &remainder[idx..])
+        });
     // Never echo a malformed URL: a misplaced delimiter can hide credentials from this check.
     if authority.is_empty() {
         return Err(DomainError::invalid_source(
@@ -236,7 +290,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
         let repo = repo_segment
             .strip_suffix(GIT_URL_SUFFIX)
             .unwrap_or(repo_segment);
-        return Ok(Some(Source::github(owner, repo, None)?));
+        return Source::github(owner, repo, None);
     }
 
     let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
@@ -254,7 +308,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
     let repo = repo_segment
         .strip_suffix(GIT_URL_SUFFIX)
         .unwrap_or(repo_segment);
-    Ok(Some(Source::gitlab(namespace, repo, None)?))
+    Source::gitlab(namespace, repo, None)
 }
 
 /// Ingestion source location.
@@ -413,6 +467,22 @@ impl FromStr for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_repository_name_falls_back_to_root() {
+        assert_eq!(local_repository_name(Path::new("a/codefeed")), "codefeed");
+        assert_eq!(local_repository_name(Path::new("/")), "root");
+        #[cfg(windows)]
+        assert_eq!(local_repository_name(Path::new("C:\\")), "root");
+        assert_eq!(local_repository_name(Path::new("a/..")), "root");
+        assert_eq!(local_repository_name(Path::new("")), "root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
+            assert_eq!(local_repository_name(path), "root");
+        }
+    }
 
     #[test]
     fn github_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError>
@@ -784,6 +854,41 @@ mod tests {
         }
         for rejected in ["", ".."] {
             assert!(RepoName::new(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn subpath_validates_and_normalizes_segments() {
+        assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
+        assert_eq!(
+            Subpath::new("a/b/c")
+                .unwrap()
+                .split('/')
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        let long = "a".repeat(5000);
+        assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
+
+        for rejected in [
+            "",
+            "   ",
+            "/",
+            ".",
+            "./.",
+            "..",
+            "crates/../core",
+            "/crates/core",
+            "crates\\core",
+            "crates\0core",
+            "crates\ncore",
+            "crates\x7fcore",
+        ] {
+            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
         }
     }
 }

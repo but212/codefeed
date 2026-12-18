@@ -39,13 +39,14 @@ Requires Rust 1.88+.
 ## Usage
 
 ```bash
-codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...
+codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...
 ```
 
 ### Options
 
 - `-o`, `--output <PATH|->`: Destination (default: `digest.txt`; `-` streams to stdout).
 - `-r`, `--ref <BRANCH|TAG|COMMIT>`: Remote GitHub/GitLab revision (default: default branch). Rejects empty, whitespace-only, `.`, and `..`.
+- `-p`, `--path <SUBPATH>`: Scope ingestion to a relative subdirectory (local or remote; inherits ancestor `.gitignore` on local sources; fails if the subpath is missing or not a directory).
 - `-f`, `--format <text|xml>`: Digest format (default: `text`).
 - `-x`, `--exclude <PATTERN>`: Drop paths matching a `.gitignore`-style pattern relative to source root (repeatable, applied in order; invalid patterns are usage errors, while blank lines and `#` comments act as no-ops; syntax: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: Print usage and exit `0`.
@@ -70,7 +71,7 @@ codefeed -- -my-directory
 - **Buffered delivery**: Collection and rendering finish in memory before anything is emitted; failures produce no digest.
   - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)` to stdout (`<PATH>` as given).
   - **Stream** (`-o -`): Digest to stdout, summary to stderr (a downstream write failure can leave a partial stream).
-- **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources; `Repository: https://gitlab.com/{namespace}/{repo}` for GitLab sources.
+- **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources; `Repository: https://gitlab.com/{namespace}/{repo}` for GitLab sources. When `--path` is set, emits `Subpath: <path>` (text) or `subpath="<path>"` on `<repository>` (XML).
 - **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with full XML 1.0 escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [`src/core/policy/mod.rs`](src/core/policy/mod.rs) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
 - **Exit status**: `0` on success, help, version, or broken stdout pipe; `1` on usage or ingest error.

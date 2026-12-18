@@ -4,9 +4,9 @@ use std::path::PathBuf;
 use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 use crate::core::error::{DomainError, sanitize_single_line};
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::Source;
+use crate::core::source::{Source, Subpath};
 
-pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...";
+pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...";
 
 /// Text printed for `-V` and `--version`.
 pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
@@ -28,6 +28,7 @@ pub(crate) enum CliAction {
 enum Flag {
     Output,
     Reference,
+    Subpath,
     Format,
     Exclude,
 }
@@ -39,6 +40,7 @@ struct Parsed {
     source: Option<OsString>,
     output: Option<OsString>,
     reference: Option<OsString>,
+    subpath: Option<OsString>,
     format: Option<OsString>,
     exclude: Vec<OsString>,
 }
@@ -49,6 +51,7 @@ impl Parsed {
         match flag {
             Flag::Output => self.output = Some(val),
             Flag::Reference => self.reference = Some(val),
+            Flag::Subpath => self.subpath = Some(val),
             Flag::Format => self.format = Some(val),
             Flag::Exclude => self.exclude.push(val),
         }
@@ -82,20 +85,22 @@ impl Parsed {
                 }
             },
         };
+        let into_utf8 = |val: OsString, label: &str| {
+            val.into_string()
+                .map_err(|_| DomainError::usage(format!("{label} must be valid utf-8")))
+        };
         let reference = self
             .reference
-            .map(|val| {
-                val.into_string()
-                    .map_err(|_| DomainError::usage("git reference must be valid utf-8"))
-            })
+            .map(|val| into_utf8(val, "git reference"))
+            .transpose()?;
+        let subpath = self
+            .subpath
+            .map(|val| into_utf8(val, "subpath").and_then(Subpath::new))
             .transpose()?;
         let exclude = self
             .exclude
             .into_iter()
-            .map(|val| {
-                val.into_string()
-                    .map_err(|_| DomainError::usage("exclude pattern must be valid utf-8"))
-            })
+            .map(|val| into_utf8(val, "exclude pattern"))
             .collect::<Result<Vec<_>, _>>()?;
         let source_os = self.source.ok_or_else(|| {
             DomainError::usage("the following required arguments were not provided: <SOURCE>")
@@ -113,6 +118,7 @@ impl Parsed {
             format,
             exclude: ExcludePatterns::new(exclude)?,
             limits: Limits::default(),
+            subpath,
         })))
     }
 }
@@ -156,6 +162,8 @@ fn classify_arg(arg: &OsStr) -> Arg {
         b"--output" => (Flag::Output, "--output"),
         b"-r" => (Flag::Reference, "-r"),
         b"--ref" => (Flag::Reference, "--ref"),
+        b"-p" => (Flag::Subpath, "-p"),
+        b"--path" => (Flag::Subpath, "--path"),
         b"-f" => (Flag::Format, "-f"),
         b"--format" => (Flag::Format, "--format"),
         b"-x" => (Flag::Exclude, "-x"),
@@ -409,6 +417,8 @@ mod tests {
             "-out.txt",
             "-r",
             "-branch",
+            "-p",
+            "crates/core/",
             "-x",
             "-foo",
         ]);
@@ -417,9 +427,11 @@ mod tests {
             "https://github.com/rust-lang/cargo",
             "-o=-out.txt",
             "-r=-branch",
+            "--path=crates/core",
             "-x=-foo",
         ]);
         assert_eq!(spaced, inline);
+        assert_eq!(spaced.subpath, Some(Subpath::new("crates/core").unwrap()));
     }
 
     #[test]
@@ -735,7 +747,12 @@ mod tests {
                 "expected local path source after --: {raw_opt:?}"
             );
         }
+    }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cli_last_wins_overwrites_earlier_invalid_scalar_values() {
+        const GH: &str = "https://github.com/owner/repo";
         // Scalar flag last-wins symmetry: earlier invalid values (domain or encoding) are overwritten.
         let config = parse_run(["codefeed", ".", "-f", "yaml", "-f", "text"]);
         assert_eq!(config.format, DigestFormat::Text);

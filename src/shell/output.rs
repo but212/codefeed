@@ -2,13 +2,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::config::OutputTarget;
-use crate::core::error::DomainError;
-use crate::shell::io::{IngestError, io_error_at, sanitized_io_error};
+use crate::core::config::{OutputTarget, output_file_name};
+use crate::shell::error::IngestError;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -27,23 +26,6 @@ impl ResolvedOutput {
     }
 }
 
-/// Whether `path` ends with a path separator (`out/`) or a trailing `.` segment (`out/.`),
-/// which `Path::file_name()` would otherwise strip.
-fn has_trailing_directory_syntax(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let bytes = bytes
-        .strip_suffix(b".")
-        .filter(|prefix| {
-            prefix
-                .last()
-                .is_some_and(|&b| path::is_separator(char::from(b)))
-        })
-        .unwrap_or(bytes);
-    bytes
-        .last()
-        .is_some_and(|&b| path::is_separator(char::from(b)))
-}
-
 /// Parent directory of `path`, or `.` when the path is a bare filename.
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
@@ -57,13 +39,10 @@ pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOut
     match target {
         OutputTarget::Stdout => Ok(ResolvedOutput(OutputTarget::Stdout)),
         OutputTarget::File(path) => {
-            let file_name = (!has_trailing_directory_syntax(path))
-                .then(|| path.file_name())
-                .flatten()
-                .ok_or_else(|| DomainError::usage("output path has no filename"))?;
+            let file_name = output_file_name(path)?;
             let parent = parent_dir(path);
             let canonical_parent = fs::canonicalize(parent).map_err(|e| {
-                sanitized_io_error(
+                IngestError::sanitized_io(
                     e.kind(),
                     format!(
                         "failed to resolve output directory '{}': {e}",
@@ -72,7 +51,7 @@ pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOut
                 )
             })?;
             if !canonical_parent.is_dir() {
-                return Err(sanitized_io_error(
+                return Err(IngestError::sanitized_io(
                     io::ErrorKind::NotADirectory,
                     format!("output directory '{}' is not a directory", parent.display()),
                 ));
@@ -142,7 +121,7 @@ impl TempPath {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => return Ok((Self(Some(path)), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(io_error_at(&path, &error)),
+                Err(error) => return Err(IngestError::io_at(&path, &error)),
             }
         }
     }
@@ -157,7 +136,7 @@ impl TempPath {
     /// stays armed and is unlinked on drop; on success, `Drop` becomes a no-op.
     fn persist(mut self, file: fs::File, target: &Path) -> Result<(), IngestError> {
         drop(file);
-        fs::rename(self.path(), target).map_err(|err| io_error_at(target, &err))?;
+        fs::rename(self.path(), target).map_err(|err| IngestError::io_at(target, &err))?;
         self.0 = None;
         Ok(())
     }
@@ -195,23 +174,23 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     match fs::metadata(output) {
         Ok(metadata) => {
             file.set_permissions(metadata.permissions())
-                .map_err(|error| io_error_at(temp.path(), &error))?;
+                .map_err(|error| IngestError::io_at(temp.path(), &error))?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_error_at(output, &error)),
+        Err(error) => return Err(IngestError::io_at(output, &error)),
     }
 
     file.write_all(bytes)
-        .map_err(|err| io_error_at(output, &err))?;
+        .map_err(|err| IngestError::io_at(output, &err))?;
     file.sync_all()
-        .map_err(|err| io_error_at(temp.path(), &err))?;
+        .map_err(|err| IngestError::io_at(temp.path(), &err))?;
     temp.persist(file, output)?;
 
     #[cfg(unix)]
     {
         let synced = fs::File::open(parent).and_then(|dir| dir.sync_all());
         if let Some(warning) = sync_warning(parent, synced) {
-            crate::shell::io::write_stderr_line(&warning);
+            crate::shell::write_stderr_line(&warning);
         }
     }
 
@@ -222,6 +201,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
 mod tests {
     use super::*;
 
+    use crate::core::error::DomainError;
     use crate::shell::testing::TempDirGuard;
 
     /// Writer whose every operation reports a closed pipe.
@@ -311,7 +291,7 @@ mod tests {
 
         let mut empty_sink = Vec::new();
         assert!(render_stdout_to(&mut empty_sink, b"").is_ok());
-        assert!(empty_sink.is_empty());
+        assert_eq!(empty_sink, [] as [u8; 0]);
 
         let mut written = [0; 3];
         // A fixed-size slice accepts the prefix, then returns zero for the remaining bytes.

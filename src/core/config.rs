@@ -1,9 +1,11 @@
 //! Ingestion run configuration, output target, format, and summary report DTOs.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{self, Path, PathBuf};
 
+use crate::core::error::DomainError;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::Source;
+use crate::core::source::{Source, Subpath};
 
 /// Where the digest is delivered. Distinguishes a filesystem path from the
 /// standard output stream at the type level; there is no sentinel path.
@@ -13,6 +15,29 @@ pub enum OutputTarget {
     File(PathBuf),
     /// Writes the digest directly to standard output without file creation.
     Stdout,
+}
+
+/// Extracts the terminal filename for [`OutputTarget::File`], rejecting directory-suffixed paths
+/// (`out/`, `out/.`) or paths without a filename component.
+pub(crate) fn output_file_name(path: &Path) -> Result<&OsStr, DomainError> {
+    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let trimmed = bytes
+        .strip_suffix(b".")
+        .filter(|prefix| {
+            prefix
+                .last()
+                .is_some_and(|&b| path::is_separator(char::from(b)))
+        })
+        .unwrap_or(bytes);
+    let has_dir_syntax = trimmed
+        .last()
+        .is_some_and(|&b| path::is_separator(char::from(b)));
+
+    (!has_dir_syntax)
+        .then(|| path.file_name())
+        .flatten()
+        .ok_or_else(|| DomainError::usage("output path has no filename"))
 }
 
 /// Output serialization format for the LLM digest.
@@ -38,11 +63,13 @@ pub struct RunConfig {
     pub exclude: ExcludePatterns,
     /// Resource limits enforced during collection and rendering.
     pub limits: Limits,
+    /// Optional relative subdirectory scope (`--path`).
+    pub subpath: Option<Subpath>,
 }
 
 impl RunConfig {
     /// Creates a new `RunConfig` with the given source, output target, and format, no user
-    /// exclusions, and default resource limits.
+    /// exclusions, default resource limits, and no subpath scope.
     #[must_use]
     pub fn new(source: Source, output: OutputTarget, format: DigestFormat) -> Self {
         Self {
@@ -51,6 +78,7 @@ impl RunConfig {
             format,
             exclude: ExcludePatterns::default(),
             limits: Limits::default(),
+            subpath: None,
         }
     }
 }

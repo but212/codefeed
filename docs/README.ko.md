@@ -41,13 +41,14 @@ Rust 1.88+ 필요.
 ## 사용법
 
 ```bash
-codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...
+codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...
 ```
 
 ### 옵션
 
 - `-o`, `--output <PATH|->`: 출력 대상 (기본값: `digest.txt`; `-`는 stdout으로 스트리밍).
 - `-r`, `--ref <BRANCH|TAG|COMMIT>`: 원격 GitHub/GitLab 리비전 (기본값: 기본 브랜치). 빈 문자열, 공백 전용, `.`, `..`은 거부됩니다.
+- `-p`, `--path <SUBPATH>`: 지정한 상대 하위 디렉터리로 수집 범위를 제한합니다(로컬·원격 공통; 로컬에서는 상위 `.gitignore` 규칙을 상속하며, 대상 경로가 없거나 디렉터리가 아니면 실패합니다).
 - `-f`, `--format <text|xml>`: 다이제스트 포맷 (기본값: `text`).
 - `-x`, `--exclude <PATTERN>`: 소스 루트 기준 `.gitignore` 형식 패턴과 일치하는 경로를 제외합니다(반복 지정 가능, 지정 순서대로 적용; 유효하지 않은 패턴은 사용법 오류이며 빈 줄과 `#` 주석은 무효 규칙으로 처리; 문법: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 - `-h`, `--help`: 사용법을 출력하고 `0`으로 종료합니다.
@@ -72,7 +73,7 @@ codefeed -- -my-directory
 - **버퍼링 후 일괄 전달**: 수집과 렌더링이 메모리에서 완료된 뒤에만 출력하며, 실패 시 다이제스트를 생성하지 않습니다.
   - **파일** (`-o <PATH>`): Unix 권한을 보존하는 원자적(atomic) 교체(상위 디렉터리 동기화 실패 시 중단 없이 경고; [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)). stdout에 `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)`를 출력합니다(`<PATH>`는 입력값 그대로).
   - **스트림** (`-o -`): 다이제스트는 stdout, 요약은 stderr로 출력합니다(전송 중 쓰기 실패 시 부분 스트림이 남을 수 있음).
-- **헤더**: 로컬 소스는 `Repository: <디렉터리 이름>`, GitHub 소스는 `Repository: https://github.com/{owner}/{repo}`, GitLab 소스는 `Repository: https://gitlab.com/{namespace}/{repo}`.
+- **헤더**: 로컬 소스는 `Repository: <디렉터리 이름>`, GitHub 소스는 `Repository: https://github.com/{owner}/{repo}`, GitLab 소스는 `Repository: https://gitlab.com/{namespace}/{repo}`. `--path` 지정 시 `Subpath: <path>`(text) 또는 `<repository>`의 `subpath="<path>"` 속성(XML)을 함께 출력합니다.
 - **포맷**: `text`는 헤더와 경로만 이스케이프하고 UTF-8 파일 본문을 원문 그대로 출력합니다(ANSI 유지). `xml`은 `<repository>`, `<directory_structure>`, `<files>` 구조에 XML 1.0 전체 이스케이프를 적용합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 - **토큰 수**: 휴리스틱 추정치(`floor(ASCII 바이트 / 비율)`([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)) + 비-ASCII 문자당 1토큰; 비어 있지 않은 다이제스트는 최소 1, 빈 다이제스트는 0)이며 엄밀한 토크나이저 카운트가 아닙니다.
 - **종료 코드**: 성공, 도움말, 버전 출력, 또는 broken stdout pipe 시 `0`; 사용법 또는 수집 오류 시 `1`.

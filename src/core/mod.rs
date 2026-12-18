@@ -33,7 +33,9 @@ pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
         .unwrap_or_else(|| panic!("expected non-ignored test path for {raw:?}"))
     {
         path::Candidate::Valid(path, ()) => path,
-        other => panic!("expected Valid test path for {raw:?}, got {other:?}"),
+        other @ path::Candidate::Unstorable => {
+            panic!("expected Valid test path for {raw:?}, got {other:?}")
+        }
     }
 }
 

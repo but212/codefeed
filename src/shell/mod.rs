@@ -1,18 +1,26 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
+use std::fmt::Display;
+use std::io::{self, Write as _};
+
 use crate::core::config::{IngestReport, RunConfig};
 use crate::core::remote::RemoteTarget;
 use crate::core::render::render_collection;
 use crate::core::source::Source;
-use crate::shell::io::IngestError;
+use crate::shell::error::IngestError;
 
 pub(crate) mod cli;
-pub(crate) mod io;
+pub(crate) mod error;
 mod local;
 mod output;
 mod remote;
 #[cfg(test)]
 mod testing;
+
+/// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
+pub(super) fn write_stderr_line(line: impl Display) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -33,14 +41,26 @@ fn ingest_from(
 ) -> Result<IngestReport, IngestError> {
     let resolved_output = output::resolve_output_target(&config.output)?;
 
+    let subpath = config.subpath.as_ref();
     let collect_remote = |target: RemoteTarget<'_>, reference: Option<&str>| {
         let base = remote_api_base.unwrap_or_else(|| target.provider().api_base_url());
-        remote::collect(base, target, reference, &config.exclude, config.limits)
+        remote::collect(
+            base,
+            target,
+            reference,
+            subpath,
+            &config.exclude,
+            config.limits,
+        )
     };
     let collection = match &config.source {
-        Source::Local(path) => {
-            local::collect(path, resolved_output.file(), &config.exclude, config.limits)?
-        }
+        Source::Local(path) => local::collect(
+            path,
+            subpath,
+            resolved_output.file(),
+            &config.exclude,
+            config.limits,
+        )?,
         Source::Github {
             owner,
             repo,
@@ -83,7 +103,6 @@ mod tests {
     use crate::core::error::{DomainError, ErrorDetail};
     use crate::core::remote::{Auth, RemoteProvider, api_error};
     use crate::core::source::GitRef;
-    use crate::shell::io::io_error_at;
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
 
     #[test]
@@ -224,7 +243,7 @@ mod tests {
 
         let path = Path::new("test\x1b[31m\nfile\x07.rs");
         let io_err = std_io::Error::new(std_io::ErrorKind::NotFound, "not found");
-        let err = io_error_at(path, &io_err);
+        let err = IngestError::io_at(path, &io_err);
         let msg = err.to_string();
         assert!(!msg.contains('\x1b'));
         assert!(!msg.contains('\n'));

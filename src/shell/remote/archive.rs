@@ -6,24 +6,28 @@ use std::io::{self, BufReader, Read};
 use flate2::bufread::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 
-use crate::core::archive::{normalize_tar_entry_path, parse_pax_comment};
+use crate::core::archive::{
+    TarEntry, normalize_tar_entry_path, parse_pax_comment, probe_tar_subpath_entry,
+};
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::path::Candidate;
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
     ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
 };
 use crate::core::selector::{CollectionResult, Selector};
-use crate::shell::io::{IngestError, read_capped_into};
+use crate::core::source::Subpath;
+use crate::shell::error::IngestError;
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
 ///
 /// Streams entries via [`ARCHIVE_BUFFER_BYTES`], reads PAX global commit revisions (falling back to
-/// `default_reference`), filters entries via core policies, and feeds candidates to [`Selector`].
+/// `default_reference`), filters entries via core policies (and optional `subpath` scoping), and
+/// feeds candidates to [`Selector`].
 pub(in crate::shell) fn collect<R: Read>(
     reader: R,
     label: impl Into<String>,
     default_reference: Option<&str>,
+    subpath: Option<&Subpath>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
@@ -37,6 +41,7 @@ pub(in crate::shell) fn collect<R: Read>(
         .map_err(|err: io::Error| meter.stream_error(&err))?;
     let mut parsed_revision = None;
     let mut selector = Selector::with_limits(limits);
+    let mut saw_subpath = false;
     let mut content_scratch = Vec::with_capacity(32 * 1024);
 
     while let Some(entry_res) = meter.with_header_budget(|| entries.next()) {
@@ -44,36 +49,53 @@ pub(in crate::shell) fn collect<R: Read>(
         content_scratch.clear();
         match entry.header().entry_type() {
             EntryType::XGlobalHeader => {
-                read_capped_into(&mut entry, ARCHIVE_PAX_GLOBAL_BYTES, &mut content_scratch)
+                (&mut entry)
+                    .take(ARCHIVE_PAX_GLOBAL_BYTES)
+                    .read_to_end(&mut content_scratch)
                     .map_err(|err| meter.stream_error(&err))?;
                 parsed_revision = parsed_revision.or_else(|| parse_pax_comment(&content_scratch));
             }
             EntryType::Regular | EntryType::Continuous => {
-                selector = match normalize_tar_entry_path(
+                match normalize_tar_entry_path(
                     &entry.path_bytes(),
+                    subpath,
                     exclude,
                     limits.max_path_depth,
                 )? {
-                    Some(Candidate::Unstorable) => selector.admit_unstorable(),
-                    Some(Candidate::Valid(path, ())) => {
+                    TarEntry::Unstorable => {
+                        saw_subpath = true;
+                        selector = selector.admit_unstorable();
+                    }
+                    TarEntry::Valid(path) => {
+                        saw_subpath = true;
                         let pending = selector.admit_file(path)?;
                         let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            read_capped_into(
-                                &mut entry,
-                                limits.max_file_size.saturating_add(1),
-                                &mut content_scratch,
-                            )
-                            .map_err(|err| meter.stream_error(&err))?;
+                            (&mut entry)
+                                .take(limits.max_file_size.saturating_add(1))
+                                .read_to_end(&mut content_scratch)
+                                .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
-                        pending.settle(bytes)?
+                        selector = pending.settle(bytes)?;
                     }
-                    None => selector,
-                };
+                    TarEntry::SubpathPresent => saw_subpath = true,
+                    TarEntry::Outside => {}
+                }
             }
-            // Skip directories, symlinks, and other special entries before path decoding.
+            EntryType::Directory | EntryType::Symlink => {
+                if let Some(sp) = subpath
+                    && probe_tar_subpath_entry(
+                        &entry.path_bytes(),
+                        entry.header().entry_type() == EntryType::Directory,
+                        sp,
+                    )?
+                {
+                    saw_subpath = true;
+                }
+            }
+            // Skip symlinks and other special entries before path decoding.
             _ => {}
         }
         drain_entry(&mut entry, &meter)?;
@@ -82,8 +104,12 @@ pub(in crate::shell) fn collect<R: Read>(
     // Keep all remaining members inside the stream budget while validating their trailers.
     io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(|err| meter.stream_error(&err))?;
 
+    if subpath.is_some() && !saw_subpath {
+        return Err(DomainError::invalid_source("subpath not found in repository").into());
+    }
+
     let revision = parsed_revision.or_else(|| default_reference.map(str::to_string));
-    Ok(selector.finish(label.into(), revision)?)
+    Ok(selector.finish(label.into(), revision, subpath.cloned())?)
 }
 
 /// Which stream limit a read overran. Recorded on the [`StreamMeter`] so the failure cannot be mistaken
@@ -336,6 +362,7 @@ mod tests {
             reader,
             label,
             default_reference,
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
         )
@@ -575,6 +602,7 @@ mod tests {
                 gzip,
                 "test",
                 None,
+                None,
                 &ExcludePatterns::default(),
                 Limits::default(),
             );
@@ -631,6 +659,7 @@ mod tests {
             let result = collect(
                 headers.as_slice().chain(UnavailableBody),
                 "fixture",
+                None,
                 None,
                 &ExcludePatterns::default(),
                 Limits::default(),
@@ -706,6 +735,7 @@ mod tests {
             first.chain(later),
             "label",
             None,
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
         );
@@ -776,6 +806,7 @@ mod tests {
             let result = collect(
                 first.as_slice().chain(later.as_slice()),
                 "label",
+                None,
                 None,
                 &ExcludePatterns::default(),
                 Limits::default(),
@@ -869,6 +900,7 @@ mod tests {
                 reader,
                 "https://github.com/owner/repo",
                 None,
+                None,
                 &ExcludePatterns::default(),
                 Limits::default(),
             );
@@ -938,6 +970,7 @@ mod tests {
             at_limit,
             "label",
             None,
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
         )
@@ -949,6 +982,7 @@ mod tests {
         let err = collect(
             beyond_limit,
             "label",
+            None,
             None,
             &ExcludePatterns::default(),
             Limits::default(),
@@ -973,6 +1007,7 @@ mod tests {
                 stream,
                 "label",
                 None,
+                None,
                 &ExcludePatterns::default(),
                 Limits::default(),
             );
@@ -989,5 +1024,100 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn subpath_scoping_filters_and_detects_missing_or_empty() {
+        let gz = gzip_tarball(&[
+            ("repo-root/README.md", b"root", EntryType::Regular),
+            (
+                "repo-root/crates/core/src/lib.rs",
+                b"pub fn ok() {}",
+                EntryType::Regular,
+            ),
+            ("repo-root/crates/core/app.log", b"log", EntryType::Regular),
+            (
+                "repo-root/crates/core_ext/lib.rs",
+                b"other",
+                EntryType::Regular,
+            ),
+        ]);
+        let sp = Subpath::new("crates/core").unwrap();
+        let ex = ExcludePatterns::new(["*.log"]).unwrap();
+        let ok = collect(
+            gz.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+            Some(&sp),
+            &ex,
+            Limits::default(),
+        )
+        .expect("subpath exists");
+        let paths: Vec<_> = ok.files.iter().map(|f| f.path).collect();
+        assert_eq!(paths, ["src/lib.rs"]);
+
+        // Directory exists (has entries) but all are excluded -> empty digest succeeds.
+        let ex_all = ExcludePatterns::new(["*"]).unwrap();
+        let empty = collect(
+            gz.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+            Some(&sp),
+            &ex_all,
+            Limits::default(),
+        )
+        .expect("filtered-empty subpath succeeds");
+        assert_eq!(empty.files.len(), 0);
+
+        // Missing subpath -> fails.
+        let missing = Subpath::new("crates/missing").unwrap();
+        let err = collect(
+            gz.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+            Some(&missing),
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IngestError::Domain(DomainError::InvalidSource(_))
+        ));
+
+        // Regular file as subpath -> fails.
+        let file_sp = Subpath::new("README.md").unwrap();
+        let err = collect(
+            gz.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+            Some(&file_sp),
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            IngestError::Domain(DomainError::InvalidSource(_))
+        ));
+
+        // Symlink as subpath -> fails as not a directory.
+        let symlink_gz =
+            gzip_tarball(&[("repo-root/crates/link", b"../other", EntryType::Symlink)]);
+        let link_sp = Subpath::new("crates/link").unwrap();
+        let err = collect(
+            symlink_gz.as_slice(),
+            "https://github.com/owner/repo",
+            None,
+            Some(&link_sp),
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, IngestError::Domain(DomainError::InvalidSource(_)))
+                && err.to_string().contains("not a directory"),
+            "unexpected error: {err}"
+        );
     }
 }

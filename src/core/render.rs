@@ -110,14 +110,14 @@ pub(crate) fn render_collection(
         .saturating_add(extra)
         .min(max_cap);
     let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
-    match render_digest(buf, collection, format) {
-        Some(buf) => Ok(buf.finish()),
-        None => Err(collection.files.output_too_large_error(max_output_size)),
-    }
+    render_digest(buf, collection, format)
+        .map(BoundedBuffer::finish)
+        .ok_or_else(|| collection.files.output_too_large_error(max_output_size))
 }
 
 const REPOSITORY_PREFIX: &str = "Repository: ";
 const REVISION_PREFIX: &str = "Revision: ";
+const SUBPATH_PREFIX: &str = "Subpath: ";
 const FILES_PREFIX: &str = "Files: ";
 const SKIPPED_PREFIX: &str = "\nSkipped: ";
 const DIRECTORY_HEADER: &str = "Directory structure:\n";
@@ -129,6 +129,7 @@ const METADATA_SUFFIX: &str = "\n\n";
 
 const XML_REPO_START: &str = "<repository name=\"";
 const XML_REVISION_ATTR: &str = "\" revision=\"";
+const XML_SUBPATH_ATTR: &str = "\" subpath=\"";
 const XML_TAG_CLOSE: &str = "\">\n";
 const XML_DIR_START: &str = "<directory_structure>\n";
 const XML_DIR_END: &str = "</directory_structure>\n";
@@ -194,15 +195,21 @@ fn render_digest(
     collection: &CollectionResult,
     format: DigestFormat,
 ) -> Option<BoundedBuffer> {
+    let subpath = collection.subpath.as_deref();
     match format {
         DigestFormat::Text => {
             buf = buf.push_str(REPOSITORY_PREFIX)?;
             buf = write_escaped(buf, &collection.label, &HEADER_ESCAPE)?;
             buf = buf.push_str(NEWLINE)?;
-            if let Some(rev) = collection.revision.as_deref() {
-                buf = buf.push_str(REVISION_PREFIX)?;
-                buf = write_escaped(buf, rev, &HEADER_ESCAPE)?;
-                buf = buf.push_str(NEWLINE)?;
+            for (prefix, value) in [
+                (REVISION_PREFIX, collection.revision.as_deref()),
+                (SUBPATH_PREFIX, subpath),
+            ] {
+                if let Some(val) = value {
+                    buf = buf.push_str(prefix)?;
+                    buf = write_escaped(buf, val, &HEADER_ESCAPE)?;
+                    buf = buf.push_str(NEWLINE)?;
+                }
             }
             buf = buf.push_str(FILES_PREFIX)?;
             buf = buf.push_str(&collection.files.len().to_string())?;
@@ -217,9 +224,14 @@ fn render_digest(
         DigestFormat::Xml => {
             buf = buf.push_str(XML_REPO_START)?;
             buf = write_escaped(buf, &collection.label, &XML_SINGLE_LINE_ESCAPE)?;
-            if let Some(rev) = collection.revision.as_deref() {
-                buf = buf.push_str(XML_REVISION_ATTR)?;
-                buf = write_escaped(buf, rev, &XML_SINGLE_LINE_ESCAPE)?;
+            for (attr, value) in [
+                (XML_REVISION_ATTR, collection.revision.as_deref()),
+                (XML_SUBPATH_ATTR, subpath),
+            ] {
+                if let Some(val) = value {
+                    buf = buf.push_str(attr)?;
+                    buf = write_escaped(buf, val, &XML_SINGLE_LINE_ESCAPE)?;
+                }
             }
             buf = buf.push_str(XML_TAG_CLOSE)?;
             buf = buf.push_str(XML_DIR_START)?;
@@ -455,6 +467,7 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
 mod tests {
     use super::*;
 
+    use crate::ErrorDetail;
     use crate::core::normalized_path;
     use crate::core::policy::{
         ASCII_BYTES_PER_TOKEN, Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
@@ -473,7 +486,8 @@ mod tests {
                 .admit_file(normalized_path(file.path))?
                 .settle(Some(file.content.as_bytes()))?;
         }
-        let mut collection = selector.finish(label.to_string(), revision.map(str::to_string))?;
+        let mut collection =
+            selector.finish(label.to_string(), revision.map(str::to_string), None)?;
         collection.skipped = skipped;
         Ok(collection)
     }
@@ -547,10 +561,10 @@ mod tests {
         selector = selector
             .admit_file(normalized_path(tail_name))?
             .settle(Some(tail_content.as_bytes()))?;
-        let collection = selector.finish("repo".into(), None)?;
+        let collection = selector.finish("repo".into(), None, None)?;
         match render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
-                assert!(!err.largest.is_empty());
+                assert_ne!(err.largest, [] as [(ErrorDetail, usize); 0]);
             }
             other => panic!("expected OutputTooLarge, got {other:?}"),
         }
@@ -587,6 +601,17 @@ mod tests {
             xml_str.contains("\u{FFFD}[31mRed Alert\u{FFFD}[0m\tTabbed\r\nNewline"),
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
+
+        let mut scoped_collection = collection;
+        scoped_collection.subpath = Some(crate::core::source::Subpath::new("crates/core").unwrap());
+        let scoped_text = String::from_utf8(
+            render_collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
+        )?;
+        assert!(scoped_text.contains("Repository: repo\nSubpath: crates/core\n"));
+        let scoped_xml = String::from_utf8(
+            render_collection(&scoped_collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?.bytes,
+        )?;
+        assert!(scoped_xml.contains("<repository name=\"repo\" subpath=\"crates/core\">"));
 
         let tree_files = [FileRecord {
             path: "dir\\name/file<name>.txt",
@@ -659,6 +684,16 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 
     #[test]
     fn estimate_tokens_matches_reference_definition() {
+        // Independent reference oracle across byte distributions and lengths.
+        fn reference(bytes: &[u8]) -> usize {
+            if bytes.is_empty() {
+                return 0;
+            }
+            let ascii = bytes.iter().filter(|&&b| b < 0x80).count();
+            let lead = bytes.iter().filter(|&&b| b >= 0xC0).count();
+            (ascii / ASCII_BYTES_PER_TOKEN + lead).max(1)
+        }
+
         assert_eq!(estimate_tokens(b""), 0);
         assert_eq!(estimate_tokens(b"a"), 1);
         assert_eq!(estimate_tokens(b"abc"), 1);
@@ -669,16 +704,6 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         assert_eq!(estimate_tokens("안녕하세요".as_bytes()), 5);
         // "Hello 안녕하세요" -> 6 ASCII bytes (1 token) + 5 Korean chars (5 tokens) = 6 tokens
         assert_eq!(estimate_tokens("Hello 안녕하세요".as_bytes()), 6);
-
-        // Independent reference oracle across byte distributions and lengths.
-        fn reference(bytes: &[u8]) -> usize {
-            if bytes.is_empty() {
-                return 0;
-            }
-            let ascii = bytes.iter().filter(|&&b| b < 0x80).count();
-            let lead = bytes.iter().filter(|&&b| b >= 0xC0).count();
-            (ascii / ASCII_BYTES_PER_TOKEN + lead).max(1)
-        }
 
         for len in [1usize, 2, 3, 5, 64, 255, 4096, 4097] {
             let cycled: Vec<u8> = (0..=255u8).cycle().take(len).collect();

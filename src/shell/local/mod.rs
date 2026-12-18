@@ -11,7 +11,7 @@
 mod walk;
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,8 @@ use crate::core::error::DomainError;
 use crate::core::path::Candidate;
 use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
 use crate::core::selector::{CollectionResult, Selector};
-use crate::shell::io::{IngestError, io_error_at, read_capped_into};
+use crate::core::source::{Subpath, local_repository_name};
+use crate::shell::error::IngestError;
 use crate::shell::local::walk::Walk;
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
@@ -31,41 +32,34 @@ use crate::shell::local::walk::Walk;
 /// thread settles results in that same order, so `Selector` observes candidates in `cmp_path` order.
 pub(super) fn collect(
     root: &Path,
+    subpath: Option<&Subpath>,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
     let canonical_root = validate_root(root)?;
-    let label = repository_name(&canonical_root).to_string();
+    let label = local_repository_name(&canonical_root).to_string();
     let selector = collect_with_selector(
         &canonical_root,
+        subpath,
         output,
         exclude,
         limits,
         Selector::with_limits(limits),
     )?;
 
-    Ok(selector.finish(label, None)?)
+    Ok(selector.finish(label, None, subpath.cloned())?)
 }
 
-/// Digest label for a local repository root: its final path segment, or `root` when that is
-/// missing or not UTF-8. `Path::file_name` never yields an empty name.
-#[must_use]
-fn repository_name(root: &Path) -> &str {
-    root.file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or("root")
-}
-
-fn validate_root(root: &Path) -> Result<PathBuf, DomainError> {
+/// Resolves `root` to a canonical directory path, failing with [`DomainError::InvalidSource`]
+/// when it cannot be resolved or is not a directory.
+fn validate_root(root: &Path) -> Result<PathBuf, IngestError> {
     let root_display = root.display();
     let canonical = fs::canonicalize(root)
         .map_err(|error| DomainError::invalid_source(format!("{root_display} ({error})")))?;
     if !canonical.is_dir() {
         let display = canonical.display();
-        return Err(DomainError::invalid_source(format!(
-            "{display} is not a directory"
-        )));
+        return Err(DomainError::invalid_source(format!("{display} is not a directory")).into());
     }
     Ok(canonical)
 }
@@ -96,13 +90,14 @@ type Slot = Result<Candidate<Receiver<WorkerReply>>, IngestError>;
 /// Walks `root` in sorted order and settles each candidate into `selector` in that order.
 fn collect_with_selector(
     root: &Path,
+    subpath: Option<&Subpath>,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     limits: Limits,
     selector: Selector,
 ) -> Result<Selector, IngestError> {
     let aborted = AtomicBool::new(false);
-    let walker = Walk::new(root, output, exclude, &aborted, limits)?;
+    let walker = Walk::new(root, subpath, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
     let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
@@ -200,7 +195,7 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
         Err(err) if is_unavailable_file(&err) => {
             return Ok(ReadOutcome::Skipped);
         }
-        Err(err) => return Err(io_error_at(entry_path, &err)),
+        Err(err) => return Err(IngestError::io_at(entry_path, &err)),
     };
 
     if !meta.is_file() {
@@ -215,13 +210,16 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     let file = match fs::File::open(entry_path) {
         Ok(f) => f,
         Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
-        Err(err) => return Err(io_error_at(entry_path, &err)),
+        Err(err) => return Err(IngestError::io_at(entry_path, &err)),
     };
     let mut buf = Vec::with_capacity(capacity);
-    match read_capped_into(file, max_file_size.saturating_add(1), &mut buf) {
-        Ok(()) => Ok(ReadOutcome::Bytes(buf)),
+    match file
+        .take(max_file_size.saturating_add(1))
+        .read_to_end(&mut buf)
+    {
+        Ok(_) => Ok(ReadOutcome::Bytes(buf)),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
-        Err(err) => Err(io_error_at(entry_path, &err)),
+        Err(err) => Err(IngestError::io_at(entry_path, &err)),
     }
 }
 
@@ -293,24 +291,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn repository_name_falls_back_to_root() {
-        assert_eq!(repository_name(Path::new("a/codefeed")), "codefeed");
-        assert_eq!(repository_name(Path::new("/")), "root");
-        #[cfg(windows)]
-        assert_eq!(repository_name(Path::new("C:\\")), "root");
-        assert_eq!(repository_name(Path::new("a/..")), "root");
-        assert_eq!(repository_name(Path::new("")), "root");
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
-            assert_eq!(repository_name(path), "root");
-        }
-    }
-
     fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
-        collect(root, None, &ExcludePatterns::default(), Limits::default())
+        collect(
+            root,
+            None,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
     }
 
     #[test]
@@ -342,7 +330,7 @@ mod tests {
             fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
             fs::write(file, body)?;
         }
-        let local = collect(&root, None, &exclude, Limits::default())?;
+        let local = collect(&root, None, None, &exclude, Limits::default())?;
 
         let names: Vec<String> = entries
             .iter()
@@ -357,6 +345,7 @@ mod tests {
         let remote = archive::collect(
             tarball.as_slice(),
             "owner/repo",
+            None,
             None,
             &exclude,
             Limits::default(),
@@ -714,12 +703,13 @@ mod tests {
         let selector = collect_with_selector(
             &root,
             None,
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
             Selector::with_limits(Limits::default()),
         )?;
         let arrived: Vec<String> = selector
-            .finish("test".into(), None)?
+            .finish("test".into(), None, None)?
             .files
             .iter()
             .map(|file| file.path.to_owned())
@@ -768,6 +758,7 @@ mod tests {
             collect_with_selector(
                 &root,
                 None,
+                None,
                 &ExcludePatterns::default(),
                 Limits::default(),
                 selector,
@@ -793,6 +784,7 @@ mod tests {
 
         let err = collect_with_selector(
             &root,
+            None,
             None,
             &ExcludePatterns::default(),
             Limits::default(),
@@ -883,7 +875,7 @@ mod tests {
             Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
         )
         .unwrap();
-        let result = res.finish("t".into(), None).unwrap();
+        let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 0);
 
@@ -894,7 +886,7 @@ mod tests {
             Ok(Candidate::Valid(valid_path, reply_rx)),
         )
         .unwrap();
-        let result = res.finish("t".into(), None).unwrap();
+        let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
@@ -909,7 +901,7 @@ mod tests {
         let unstorable = dispatch(Ok(Candidate::Unstorable), &job_tx);
         assert!(matches!(unstorable, Ok(Candidate::Unstorable)));
         let res = settle(Selector::with_limits(Limits::default()), unstorable).unwrap();
-        let result = res.finish("t".into(), None).unwrap();
+        let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
     }
