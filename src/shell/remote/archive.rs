@@ -7,18 +7,16 @@ use flate2::bufread::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 
 use crate::core::archive::{
-    ScopedTarEntry, normalize_scoped_tar_entry_path, normalize_tar_entry_path, parse_pax_comment,
-    probe_tar_subpath_entry,
+    TarEntry, normalize_tar_entry_path, parse_pax_comment, probe_tar_subpath_entry,
 };
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::path::Candidate;
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
     ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
 };
 use crate::core::selector::{CollectionResult, Selector};
 use crate::core::source::Subpath;
-use crate::shell::io::{IngestError, read_capped_into};
+use crate::shell::error::IngestError;
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
 ///
@@ -51,54 +49,39 @@ pub(in crate::shell) fn collect<R: Read>(
         content_scratch.clear();
         match entry.header().entry_type() {
             EntryType::XGlobalHeader => {
-                read_capped_into(&mut entry, ARCHIVE_PAX_GLOBAL_BYTES, &mut content_scratch)
+                (&mut entry)
+                    .take(ARCHIVE_PAX_GLOBAL_BYTES)
+                    .read_to_end(&mut content_scratch)
                     .map_err(|err| meter.stream_error(&err))?;
                 parsed_revision = parsed_revision.or_else(|| parse_pax_comment(&content_scratch));
             }
             EntryType::Regular | EntryType::Continuous => {
-                let candidate = match subpath {
-                    Some(sp) => match normalize_scoped_tar_entry_path(
-                        &entry.path_bytes(),
-                        sp,
-                        exclude,
-                        limits.max_path_depth,
-                    )? {
-                        ScopedTarEntry::Matched(c) => {
-                            saw_subpath = true;
-                            Some(c)
-                        }
-                        ScopedTarEntry::SubpathPresent => {
-                            saw_subpath = true;
-                            None
-                        }
-                        ScopedTarEntry::Outside => None,
-                    },
-                    None => normalize_tar_entry_path(
-                        &entry.path_bytes(),
-                        exclude,
-                        limits.max_path_depth,
-                    )?,
-                };
-                match candidate {
-                    Some(Candidate::Unstorable) => {
+                match normalize_tar_entry_path(
+                    &entry.path_bytes(),
+                    subpath,
+                    exclude,
+                    limits.max_path_depth,
+                )? {
+                    TarEntry::Unstorable => {
+                        saw_subpath = true;
                         selector = selector.admit_unstorable();
                     }
-                    Some(Candidate::Valid(path, ())) => {
+                    TarEntry::Valid(path) => {
+                        saw_subpath = true;
                         let pending = selector.admit_file(path)?;
                         let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            read_capped_into(
-                                &mut entry,
-                                limits.max_file_size.saturating_add(1),
-                                &mut content_scratch,
-                            )
-                            .map_err(|err| meter.stream_error(&err))?;
+                            (&mut entry)
+                                .take(limits.max_file_size.saturating_add(1))
+                                .read_to_end(&mut content_scratch)
+                                .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
                         selector = pending.settle(bytes)?;
                     }
-                    None => {}
+                    TarEntry::SubpathPresent => saw_subpath = true,
+                    TarEntry::Outside => {}
                 }
             }
             EntryType::Directory | EntryType::Symlink => {
@@ -126,7 +109,7 @@ pub(in crate::shell) fn collect<R: Read>(
     }
 
     let revision = parsed_revision.or_else(|| default_reference.map(str::to_string));
-    Ok(selector.finish(label.into(), revision)?)
+    Ok(selector.finish(label.into(), revision, subpath.cloned())?)
 }
 
 /// Which stream limit a read overran. Recorded on the [`StreamMeter`] so the failure cannot be mistaken

@@ -185,6 +185,13 @@ impl Subpath {
 
 impl_str_newtype!(RepoName, GithubOwner, GitlabNamespace, GitRef, Subpath);
 
+/// Digest label for a local repository root: its final path segment, or `"root"` when that is
+/// missing or not UTF-8. `Path::file_name` never yields an empty name.
+#[must_use]
+pub(crate) fn local_repository_name(root: &Path) -> &str {
+    root.file_name().and_then(OsStr::to_str).unwrap_or("root")
+}
+
 /// Classifies and parses a remote URL into a validated [`Source`].
 ///
 /// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
@@ -455,6 +462,22 @@ impl FromStr for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_repository_name_falls_back_to_root() {
+        assert_eq!(local_repository_name(Path::new("a/codefeed")), "codefeed");
+        assert_eq!(local_repository_name(Path::new("/")), "root");
+        #[cfg(windows)]
+        assert_eq!(local_repository_name(Path::new("C:\\")), "root");
+        assert_eq!(local_repository_name(Path::new("a/..")), "root");
+        assert_eq!(local_repository_name(Path::new("")), "root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
+            assert_eq!(local_repository_name(path), "root");
+        }
+    }
 
     #[test]
     fn github_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError>

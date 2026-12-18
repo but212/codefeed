@@ -4,7 +4,7 @@
 //! both validate the file and compile its rules. No later step reads it again.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec;
@@ -15,7 +15,7 @@ use crate::core::error::DomainError;
 use crate::core::path::{AdmittedDir, Candidate, admit_dir, classify_leaf};
 use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE, compile_gitignore};
 use crate::core::source::Subpath;
-use crate::shell::io::{IngestError, io_error_at, read_capped_into, sanitized_io_error};
+use crate::shell::error::IngestError;
 
 /// Depth-first walk in file-name order. The frames are the directories on the current path, innermost last.
 /// Excluded directories are pruned here, so neither their children nor their `.gitignore` is ever read.
@@ -74,7 +74,7 @@ impl<'a> Walk<'a> {
                         ))
                         .into());
                     }
-                    Err(err) => return Err(io_error_at(&target, &err)),
+                    Err(err) => return Err(IngestError::io_at(&target, &err)),
                 };
                 if meta.is_symlink() || !meta.is_dir() {
                     return Err(DomainError::invalid_source(format!(
@@ -114,7 +114,7 @@ impl<'a> Walk<'a> {
             let name = name.as_encoded_bytes();
             let kind = entry
                 .file_type()
-                .map_err(|err| io_error_at(&entry.path(), &err))?;
+                .map_err(|err| IngestError::io_at(&entry.path(), &err))?;
             if !kind.is_dir() && !kind.is_file() {
                 continue;
             }
@@ -171,7 +171,7 @@ impl Frame {
 /// before any entry is classified.
 fn list_dir(dir: &Path, max_dir_entries: usize) -> Result<Vec<fs::DirEntry>, IngestError> {
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir).map_err(|err| io_error_at(dir, &err))? {
+    for entry in fs::read_dir(dir).map_err(|err| IngestError::io_at(dir, &err))? {
         if entries.len() >= max_dir_entries {
             return Err(DomainError::invalid_metadata(format!(
                 "directory exceeds {max_dir_entries} entries: {}",
@@ -179,7 +179,7 @@ fn list_dir(dir: &Path, max_dir_entries: usize) -> Result<Vec<fs::DirEntry>, Ing
             ))
             .into());
         }
-        entries.push(entry.map_err(|err| io_error_at(dir, &err))?);
+        entries.push(entry.map_err(|err| IngestError::io_at(dir, &err))?);
     }
     Ok(entries)
 }
@@ -208,10 +208,10 @@ fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> 
     let meta = match fs::symlink_metadata(&gitignore) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Gitignore::empty()),
-        Err(err) => return Err(io_error_at(&gitignore, &err)),
+        Err(err) => return Err(IngestError::io_at(&gitignore, &err)),
     };
     if meta.is_symlink() {
-        return Err(sanitized_io_error(
+        return Err(IngestError::sanitized_io(
             io::ErrorKind::InvalidInput,
             format!("{}: symbolic link is not followed", gitignore.display()),
         ));
@@ -220,24 +220,25 @@ fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> 
         return Ok(Gitignore::empty());
     }
     if !meta.is_file() {
-        return Err(sanitized_io_error(
+        return Err(IngestError::sanitized_io(
             io::ErrorKind::InvalidInput,
             format!("{}: not a regular file", gitignore.display()),
         ));
     }
     let capacity = usize::try_from(meta.len().min(max_file_size)).unwrap_or(0);
-    let file = fs::File::open(&gitignore).map_err(|err| io_error_at(&gitignore, &err))?;
+    let file = fs::File::open(&gitignore).map_err(|err| IngestError::io_at(&gitignore, &err))?;
     let mut bytes = Vec::with_capacity(capacity);
-    read_capped_into(file, max_file_size.saturating_add(1), &mut bytes)
-        .map_err(|err| io_error_at(&gitignore, &err))?;
+    file.take(max_file_size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| IngestError::io_at(&gitignore, &err))?;
     if (bytes.len() as u64) > max_file_size {
-        return Err(sanitized_io_error(
+        return Err(IngestError::sanitized_io(
             io::ErrorKind::FileTooLarge,
             format!("{}: file exceeds the size limit", gitignore.display()),
         ));
     }
     compile_gitignore(dir, bytes.as_slice()).map_err(|msg| {
-        sanitized_io_error(
+        IngestError::sanitized_io(
             io::ErrorKind::InvalidData,
             format!("{}: {msg}", gitignore.display()),
         )

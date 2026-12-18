@@ -1,18 +1,26 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
+use std::fmt::Display;
+use std::io::{self, Write as _};
+
 use crate::core::config::{IngestReport, RunConfig};
 use crate::core::remote::RemoteTarget;
 use crate::core::render::render_collection;
 use crate::core::source::Source;
-use crate::shell::io::IngestError;
+use crate::shell::error::IngestError;
 
 pub(crate) mod cli;
-pub(crate) mod io;
+pub(crate) mod error;
 mod local;
 mod output;
 mod remote;
 #[cfg(test)]
 mod testing;
+
+/// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
+pub(super) fn write_stderr_line(line: impl Display) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -70,12 +78,7 @@ fn ingest_from(
 
     let included_files = collection.files.len();
     let skipped_files = collection.skipped;
-    let rendered = render_collection(
-        &collection,
-        subpath,
-        config.format,
-        config.limits.max_output_size,
-    )?;
+    let rendered = render_collection(&collection, config.format, config.limits.max_output_size)?;
     output::deliver(&resolved_output, &rendered.bytes)?;
 
     Ok(IngestReport {
@@ -100,7 +103,6 @@ mod tests {
     use crate::core::error::{DomainError, ErrorDetail};
     use crate::core::remote::{Auth, RemoteProvider, api_error};
     use crate::core::source::GitRef;
-    use crate::shell::io::io_error_at;
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
 
     #[test]
@@ -241,7 +243,7 @@ mod tests {
 
         let path = Path::new("test\x1b[31m\nfile\x07.rs");
         let io_err = std_io::Error::new(std_io::ErrorKind::NotFound, "not found");
-        let err = io_error_at(path, &io_err);
+        let err = IngestError::io_at(path, &io_err);
         let msg = err.to_string();
         assert!(!msg.contains('\x1b'));
         assert!(!msg.contains('\n'));

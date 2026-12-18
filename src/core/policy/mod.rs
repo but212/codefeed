@@ -7,11 +7,6 @@ mod exclude;
 pub use exclude::ExcludePatterns;
 pub(crate) use exclude::compile_gitignore;
 
-/// Environment variables holding the GitHub token, in lookup order. The first non-empty value wins.
-pub(crate) const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-/// Environment variables holding the GitLab token, in lookup order. The first non-empty value wins.
-pub(crate) const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
-
 /// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
 ///
 /// Note: `credentials` is matched as an extension here (`*.credentials`, e.g., `aws.credentials`),

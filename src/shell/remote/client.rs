@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ureq::config::RedirectAuthHeaders;
-use ureq::http::{HeaderMap, HeaderValue, Response};
+use ureq::http::{HeaderValue, Response};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::WithoutBody;
 use ureq::{Agent, Body, RequestBuilder};
@@ -16,9 +16,10 @@ use crate::core::error::ErrorDetail;
 use crate::core::policy::{ARCHIVE_MAX_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
 use crate::core::remote::{
     Auth, RateLimitHeaders, RemoteProvider, RequestOutcome, api_error, format_bearer_token,
-    is_api_url, next_retry_delay, retry_warning,
+    is_api_url, is_html_content_type, next_retry_delay, retry_warning,
 };
-use crate::shell::io::{IngestError, write_stderr_line};
+use crate::shell::error::IngestError;
+use crate::shell::write_stderr_line;
 
 const REMOTE_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
@@ -38,16 +39,6 @@ fn build_agent() -> Agent {
     Agent::new_with_config(config)
 }
 
-fn is_html_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| {
-            let media_type = ct.split(';').next().unwrap_or(ct).trim();
-            media_type.eq_ignore_ascii_case("text/html")
-        })
-}
-
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(
     provider: RemoteProvider,
@@ -61,7 +52,11 @@ pub(super) fn stream_url(
     loop {
         let attempt = match policy.apply(agent.get(url)).call() {
             Ok(resp) if resp.status().is_success() => {
-                if is_html_content_type(resp.headers()) {
+                let content_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok());
+                if is_html_content_type(content_type) {
                     return Err(IngestError::Http(ErrorDetail::new(format!(
                         "{} returned an HTML page instead of an archive (authentication may be required)",
                         provider.label()
@@ -141,7 +136,11 @@ impl Attempt {
     fn from_result(result: Result<Response<Body>, ureq::Error>) -> Self {
         match result {
             Ok(response) => {
-                let rate_limit = read_rate_limit_headers(response.headers(), unix_now_secs());
+                let headers = response.headers();
+                let rate_limit = RateLimitHeaders::from_response(
+                    |name| headers.get(name).map(HeaderValue::as_bytes),
+                    unix_now_secs(),
+                );
                 Self::Status {
                     response,
                     rate_limit,
@@ -219,17 +218,6 @@ const fn is_retryable_transport(error: &ureq::Error) -> bool {
     )
 }
 
-/// Reads raw rate-limit header bytes from the HTTP response for core parsing.
-fn read_rate_limit_headers(headers: &HeaderMap, now_secs: u64) -> RateLimitHeaders {
-    let raw = |name: &str| headers.get(name).map(HeaderValue::as_bytes);
-    RateLimitHeaders::parse(
-        raw("retry-after"),
-        raw("x-ratelimit-remaining").or_else(|| raw("ratelimit-remaining")),
-        raw("x-ratelimit-reset").or_else(|| raw("ratelimit-reset")),
-        now_secs,
-    )
-}
-
 /// Current Unix time in seconds. A clock before the epoch maps to `u64::MAX`, so no reset is ever in the future.
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -253,10 +241,11 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use ureq::http::StatusCode;
+    use ureq::http::{HeaderMap, StatusCode};
 
-    use crate::core::policy::{GITHUB_TOKEN_ENV_VARS, MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
+    use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
     use crate::core::remote::RemoteApiError;
+    use crate::core::remote::{GITHUB_TOKEN_ENV_VARS, GITLAB_TOKEN_ENV_VARS};
     use crate::shell::testing::{MockServer, http_response};
 
     fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
@@ -278,7 +267,8 @@ mod tests {
         headers.insert("retry-after", "30".parse().expect("header value"));
         headers.insert("x-ratelimit-remaining", "0".parse().expect("header value"));
         headers.insert("x-ratelimit-reset", "123".parse().expect("header value"));
-        let parsed = read_rate_limit_headers(&headers, 0);
+        let parsed =
+            RateLimitHeaders::from_response(|name| headers.get(name).map(HeaderValue::as_bytes), 0);
         assert_eq!(
             parsed,
             RateLimitHeaders::parse(Some(b"30"), Some(b"0"), Some(b"123"), 0)
@@ -494,7 +484,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
         headers.insert("ratelimit-reset", HeaderValue::from_static("1042"));
-        let parsed = read_rate_limit_headers(&headers, 1000);
+        let parsed = RateLimitHeaders::from_response(
+            |name| headers.get(name).map(HeaderValue::as_bytes),
+            1000,
+        );
         assert_eq!(
             parsed,
             RateLimitHeaders::Limited {
@@ -554,15 +547,12 @@ mod tests {
 
         let gl_env = HashMap::from([("GITLAB_TOKEN", "gl_a"), ("GL_TOKEN", "gl_b")]);
         assert_eq!(
-            resolve_token_with(crate::core::policy::GITLAB_TOKEN_ENV_VARS, mock_env(gl_env)),
+            resolve_token_with(GITLAB_TOKEN_ENV_VARS, mock_env(gl_env)),
             Some(Zeroizing::new("Bearer gl_a".into()))
         );
         let gl_fallback = HashMap::from([("GL_TOKEN", "gl_b")]);
         assert_eq!(
-            resolve_token_with(
-                crate::core::policy::GITLAB_TOKEN_ENV_VARS,
-                mock_env(gl_fallback)
-            ),
+            resolve_token_with(GITLAB_TOKEN_ENV_VARS, mock_env(gl_fallback)),
             Some(Zeroizing::new("Bearer gl_b".into()))
         );
     }

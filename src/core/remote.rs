@@ -8,11 +8,13 @@ use httpdate::parse_http_date;
 use zeroize::Zeroizing;
 
 use crate::core::error::sanitize_single_line;
-use crate::core::policy::{
-    GITHUB_TOKEN_ENV_VARS, GITLAB_TOKEN_ENV_VARS, MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS,
-    RETRY_MAX_DELAY_MS,
-};
+use crate::core::policy::{MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS};
 use crate::core::source::{GithubOwner, GitlabNamespace, RepoName, Subpath};
+
+/// Environment variables holding the GitHub token, in lookup order. The first non-empty value wins.
+pub(crate) const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+/// Environment variables holding the GitLab token, in lookup order. The first non-empty value wins.
+pub(crate) const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
 
 const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -84,6 +86,15 @@ impl RemoteTarget<'_> {
             Self::Gitlab { .. } => RemoteProvider::Gitlab,
         }
     }
+}
+
+/// Returns `true` when a `Content-Type` header value has media type `text/html`.
+#[must_use]
+pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| {
+        let media_type = ct.split(';').next().unwrap_or(ct).trim();
+        media_type.eq_ignore_ascii_case("text/html")
+    })
 }
 
 /// Returns `true` when `url` targets the trusted API origin for `provider`.
@@ -358,6 +369,21 @@ impl RateLimitHeaders {
             Self::Limited { retry_after } => retry_after,
             Self::NotLimited => None,
         }
+    }
+
+    /// Resolves rate-limit headers from an HTTP response header lookup, preferring `x-ratelimit-*`
+    /// over GitLab's unprefixed `ratelimit-*`.
+    #[must_use]
+    pub(crate) fn from_response<'a>(
+        lookup: impl Fn(&str) -> Option<&'a [u8]>,
+        now_secs: u64,
+    ) -> Self {
+        Self::parse(
+            lookup("retry-after"),
+            lookup("x-ratelimit-remaining").or_else(|| lookup("ratelimit-remaining")),
+            lookup("x-ratelimit-reset").or_else(|| lookup("ratelimit-reset")),
+            now_secs,
+        )
     }
 }
 

@@ -38,8 +38,8 @@ pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::policy::{ExcludePatterns, Limits};
 pub use core::remote::RemoteApiError;
 pub use core::source::{GitRef, GithubOwner, GitlabNamespace, RepoName, Source, Subpath};
+pub use shell::error::IngestError;
 pub use shell::ingest;
-pub use shell::io::IngestError;
 
 #[doc(hidden)]
 pub mod cli {

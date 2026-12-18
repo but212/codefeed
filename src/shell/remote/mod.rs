@@ -10,7 +10,7 @@ use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::remote::{RemoteTarget, repository_url, tarball_url};
 use crate::core::selector::CollectionResult;
 use crate::core::source::Subpath;
-use crate::shell::io::IngestError;
+use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
 pub(super) fn collect(

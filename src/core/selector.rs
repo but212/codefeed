@@ -11,6 +11,7 @@ use memchr::memchr;
 use crate::core::error::DomainError;
 use crate::core::path::NormalizedPath;
 use crate::core::policy::{Limits, OVERFLOW_LARGEST_DIRECTORIES, OVERFLOW_LARGEST_FILES};
+use crate::core::source::Subpath;
 
 /// Raw files and metadata collected by the shell before digest rendering.
 #[derive(Debug)]
@@ -19,6 +20,7 @@ use crate::core::policy::{Limits, OVERFLOW_LARGEST_DIRECTORIES, OVERFLOW_LARGEST
 pub(crate) struct CollectionResult {
     pub(crate) label: String,
     pub(crate) revision: Option<String>,
+    pub(crate) subpath: Option<Subpath>,
     pub(crate) files: SortedFiles,
     pub(crate) skipped: usize,
 }
@@ -404,11 +406,13 @@ impl Selector {
         self,
         label: String,
         revision: Option<String>,
+        subpath: Option<Subpath>,
     ) -> Result<CollectionResult, DomainError> {
         let skipped = (self.seen_count - self.spans.len()) + self.unstorable_skipped;
         Ok(CollectionResult {
             label,
             revision,
+            subpath,
             files: SortedFiles::new(self.spans, self.path_arena, self.content_arena)?,
             skipped,
         })
@@ -613,12 +617,12 @@ mod tests {
         for (candidate, included, skipped) in cases {
             let label = format!("{candidate:?}");
             let selector = observe(Selector::with_limits(Limits::default()), candidate)?;
-            let collection = selector.finish("test".into(), None)?;
+            let collection = selector.finish("test".into(), None, None)?;
             assert_eq!(collection.files.len(), included, "{label}");
             assert_eq!(collection.skipped, skipped, "{label}");
         }
 
-        let empty = Selector::with_limits(Limits::default()).finish("test".into(), None)?;
+        let empty = Selector::with_limits(Limits::default()).finish("test".into(), None, None)?;
         assert_eq!(empty.files.len(), 0);
         assert_eq!(empty.skipped, 0);
 
@@ -633,7 +637,7 @@ mod tests {
         let selector = observations
             .into_iter()
             .try_fold(Selector::with_limits(Limits::default()), observe)?;
-        let collection = selector.finish("test".into(), None)?;
+        let collection = selector.finish("test".into(), None, None)?;
         assert_eq!(collection.files.len(), 2);
         assert_eq!(collection.skipped, 4);
         Ok(())
@@ -667,7 +671,7 @@ mod tests {
             (file("a/b", Some(b"nested".to_vec())), file("a", None)),
         ] {
             let selector = observe(Selector::with_limits(Limits::default()), first)?;
-            let collection = observe(selector, second)?.finish("test".into(), None)?;
+            let collection = observe(selector, second)?.finish("test".into(), None, None)?;
             assert_eq!(collection.files.len(), 1);
             assert_eq!(collection.files.iter().next().unwrap().path, "a/b");
             assert_eq!(collection.skipped, 1);

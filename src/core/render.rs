@@ -6,7 +6,6 @@ use crate::core::config::DigestFormat;
 use crate::core::error::DomainError;
 use crate::core::policy::ASCII_BYTES_PER_TOKEN;
 use crate::core::selector::{CollectionResult, SortedFiles};
-use crate::core::source::Subpath;
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -95,7 +94,6 @@ impl BoundedBuffer {
 /// Returns [`DomainError::OutputTooLarge`] if output exceeds `max_output_size`.
 pub(crate) fn render_collection(
     collection: &CollectionResult,
-    subpath: Option<&Subpath>,
     format: DigestFormat,
     max_output_size: u64,
 ) -> Result<RenderedDigest, DomainError> {
@@ -112,7 +110,7 @@ pub(crate) fn render_collection(
         .saturating_add(extra)
         .min(max_cap);
     let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
-    match render_digest(buf, collection, subpath, format) {
+    match render_digest(buf, collection, format) {
         Some(buf) => Ok(buf.finish()),
         None => Err(collection.files.output_too_large_error(max_output_size)),
     }
@@ -196,9 +194,9 @@ fn render_files(
 fn render_digest(
     mut buf: BoundedBuffer,
     collection: &CollectionResult,
-    subpath: Option<&Subpath>,
     format: DigestFormat,
 ) -> Option<BoundedBuffer> {
+    let subpath = collection.subpath.as_deref();
     match format {
         DigestFormat::Text => {
             buf = buf.push_str(REPOSITORY_PREFIX)?;
@@ -206,7 +204,7 @@ fn render_digest(
             buf = buf.push_str(NEWLINE)?;
             for (prefix, value) in [
                 (REVISION_PREFIX, collection.revision.as_deref()),
-                (SUBPATH_PREFIX, subpath.map(|sp| &**sp)),
+                (SUBPATH_PREFIX, subpath),
             ] {
                 if let Some(val) = value {
                     buf = buf.push_str(prefix)?;
@@ -229,7 +227,7 @@ fn render_digest(
             buf = write_escaped(buf, &collection.label, &XML_SINGLE_LINE_ESCAPE)?;
             for (attr, value) in [
                 (XML_REVISION_ATTR, collection.revision.as_deref()),
-                (XML_SUBPATH_ATTR, subpath.map(|sp| &**sp)),
+                (XML_SUBPATH_ATTR, subpath),
             ] {
                 if let Some(val) = value {
                     buf = buf.push_str(attr)?;
@@ -488,7 +486,8 @@ mod tests {
                 .admit_file(normalized_path(file.path))?
                 .settle(Some(file.content.as_bytes()))?;
         }
-        let mut collection = selector.finish(label.to_string(), revision.map(str::to_string))?;
+        let mut collection =
+            selector.finish(label.to_string(), revision.map(str::to_string), None)?;
         collection.skipped = skipped;
         Ok(collection)
     }
@@ -522,7 +521,7 @@ mod tests {
                     limit,
                     ..BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE)
                 };
-                render_digest(buf, &collection, None, format)
+                render_digest(buf, &collection, format)
             };
             let full = render_at(u64::MAX)
                 .expect("unlimited render succeeds")
@@ -562,8 +561,8 @@ mod tests {
         selector = selector
             .admit_file(normalized_path(tail_name))?
             .settle(Some(tail_content.as_bytes()))?;
-        let collection = selector.finish("repo".into(), None)?;
-        match render_collection(&collection, None, DigestFormat::Text, MAX_OUTPUT_SIZE) {
+        let collection = selector.finish("repo".into(), None, None)?;
+        match render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
                 assert!(!err.largest.is_empty());
             }
@@ -585,15 +584,14 @@ mod tests {
             0,
         )?;
 
-        let text_digest =
-            render_collection(&collection, None, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
+        let text_digest = render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
         let text_rendered = std::str::from_utf8(&text_digest.bytes)?;
         assert!(
             text_rendered.contains(raw_ansi),
             "Text format must preserve raw ANSI/control characters for LLM fidelity"
         );
 
-        let xml_digest = render_collection(&collection, None, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
+        let xml_digest = render_collection(&collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
         let xml_str = std::str::from_utf8(&xml_digest.bytes)?;
         assert!(
             !xml_str.contains('\x1b'),
@@ -604,13 +602,14 @@ mod tests {
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
 
-        let sp = Subpath::new("crates/core").unwrap();
+        let mut scoped_collection = collection.clone();
+        scoped_collection.subpath = Some(crate::core::source::Subpath::new("crates/core").unwrap());
         let scoped_text = String::from_utf8(
-            render_collection(&collection, Some(&sp), DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
+            render_collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
         )?;
         assert!(scoped_text.contains("Repository: repo\nSubpath: crates/core\n"));
         let scoped_xml = String::from_utf8(
-            render_collection(&collection, Some(&sp), DigestFormat::Xml, MAX_OUTPUT_SIZE)?.bytes,
+            render_collection(&scoped_collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?.bytes,
         )?;
         assert!(scoped_xml.contains("<repository name=\"repo\" subpath=\"crates/core\">"));
 
@@ -911,7 +910,6 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         let buf = render_digest(
             BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
             &collection,
-            None,
             format,
         )?;
         Some(String::from_utf8(buf.finish().bytes).unwrap())
@@ -937,7 +935,6 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         let buf = render_digest(
             BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
             &collection,
-            None,
             DigestFormat::Text,
         )
         .unwrap();
