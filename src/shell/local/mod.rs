@@ -22,6 +22,7 @@ use crate::core::error::DomainError;
 use crate::core::path::Candidate;
 use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
 use crate::core::selector::{CollectionResult, Selector};
+use crate::core::source::Subpath;
 use crate::shell::io::{IngestError, io_error_at, read_capped_into};
 use crate::shell::local::walk::Walk;
 
@@ -31,6 +32,7 @@ use crate::shell::local::walk::Walk;
 /// thread settles results in that same order, so `Selector` observes candidates in `cmp_path` order.
 pub(super) fn collect(
     root: &Path,
+    subpath: Option<&Subpath>,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     limits: Limits,
@@ -39,6 +41,7 @@ pub(super) fn collect(
     let label = repository_name(&canonical_root).to_string();
     let selector = collect_with_selector(
         &canonical_root,
+        subpath,
         output,
         exclude,
         limits,
@@ -96,13 +99,14 @@ type Slot = Result<Candidate<Receiver<WorkerReply>>, IngestError>;
 /// Walks `root` in sorted order and settles each candidate into `selector` in that order.
 fn collect_with_selector(
     root: &Path,
+    subpath: Option<&Subpath>,
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     limits: Limits,
     selector: Selector,
 ) -> Result<Selector, IngestError> {
     let aborted = AtomicBool::new(false);
-    let walker = Walk::new(root, output, exclude, &aborted, limits)?;
+    let walker = Walk::new(root, subpath, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
     let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
@@ -310,7 +314,13 @@ mod tests {
     }
 
     fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
-        collect(root, None, &ExcludePatterns::default(), Limits::default())
+        collect(
+            root,
+            None,
+            None,
+            &ExcludePatterns::default(),
+            Limits::default(),
+        )
     }
 
     #[test]
@@ -342,7 +352,7 @@ mod tests {
             fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
             fs::write(file, body)?;
         }
-        let local = collect(&root, None, &exclude, Limits::default())?;
+        let local = collect(&root, None, None, &exclude, Limits::default())?;
 
         let names: Vec<String> = entries
             .iter()
@@ -357,6 +367,7 @@ mod tests {
         let remote = archive::collect(
             tarball.as_slice(),
             "owner/repo",
+            None,
             None,
             &exclude,
             Limits::default(),
@@ -714,6 +725,7 @@ mod tests {
         let selector = collect_with_selector(
             &root,
             None,
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
             Selector::with_limits(Limits::default()),
@@ -768,6 +780,7 @@ mod tests {
             collect_with_selector(
                 &root,
                 None,
+                None,
                 &ExcludePatterns::default(),
                 Limits::default(),
                 selector,
@@ -793,6 +806,7 @@ mod tests {
 
         let err = collect_with_selector(
             &root,
+            None,
             None,
             &ExcludePatterns::default(),
             Limits::default(),

@@ -27,7 +27,7 @@ fn run_in(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Outp
 
 #[test]
 fn help_and_version_exit_successfully_without_ingesting() {
-    let expected_help = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--format <text|xml>] [--exclude <PATTERN>]...\n";
+    let expected_help = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...\n";
     let expected_version = format!("codefeed {}\n", env!("CARGO_PKG_VERSION"));
     let cases: [(&[&str], &str); 2] = [
         (&[".", "--help"], expected_help),
@@ -100,6 +100,7 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
         dash_stderr.contains("Wrote to stdout (1 files, 0 skipped, ~"),
         "stderr: {dash_stderr}"
     );
+
     assert!(!root.join("digest.txt").exists(), "no output file expected");
 
     let file_output = run_in(&root, ["."]);
@@ -113,6 +114,18 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
         "stdout: {file_stdout}"
     );
     assert_eq!(fs::read(root.join("digest.txt"))?, dash_output.stdout);
+
+    fs::create_dir_all(root.join("sub/nested"))?;
+    fs::write(root.join(".gitignore"), "*.log\n")?;
+    fs::write(root.join("sub/nested/keep.txt"), "scoped")?;
+    fs::write(root.join("sub/nested/drop.log"), "ignored")?;
+    let scoped = run_in(&root, [".", "-p", "sub/nested", "--output", "-"]);
+    assert!(scoped.status.success(), "output: {scoped:?}");
+    let scoped_stdout = String::from_utf8_lossy(&scoped.stdout);
+    assert!(scoped_stdout.contains("Subpath: sub/nested\n"));
+    assert!(scoped_stdout.contains("FILE: keep.txt"));
+    assert!(!scoped_stdout.contains("drop.log"));
+    assert!(!scoped_stdout.contains("visible.txt"));
     Ok(())
 }
 

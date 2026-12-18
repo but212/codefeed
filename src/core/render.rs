@@ -6,6 +6,7 @@ use crate::core::config::DigestFormat;
 use crate::core::error::DomainError;
 use crate::core::policy::ASCII_BYTES_PER_TOKEN;
 use crate::core::selector::{CollectionResult, SortedFiles};
+use crate::core::source::Subpath;
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -94,6 +95,7 @@ impl BoundedBuffer {
 /// Returns [`DomainError::OutputTooLarge`] if output exceeds `max_output_size`.
 pub(crate) fn render_collection(
     collection: &CollectionResult,
+    subpath: Option<&Subpath>,
     format: DigestFormat,
     max_output_size: u64,
 ) -> Result<RenderedDigest, DomainError> {
@@ -110,7 +112,7 @@ pub(crate) fn render_collection(
         .saturating_add(extra)
         .min(max_cap);
     let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
-    match render_digest(buf, collection, format) {
+    match render_digest(buf, collection, subpath, format) {
         Some(buf) => Ok(buf.finish()),
         None => Err(collection.files.output_too_large_error(max_output_size)),
     }
@@ -118,6 +120,7 @@ pub(crate) fn render_collection(
 
 const REPOSITORY_PREFIX: &str = "Repository: ";
 const REVISION_PREFIX: &str = "Revision: ";
+const SUBPATH_PREFIX: &str = "Subpath: ";
 const FILES_PREFIX: &str = "Files: ";
 const SKIPPED_PREFIX: &str = "\nSkipped: ";
 const DIRECTORY_HEADER: &str = "Directory structure:\n";
@@ -129,6 +132,7 @@ const METADATA_SUFFIX: &str = "\n\n";
 
 const XML_REPO_START: &str = "<repository name=\"";
 const XML_REVISION_ATTR: &str = "\" revision=\"";
+const XML_SUBPATH_ATTR: &str = "\" subpath=\"";
 const XML_TAG_CLOSE: &str = "\">\n";
 const XML_DIR_START: &str = "<directory_structure>\n";
 const XML_DIR_END: &str = "</directory_structure>\n";
@@ -192,6 +196,7 @@ fn render_files(
 fn render_digest(
     mut buf: BoundedBuffer,
     collection: &CollectionResult,
+    subpath: Option<&Subpath>,
     format: DigestFormat,
 ) -> Option<BoundedBuffer> {
     match format {
@@ -199,10 +204,15 @@ fn render_digest(
             buf = buf.push_str(REPOSITORY_PREFIX)?;
             buf = write_escaped(buf, &collection.label, &HEADER_ESCAPE)?;
             buf = buf.push_str(NEWLINE)?;
-            if let Some(rev) = collection.revision.as_deref() {
-                buf = buf.push_str(REVISION_PREFIX)?;
-                buf = write_escaped(buf, rev, &HEADER_ESCAPE)?;
-                buf = buf.push_str(NEWLINE)?;
+            for (prefix, value) in [
+                (REVISION_PREFIX, collection.revision.as_deref()),
+                (SUBPATH_PREFIX, subpath.map(|sp| &**sp)),
+            ] {
+                if let Some(val) = value {
+                    buf = buf.push_str(prefix)?;
+                    buf = write_escaped(buf, val, &HEADER_ESCAPE)?;
+                    buf = buf.push_str(NEWLINE)?;
+                }
             }
             buf = buf.push_str(FILES_PREFIX)?;
             buf = buf.push_str(&collection.files.len().to_string())?;
@@ -217,9 +227,14 @@ fn render_digest(
         DigestFormat::Xml => {
             buf = buf.push_str(XML_REPO_START)?;
             buf = write_escaped(buf, &collection.label, &XML_SINGLE_LINE_ESCAPE)?;
-            if let Some(rev) = collection.revision.as_deref() {
-                buf = buf.push_str(XML_REVISION_ATTR)?;
-                buf = write_escaped(buf, rev, &XML_SINGLE_LINE_ESCAPE)?;
+            for (attr, value) in [
+                (XML_REVISION_ATTR, collection.revision.as_deref()),
+                (XML_SUBPATH_ATTR, subpath.map(|sp| &**sp)),
+            ] {
+                if let Some(val) = value {
+                    buf = buf.push_str(attr)?;
+                    buf = write_escaped(buf, val, &XML_SINGLE_LINE_ESCAPE)?;
+                }
             }
             buf = buf.push_str(XML_TAG_CLOSE)?;
             buf = buf.push_str(XML_DIR_START)?;
@@ -507,7 +522,7 @@ mod tests {
                     limit,
                     ..BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE)
                 };
-                render_digest(buf, &collection, format)
+                render_digest(buf, &collection, None, format)
             };
             let full = render_at(u64::MAX)
                 .expect("unlimited render succeeds")
@@ -548,7 +563,7 @@ mod tests {
             .admit_file(normalized_path(tail_name))?
             .settle(Some(tail_content.as_bytes()))?;
         let collection = selector.finish("repo".into(), None)?;
-        match render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
+        match render_collection(&collection, None, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
                 assert!(!err.largest.is_empty());
             }
@@ -570,14 +585,15 @@ mod tests {
             0,
         )?;
 
-        let text_digest = render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
+        let text_digest =
+            render_collection(&collection, None, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
         let text_rendered = std::str::from_utf8(&text_digest.bytes)?;
         assert!(
             text_rendered.contains(raw_ansi),
             "Text format must preserve raw ANSI/control characters for LLM fidelity"
         );
 
-        let xml_digest = render_collection(&collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
+        let xml_digest = render_collection(&collection, None, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
         let xml_str = std::str::from_utf8(&xml_digest.bytes)?;
         assert!(
             !xml_str.contains('\x1b'),
@@ -587,6 +603,16 @@ mod tests {
             xml_str.contains("\u{FFFD}[31mRed Alert\u{FFFD}[0m\tTabbed\r\nNewline"),
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
+
+        let sp = Subpath::new("crates/core").unwrap();
+        let scoped_text = String::from_utf8(
+            render_collection(&collection, Some(&sp), DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
+        )?;
+        assert!(scoped_text.contains("Repository: repo\nSubpath: crates/core\n"));
+        let scoped_xml = String::from_utf8(
+            render_collection(&collection, Some(&sp), DigestFormat::Xml, MAX_OUTPUT_SIZE)?.bytes,
+        )?;
+        assert!(scoped_xml.contains("<repository name=\"repo\" subpath=\"crates/core\">"));
 
         let tree_files = [FileRecord {
             path: "dir\\name/file<name>.txt",
@@ -885,6 +911,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         let buf = render_digest(
             BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
             &collection,
+            None,
             format,
         )?;
         Some(String::from_utf8(buf.finish().bytes).unwrap())
@@ -910,6 +937,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         let buf = render_digest(
             BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
             &collection,
+            None,
             DigestFormat::Text,
         )
         .unwrap();

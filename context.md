@@ -13,12 +13,13 @@ Converts a local directory or public/authenticated GitHub or GitLab (`gitlab.com
 - `Source`: `Local(PathBuf)`, `Github { owner, repo, reference }` (`#[non_exhaustive]`), or `Gitlab { namespace, repo, reference }` (`#[non_exhaustive]`). Parsed via `Source::parse_os` / `FromStr`.
 - `GithubOwner`, `GitlabNamespace`, and `RepoName`: Distinct validated types for GitHub/GitLab repository coordinates (`Deref<Target = str>`), enforcing URL path safety (non-empty, not `.`/`..`, no `/`, `\`, `?`, `#`, `%`, whitespace, or ASCII control characters per segment; `GitlabNamespace` allows one or more `/`-separated segments) in [`source.rs`](src/core/source.rs).
 - `GitRef`: Validated, trimmed revision rejecting `.` and `..` (`Deref<Target = str>`).
+- `Subpath`: Validated relative directory scope (`I-07`, `Deref<Target = str>`), collapsing empty and `.` segments.
 - `OutputTarget`: `File(PathBuf)` or `Stdout`.
 - `ResolvedOutput`: Filesystem-resolved target (`shell`-private, from `resolve_output_target`).
 - `DigestFormat`: `Text` or `Xml`.
 - `ExcludePatterns`: Validated user patterns in `.gitignore` syntax, relative to source root, case-sensitive, layered after default exclusions (`.*` and `NOISE`) so `!` can re-include hidden segments or lockfiles. Blank lines and `#` comments act as identity rules; `\` matches as U+FFFD on all platforms. Validated sets can be combined in rule order with `ExcludePatterns::try_combine`.
 - `Limits`: Configurable finite resource limits (`max_file_size`, `max_output_size`, `max_file_count`, `max_path_depth`, `max_dir_entries`), defaulting to the constants in [`src/core/policy/mod.rs`](src/core/policy/mod.rs).
-- `RunConfig`: Aggregate of `source`, `output`, `format`, `exclude`, and `limits`.
+- `RunConfig`: Aggregate of `source`, `output`, `format`, `exclude`, `limits`, and optional `subpath`.
 
 ### Candidate Collection
 
@@ -67,6 +68,7 @@ All domain invariants derive from five overarching laws (extending [AGENTS.md §
 | **I-04** | L1 | `type` | `ErrorDetail::new`, `sanitize_single_line` | Idempotent sanitizing map ($\sigma \circ \sigma = \sigma$) for untrusted error/path diagnostics; `ErrorDetail::new` sanitizes at construction and shell effects (`io::Error`, `RemoteApiError`, warnings, `Wrote <PATH>`) sanitize through it. |
 | **I-05** | L3, L5 | `shell-adapter` | `shell/remote/archive.rs` (`StreamMeter`, `drain_entry`) | Shell/adapter DoS defense: one `Entries::next` call reads `<= ARCHIVE_MAX_HEADER_BYTES` via a shared-reader meter and each entry body is drained before the next call to bound `tar` extension reads; the archive budget includes bytes synthesized by `tar`'s sparse reader. |
 | **I-06** | L1 | `shell-adapter` | `RequestPolicy`, `Auth`, `api_error` (`client.rs`) | Shell/adapter boundary: only the active provider's API origin (`is_api_url(provider, url)` for `GITHUB_API_BASE_URL` or `GITLAB_API_BASE_URL`) receives tokens; `Authorization`, `X-Github-Api-Version` (GitHub only), and error `Auth` derive from a single private `RequestPolicy`. `api_error` constructs provider-specific token hints (`GITHUB_TOKEN_ENV_VARS` or `GITLAB_TOKEN_ENV_VARS` from `policy/mod.rs`) only when `Auth` is absent. |
+| **I-07** | L1, L2 | `boundary`, `type` | `Subpath` (`source.rs`), `Walk` (`walk.rs`), `archive.rs` | `Subpath` guarantees a non-empty, slash-separated relative path without leading `/`, trailing `/`, `\`, NUL, ASCII control characters, or empty/`.`/`..` segments (collapsing empty and `.` segments at construction). Local and remote pipelines re-root `AdmittedDir::root()`, exclusions, and `max_path_depth` at `Subpath`, failing fast if `Subpath` is missing or not a directory while allowing empty digests when all entries inside are filtered out. |
 
 ### 3.2 Non-Reducible Domain & Pipeline Contracts
 
@@ -99,7 +101,7 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 - `policy/`: `Limits`, limit constants, exclusions, user exclude patterns, `.gitignore` compilation, `GITHUB_TOKEN_ENV_VARS`, `GITLAB_TOKEN_ENV_VARS`.
 - `render.rs`: Text/XML formatting, escaping, tree rendering, output budget, and token estimation.
 - `selector.rs`: Candidate settlement, budget accounting, `CollectionResult`, and arena-backed `SortedFiles`.
-- `source.rs`: `Source`, `GithubOwner`, `GitlabNamespace`, `RepoName`, `GitRef`, and remote URL parsing.
+- `source.rs`: `Source`, `GithubOwner`, `GitlabNamespace`, `RepoName`, `GitRef`, `Subpath`, and remote URL parsing.
 
 ### Shell (`src/shell/`)
 
@@ -113,4 +115,4 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 
 ### Public API (`src/lib.rs`)
 
-Exports: `ingest`, `RunConfig`, `Limits`, `ExcludePatterns`, `Source`, `GitRef`, `GithubOwner`, `GitlabNamespace`, `RepoName`, `OutputTarget`, `DigestFormat`, `IngestReport`, `IngestError`, `DomainError`, `ErrorDetail`, `LimitExceededError`, `RemoteApiError`, and hidden `cli::run_cli`. All other items are `pub(crate)`.
+Exports: `ingest`, `RunConfig`, `Limits`, `ExcludePatterns`, `Source`, `GitRef`, `Subpath`, `GithubOwner`, `GitlabNamespace`, `RepoName`, `OutputTarget`, `DigestFormat`, `IngestReport`, `IngestError`, `DomainError`, `ErrorDetail`, `LimitExceededError`, `RemoteApiError`, and hidden `cli::run_cli`. All other items are `pub(crate)`.

@@ -7,6 +7,7 @@ use memchr::memchr;
 use crate::core::error::DomainError;
 use crate::core::path::{AdmittedDir, Candidate, admit_dir, classify_leaf};
 use crate::core::policy::ExcludePatterns;
+use crate::core::source::Subpath;
 
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
@@ -24,18 +25,19 @@ pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// Normalizes a raw tar entry path (strips leading `.` and the first root segment, collapses `/`
-/// and `.`, reduces `..`) and classifies it.
-///
-/// User exclusions match relative to the stripped root after free-group `..` cancellation.
-/// Returns `Err(DomainError)` on root escape (`..` past root) or NUL;
-/// `Ok(None)` if root/empty/ignored; `Candidate::Unstorable` if non-UTF-8 or over `MAX_PATH_BYTES`
-/// (and not hidden/ignored); `Ok(Some(Candidate::Valid(path, ())))` otherwise.
-pub(crate) fn normalize_tar_entry_path(
-    raw_bytes: &[u8],
-    exclude: &ExcludePatterns,
-    max_path_depth: usize,
-) -> Result<Option<Candidate>, DomainError> {
+/// Outcome of normalizing and scoping one regular tar file entry path under a [`Subpath`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScopedTarEntry {
+    /// Entry is strictly inside `subpath` and admitted/classified.
+    Matched(Candidate),
+    /// Entry is an ignored/excluded file beneath `subpath`, proving the directory exists.
+    SubpathPresent,
+    /// Entry is outside `subpath` or the archive root itself.
+    Outside,
+}
+
+/// Strips leading `.` and the first root segment, collapses `/` and `.`, and reduces `..`.
+fn reduce_tar_segments(raw_bytes: &[u8]) -> Result<Option<Vec<&[u8]>>, DomainError> {
     if memchr(0, raw_bytes).is_some() {
         return Err(DomainError::invalid_metadata(
             "Tar entry path contains NUL byte",
@@ -87,8 +89,88 @@ pub(crate) fn normalize_tar_entry_path(
             reduced.push(seg);
         }
     }
+    Ok(Some(reduced))
+}
 
+/// Strips `subpath` segments from `reduced`, returning the remaining relative segments.
+fn strip_subpath_prefix<'a, 'b>(
+    reduced: &'a [&'b [u8]],
+    subpath: &Subpath,
+) -> Option<&'a [&'b [u8]]> {
+    let mut rest = reduced;
+    for seg in subpath.split('/') {
+        let (first, tail) = rest.split_first()?;
+        if *first != seg.as_bytes() {
+            return None;
+        }
+        rest = tail;
+    }
+    Some(rest)
+}
+
+/// Normalizes a raw tar entry path (strips leading `.` and the first root segment, collapses `/`
+/// and `.`, reduces `..`) and classifies it relative to the repository root.
+pub(crate) fn normalize_tar_entry_path(
+    raw_bytes: &[u8],
+    exclude: &ExcludePatterns,
+    max_path_depth: usize,
+) -> Result<Option<Candidate>, DomainError> {
+    let Some(reduced) = reduce_tar_segments(raw_bytes)? else {
+        return Ok(None);
+    };
     classify_tar_segments(reduced.into_iter(), exclude, max_path_depth)
+}
+
+/// Normalizes a raw regular-file tar entry path under `subpath` and classifies it.
+///
+/// User exclusions and `max_path_depth` apply relative to `subpath`.
+/// Returns `Err(DomainError)` on root escape (`..` past root), NUL, or when `subpath` matches a
+/// regular file entry.
+pub(crate) fn normalize_scoped_tar_entry_path(
+    raw_bytes: &[u8],
+    subpath: &Subpath,
+    exclude: &ExcludePatterns,
+    max_path_depth: usize,
+) -> Result<ScopedTarEntry, DomainError> {
+    let Some(reduced) = reduce_tar_segments(raw_bytes)? else {
+        return Ok(ScopedTarEntry::Outside);
+    };
+    let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
+        return Ok(ScopedTarEntry::Outside);
+    };
+    if rest.is_empty() {
+        return Err(DomainError::invalid_source("subpath is not a directory"));
+    }
+    Ok(
+        match classify_tar_segments(rest.iter().copied(), exclude, max_path_depth)? {
+            Some(candidate) => ScopedTarEntry::Matched(candidate),
+            None => ScopedTarEntry::SubpathPresent,
+        },
+    )
+}
+
+/// Probes a non-regular tar entry (directory or symlink) against `subpath`.
+///
+/// Returns `Ok(true)` if `is_dir` and the entry is at or inside `subpath`.
+/// Returns `Err(DomainError::InvalidSource)` if `!is_dir` and the entry is at `subpath` itself.
+pub(crate) fn probe_tar_subpath_entry(
+    raw_bytes: &[u8],
+    is_dir: bool,
+    subpath: &Subpath,
+) -> Result<bool, DomainError> {
+    let Some(reduced) = reduce_tar_segments(raw_bytes)? else {
+        return Ok(false);
+    };
+    let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
+        return Ok(false);
+    };
+    if is_dir {
+        return Ok(true);
+    }
+    if rest.is_empty() {
+        return Err(DomainError::invalid_source("subpath is not a directory"));
+    }
+    Ok(false)
 }
 
 /// Classifies normalized tar segments into [`Option<Candidate>`].
@@ -182,12 +264,10 @@ mod tests {
                 Some(Candidate::Valid(normalized_path("lib/main.rs"), ())),
             ),
         ];
+        let norm =
+            |raw: &[u8], ex: &ExcludePatterns| normalize_tar_entry_path(raw, ex, MAX_PATH_DEPTH);
         for (raw, expected) in exclude_cases {
-            assert_eq!(
-                normalize_tar_entry_path(raw, &exclude, MAX_PATH_DEPTH).unwrap(),
-                expected,
-                "{raw:?}"
-            );
+            assert_eq!(norm(raw, &exclude).unwrap(), expected, "{raw:?}");
         }
 
         // (raw entry path, expected status). Covers root stripping, slash and `.` collapsing,
@@ -251,27 +331,16 @@ mod tests {
         ];
         let default_exclude = ExcludePatterns::default();
         for (raw, expected) in ok_cases {
-            assert_eq!(
-                normalize_tar_entry_path(raw, &default_exclude, MAX_PATH_DEPTH).unwrap(),
-                expected,
-                "{raw:?}"
-            );
+            assert_eq!(norm(raw, &default_exclude).unwrap(), expected, "{raw:?}");
         }
 
         // Rejected: root escape (`..`, `.` root) and embedded NUL
         assert_eq!(
-            normalize_tar_entry_path(b"./repo-root/src/main.rs", &default_exclude, MAX_PATH_DEPTH)
-                .unwrap(),
+            norm(b"./repo-root/src/main.rs", &default_exclude).unwrap(),
             Some(Candidate::Valid(normalized_path("src/main.rs"), ()))
         );
-        assert_eq!(
-            normalize_tar_entry_path(b"./", &default_exclude, MAX_PATH_DEPTH).unwrap(),
-            None
-        );
-        assert_eq!(
-            normalize_tar_entry_path(b"./.", &default_exclude, MAX_PATH_DEPTH).unwrap(),
-            None
-        );
+        assert_eq!(norm(b"./", &default_exclude).unwrap(), None);
+        assert_eq!(norm(b"./.", &default_exclude).unwrap(), None);
 
         let err_cases: [&[u8]; 6] = [
             b"../etc/passwd",
@@ -282,10 +351,7 @@ mod tests {
             b"repo-root\0/src/main.rs",
         ];
         for raw in err_cases {
-            assert!(
-                normalize_tar_entry_path(raw, &default_exclude, MAX_PATH_DEPTH).is_err(),
-                "{raw:?}"
-            );
+            assert!(norm(raw, &default_exclude).is_err(), "{raw:?}");
         }
 
         // The limit itself is pinned by `path::classification_corpus_is_stable`; this checks that
@@ -294,16 +360,63 @@ mod tests {
             "repo-root/{}/file.txt",
             vec!["d"; MAX_PATH_DEPTH + 1].join("/")
         );
-        let err = normalize_tar_entry_path(
-            excessive_depth_path.as_bytes(),
-            &default_exclude,
-            MAX_PATH_DEPTH,
-        )
-        .expect_err("one level past the limit must be rejected");
+        let err = norm(excessive_depth_path.as_bytes(), &default_exclude)
+            .expect_err("one level past the limit must be rejected");
         assert!(
             err.to_string()
                 .contains("path exceeds maximum directory depth"),
             "unexpected message: {err}"
         );
+
+        // Subpath scoping: segment-boundary matching, stripping, and file-vs-dir check.
+        let sp = Subpath::new("crates/core").unwrap();
+        assert_eq!(
+            normalize_scoped_tar_entry_path(
+                b"repo-root/crates/core/src/lib.rs",
+                &sp,
+                &default_exclude,
+                MAX_PATH_DEPTH
+            )
+            .unwrap(),
+            ScopedTarEntry::Matched(Candidate::Valid(normalized_path("src/lib.rs"), ()))
+        );
+        assert_eq!(
+            normalize_scoped_tar_entry_path(
+                b"repo-root/crates/core_ext/src/lib.rs",
+                &sp,
+                &default_exclude,
+                MAX_PATH_DEPTH
+            )
+            .unwrap(),
+            ScopedTarEntry::Outside
+        );
+        assert_eq!(
+            normalize_scoped_tar_entry_path(
+                b"repo-root/crates/core/Cargo.lock",
+                &sp,
+                &default_exclude,
+                MAX_PATH_DEPTH
+            )
+            .unwrap(),
+            ScopedTarEntry::SubpathPresent
+        );
+        assert!(
+            normalize_scoped_tar_entry_path(
+                b"repo-root/crates/core",
+                &sp,
+                &default_exclude,
+                MAX_PATH_DEPTH
+            )
+            .is_err()
+        );
+        assert!(probe_tar_subpath_entry(b"repo-root/crates/core/", true, &sp).unwrap());
+        assert!(!probe_tar_subpath_entry(b"repo-root/crates/core_ext/", true, &sp).unwrap());
+        assert!(probe_tar_subpath_entry(b"repo-root/crates/core", false, &sp).is_err());
+        assert!(!probe_tar_subpath_entry(b"repo-root/crates/core/link", false, &sp).unwrap());
+        let deep_dir = format!(
+            "repo-root/crates/core/{}/",
+            vec!["d"; MAX_PATH_DEPTH + 2].join("/")
+        );
+        assert!(probe_tar_subpath_entry(deep_dir.as_bytes(), true, &sp).unwrap());
     }
 }

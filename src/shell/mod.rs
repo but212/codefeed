@@ -33,14 +33,26 @@ fn ingest_from(
 ) -> Result<IngestReport, IngestError> {
     let resolved_output = output::resolve_output_target(&config.output)?;
 
+    let subpath = config.subpath.as_ref();
     let collect_remote = |target: RemoteTarget<'_>, reference: Option<&str>| {
         let base = remote_api_base.unwrap_or_else(|| target.provider().api_base_url());
-        remote::collect(base, target, reference, &config.exclude, config.limits)
+        remote::collect(
+            base,
+            target,
+            reference,
+            subpath,
+            &config.exclude,
+            config.limits,
+        )
     };
     let collection = match &config.source {
-        Source::Local(path) => {
-            local::collect(path, resolved_output.file(), &config.exclude, config.limits)?
-        }
+        Source::Local(path) => local::collect(
+            path,
+            subpath,
+            resolved_output.file(),
+            &config.exclude,
+            config.limits,
+        )?,
         Source::Github {
             owner,
             repo,
@@ -58,7 +70,12 @@ fn ingest_from(
 
     let included_files = collection.files.len();
     let skipped_files = collection.skipped;
-    let rendered = render_collection(&collection, config.format, config.limits.max_output_size)?;
+    let rendered = render_collection(
+        &collection,
+        subpath,
+        config.format,
+        config.limits.max_output_size,
+    )?;
     output::deliver(&resolved_output, &rendered.bytes)?;
 
     Ok(IngestReport {

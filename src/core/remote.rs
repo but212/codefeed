@@ -12,7 +12,7 @@ use crate::core::policy::{
     GITHUB_TOKEN_ENV_VARS, GITLAB_TOKEN_ENV_VARS, MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS,
     RETRY_MAX_DELAY_MS,
 };
-use crate::core::source::{GithubOwner, GitlabNamespace, RepoName};
+use crate::core::source::{GithubOwner, GitlabNamespace, RepoName, Subpath};
 
 const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -122,9 +122,14 @@ fn push_percent_encoded(url: &mut String, segment: &str) {
     }
 }
 
-/// Constructs the tarball download URL under `base` for the given repository and optional Git reference.
+/// Constructs the tarball download URL under `base` for the given repository, optional Git reference, and optional subpath.
 #[must_use]
-pub(crate) fn tarball_url(base: &str, target: RemoteTarget<'_>, reference: Option<&str>) -> String {
+pub(crate) fn tarball_url(
+    base: &str,
+    target: RemoteTarget<'_>,
+    reference: Option<&str>,
+    subpath: Option<&Subpath>,
+) -> String {
     match target {
         RemoteTarget::Github { owner, repo } => {
             let mut url = format!("{base}/repos/");
@@ -146,9 +151,17 @@ pub(crate) fn tarball_url(base: &str, target: RemoteTarget<'_>, reference: Optio
             push_percent_encoded(&mut url, repo);
             url.push_str("/repository/archive.tar.gz");
 
+            let mut sep = '?';
             if let Some(reference) = reference {
-                url.push_str("?sha=");
+                url.push(sep);
+                url.push_str("sha=");
                 push_percent_encoded(&mut url, reference);
+                sep = '&';
+            }
+            if let Some(subpath) = subpath {
+                url.push(sep);
+                url.push_str("path=");
+                push_percent_encoded(&mut url, subpath);
             }
             url
         }
@@ -458,7 +471,8 @@ mod tests {
             tarball_url(
                 GITHUB_API_BASE_URL,
                 gh(&owner("rust-lang"), &name("cargo")),
-                None
+                None,
+                None,
             ),
             "https://api.github.com/repos/rust-lang/cargo/tarball"
         );
@@ -466,7 +480,8 @@ mod tests {
             tarball_url(
                 GITHUB_API_BASE_URL,
                 gh(&owner("rust-lang"), &name("cargo")),
-                Some("main")
+                Some("main"),
+                None,
             ),
             "https://api.github.com/repos/rust-lang/cargo/tarball/main"
         );
@@ -474,7 +489,8 @@ mod tests {
             tarball_url(
                 GITHUB_API_BASE_URL,
                 gh(&owner("owner"), &name("repo")),
-                Some("feature/test")
+                Some("feature/test"),
+                None,
             ),
             "https://api.github.com/repos/owner/repo/tarball/feature%2Ftest"
         );
@@ -482,7 +498,8 @@ mod tests {
             tarball_url(
                 "http://127.0.0.1:8080",
                 gh(&owner("owner"), &name("repo")),
-                Some("main")
+                Some("main"),
+                None,
             ),
             "http://127.0.0.1:8080/repos/owner/repo/tarball/main"
         );
@@ -490,7 +507,8 @@ mod tests {
             tarball_url(
                 GITLAB_API_BASE_URL,
                 gl(&gl_ns("group/sub"), &name("repo")),
-                None
+                None,
+                None,
             ),
             "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz"
         );
@@ -498,9 +516,28 @@ mod tests {
             tarball_url(
                 GITLAB_API_BASE_URL,
                 gl(&gl_ns("group/sub"), &name("repo")),
-                Some("feature/1")
+                Some("feature/1"),
+                None,
             ),
             "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=feature%2F1"
+        );
+        assert_eq!(
+            tarball_url(
+                GITLAB_API_BASE_URL,
+                gl(&gl_ns("group/sub"), &name("repo")),
+                None,
+                Some(&Subpath::new("crates/core").unwrap()),
+            ),
+            "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?path=crates%2Fcore"
+        );
+        assert_eq!(
+            tarball_url(
+                GITLAB_API_BASE_URL,
+                gl(&gl_ns("group/sub"), &name("repo")),
+                Some("main"),
+                Some(&Subpath::new("crates/core").unwrap()),
+            ),
+            "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=main&path=crates%2Fcore"
         );
 
         let o = owner("o");
@@ -513,20 +550,21 @@ mod tests {
                 format!("%{byte:02X}")
             };
             assert_eq!(
-                tarball_url(GITHUB_API_BASE_URL, gh(&o, &r), Some(&c.to_string())),
+                tarball_url(GITHUB_API_BASE_URL, gh(&o, &r), Some(&c.to_string()), None),
                 format!("{PREFIX}{expected}"),
                 "{c:?}"
             );
         }
         assert_eq!(
-            tarball_url(GITHUB_API_BASE_URL, gh(&o, &r), Some("\u{e9}")),
+            tarball_url(GITHUB_API_BASE_URL, gh(&o, &r), Some("\u{e9}"), None),
             format!("{PREFIX}%C3%A9")
         );
         assert_eq!(
             tarball_url(
                 GITHUB_API_BASE_URL,
                 gh(&owner("caf\u{e9}"), &name("repo")),
-                None
+                None,
+                None,
             ),
             "https://api.github.com/repos/caf%C3%A9/repo/tarball"
         );
@@ -534,7 +572,8 @@ mod tests {
             tarball_url(
                 GITHUB_API_BASE_URL,
                 gh(&owner("a<b>"), &name("r{c}")),
-                Some("v1")
+                Some("v1"),
+                None,
             ),
             "https://api.github.com/repos/a%3Cb%3E/r%7Bc%7D/tarball/v1"
         );

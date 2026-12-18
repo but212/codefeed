@@ -9,6 +9,7 @@ mod client;
 use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::remote::{RemoteTarget, repository_url, tarball_url};
 use crate::core::selector::CollectionResult;
+use crate::core::source::Subpath;
 use crate::shell::io::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
@@ -16,13 +17,14 @@ pub(super) fn collect(
     api_base: &str,
     target: RemoteTarget<'_>,
     reference: Option<&str>,
+    subpath: Option<&Subpath>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
-    let url = tarball_url(api_base, target, reference);
+    let url = tarball_url(api_base, target, reference, subpath);
     let reader = client::stream_url(target.provider(), &url)?;
     let label = repository_url(target);
-    archive::collect(reader, label, reference, exclude, limits)
+    archive::collect(reader, label, reference, subpath, exclude, limits)
 }
 
 #[cfg(test)]
@@ -69,6 +71,7 @@ mod tests {
             &server.url(""),
             target,
             Some("main"),
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
         )
@@ -87,6 +90,7 @@ mod tests {
             &server.url(""),
             target,
             Some("feature/x"),
+            None,
             &exclude,
             Limits::default(),
         )
@@ -102,6 +106,7 @@ mod tests {
             &server.url(""),
             target,
             None,
+            None,
             &ExcludePatterns::default(),
             Limits::default(),
         ) else {
@@ -112,6 +117,7 @@ mod tests {
         let Err(http_err) = collect(
             &server.url(""),
             target,
+            None,
             None,
             &ExcludePatterns::default(),
             Limits::default(),
@@ -140,6 +146,7 @@ mod tests {
                 repo: &gl_repo,
             },
             Some("main"),
+            None,
             &exclude,
             Limits::default(),
         )
