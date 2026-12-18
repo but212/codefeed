@@ -245,7 +245,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
             "expected https://gitlab.com/<namespace>/<repo>",
         ));
     };
-    if parts.contains(&"-") {
+    if ns_parts.contains(&"-") {
         return Err(DomainError::invalid_source(
             "GitLab web paths containing '/-/' are not supported",
         ));
@@ -541,6 +541,8 @@ mod tests {
             ("https://gitlab.com/a/b/c/d/repo.git", "a/b/c/d", "repo"),
             ("https://gitlab.com:443/group/repo", "group", "repo"),
             ("HTTPS://GitLab.com/group/repo", "group", "repo"),
+            ("https://gitlab.com/group/-", "group", "-"),
+            ("https://gitlab.com/group/-.git", "group", "-"),
         ];
         for (url, expected_ns, expected_repo) in gitlab_cases {
             assert_eq!(

@@ -606,39 +606,52 @@ mod tests {
     #[test]
     fn api_error_message_is_exact_for_every_http_status_code_and_auth() {
         // Exact message the contract requires. Only an anonymous 403 or 429 carries the token hint.
-        let expected_message = |status: u16, auth: Auth, detail: &str, retry: &str| -> String {
-            const TOKEN_HINT: &str =
-                "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
-            if auth == Auth::Anonymous && matches!(status, 403 | 429) {
-                format!("HTTP {status}: {detail}{retry} {TOKEN_HINT}")
-            } else {
-                format!("HTTP {status}: {detail}{retry}")
-            }
-        };
-        for auth in [Auth::Anonymous, Auth::Token] {
-            for status in 100..=599_u16 {
-                let err = api_error(RemoteProvider::Github, status, b"x", None, auth);
-                assert_eq!(err.status(), status);
-                assert_eq!(err.retry_after(), None, "status {status} {auth:?}");
-                assert_eq!(
-                    err.to_string(),
-                    expected_message(status, auth, "x", ""),
-                    "status {status} {auth:?}"
-                );
+        let expected_message =
+            |provider: RemoteProvider, status: u16, auth: Auth, detail: &str, retry: &str| {
+                let token_hint = match provider {
+                    RemoteProvider::Github => {
+                        "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)"
+                    }
+                    RemoteProvider::Gitlab => {
+                        "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
+                    }
+                };
+                if auth == Auth::Anonymous && matches!(status, 403 | 429) {
+                    format!("HTTP {status}: {detail}{retry} {token_hint}")
+                } else {
+                    format!("HTTP {status}: {detail}{retry}")
+                }
+            };
+        for provider in [RemoteProvider::Github, RemoteProvider::Gitlab] {
+            for auth in [Auth::Anonymous, Auth::Token] {
+                for status in 100..=599_u16 {
+                    let err = api_error(provider, status, b"x", None, auth);
+                    assert_eq!(err.status(), status);
+                    assert_eq!(
+                        err.retry_after(),
+                        None,
+                        "{provider:?} status {status} {auth:?}"
+                    );
+                    assert_eq!(
+                        err.to_string(),
+                        expected_message(provider, status, auth, "x", ""),
+                        "{provider:?} status {status} {auth:?}"
+                    );
 
-                let err = api_error(
-                    RemoteProvider::Github,
-                    status,
-                    b"x",
-                    Some(Duration::from_millis(1900)),
-                    auth,
-                );
-                assert_eq!(err.retry_after(), Some(Duration::from_millis(1900)));
-                assert_eq!(
-                    err.to_string(),
-                    expected_message(status, auth, "x", " (retry available in 1s)"),
-                    "status {status} {auth:?} with retry"
-                );
+                    let err = api_error(
+                        provider,
+                        status,
+                        b"x",
+                        Some(Duration::from_millis(1900)),
+                        auth,
+                    );
+                    assert_eq!(err.retry_after(), Some(Duration::from_millis(1900)));
+                    assert_eq!(
+                        err.to_string(),
+                        expected_message(provider, status, auth, "x", " (retry available in 1s)"),
+                        "{provider:?} status {status} {auth:?} with retry"
+                    );
+                }
             }
         }
     }
