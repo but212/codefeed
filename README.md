@@ -90,7 +90,7 @@ Every entry falls into one of three disjoint outcomes ([`context.md`](context.md
 Values and enforcement: [`src/core/policy/mod.rs`](src/core/policy/mod.rs). Timeouts and retries: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **Per-entry limits skip** (counted in summary): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
-- **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (when a non-ignored candidate is reached), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `ARCHIVE_MAX_HEADER_BYTES` (even for entries that would be excluded), and `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
+- **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (when a non-ignored candidate is reached), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `MAX_ARCHIVE_HEADER_BYTES` (even for entries that would be excluded), and `MAX_ARCHIVE_BYTES`.
 - **Control-file exception**: Unsafe, unreadable, or oversized (`> MAX_FILE_SIZE`) `.gitignore` files abort the run rather than skipping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## Remote Access & Trust

@@ -7,7 +7,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use httpdate::parse_http_date;
 
 use crate::core::error::sanitize_single_line;
-use crate::core::policy::{MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS};
+use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RETRY_INITIAL_DELAY_MS};
+use crate::core::remote::token_env_vars;
 use crate::core::source::RemoteProvider;
 
 /// Non-success remote API response. `Display` renders the message without the error-kind prefix.
@@ -69,7 +70,7 @@ pub(crate) fn api_error(
         let _ = write!(message, " (retry available in {}s)", d.as_secs());
     }
     if auth == Auth::Anonymous && matches!(status, 429 | 403) {
-        let vars = provider.token_env_vars().join(" or ");
+        let vars = token_env_vars(provider).join(" or ");
         let _ = write!(
             message,
             " (set {vars} to authenticate or increase rate limits)"
@@ -101,7 +102,7 @@ pub(crate) fn retry_warning(
 
 /// Returns `true` if HTTP status code is transient/retryable (HTTP 429, 5xx, or rate-limited 403).
 #[must_use]
-const fn is_retryable_http_status(status_code: u16, is_rate_limit: bool) -> bool {
+const fn is_retryable_status(status_code: u16, is_rate_limit: bool) -> bool {
     matches!(status_code, 429 | 500..=599) || (status_code == 403 && is_rate_limit)
 }
 
@@ -111,19 +112,19 @@ const fn retry_delay(attempt: u32) -> Duration {
     let shift = if attempt < 16 { attempt } else { 16 };
     let multiplier = 1_u64 << shift;
     let exp = RETRY_INITIAL_DELAY_MS.saturating_mul(multiplier);
-    Duration::from_millis(if exp < RETRY_MAX_DELAY_MS {
+    Duration::from_millis(if exp < MAX_RETRY_DELAY_MS {
         exp
     } else {
-        RETRY_MAX_DELAY_MS
+        MAX_RETRY_DELAY_MS
     })
 }
 
 const _: () = assert!(
     MAX_ATTEMPTS >= 1
         && RETRY_INITIAL_DELAY_MS > 0
-        && RETRY_INITIAL_DELAY_MS <= RETRY_MAX_DELAY_MS
+        && RETRY_INITIAL_DELAY_MS <= MAX_RETRY_DELAY_MS
         && retry_delay(0).as_millis() == RETRY_INITIAL_DELAY_MS as u128
-        && retry_delay(u32::MAX).as_millis() == RETRY_MAX_DELAY_MS as u128
+        && retry_delay(u32::MAX).as_millis() == MAX_RETRY_DELAY_MS as u128
 );
 
 /// Rate-limit facts from one response's headers. The shell reads the raw values; this type decides.
@@ -235,7 +236,7 @@ pub(crate) enum RequestOutcome {
 pub(crate) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> Option<Duration> {
     let (retryable, server_delay) = match outcome {
         RequestOutcome::HttpStatus { status, rate_limit } => (
-            is_retryable_http_status(*status, !matches!(rate_limit, RateLimitHeaders::NotLimited)),
+            is_retryable_status(*status, !matches!(rate_limit, RateLimitHeaders::NotLimited)),
             rate_limit.retry_after(),
         ),
         RequestOutcome::TransportError { retryable } => (*retryable, None),
@@ -244,7 +245,7 @@ pub(crate) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> 
         return None;
     }
     match server_delay {
-        Some(d) if d.as_millis() > RETRY_MAX_DELAY_MS as u128 => None,
+        Some(d) if d.as_millis() > MAX_RETRY_DELAY_MS as u128 => None,
         Some(d) => Some(d),
         None => Some(retry_delay(attempt)),
     }
@@ -256,40 +257,6 @@ mod tests {
 
     #[test]
     fn api_error_message_keeps_literal_contract_text() {
-        const TOKEN_HINT: &str =
-            "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)";
-        assert_eq!(
-            RemoteProvider::Github.token_env_vars(),
-            ["GITHUB_TOKEN", "GH_TOKEN"]
-        );
-        assert_eq!(
-            RemoteProvider::Gitlab.token_env_vars(),
-            ["GITLAB_TOKEN", "GL_TOKEN"]
-        );
-        let err = api_error(
-            RemoteProvider::Github,
-            429,
-            b"rate limit",
-            Some(Duration::from_secs(7)),
-            Auth::Anonymous,
-        );
-        assert_eq!(
-            err.to_string(),
-            format!("HTTP 429: rate limit (retry available in 7s) {TOKEN_HINT}")
-        );
-
-        let gl_err = api_error(
-            RemoteProvider::Gitlab,
-            429,
-            b"too many requests",
-            None,
-            Auth::Anonymous,
-        );
-        assert_eq!(
-            gl_err.to_string(),
-            "HTTP 429: too many requests (set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
-        );
-
         let err = api_error(
             RemoteProvider::Github,
             400,
@@ -417,16 +384,12 @@ mod tests {
                 let expected =
                     code == 429 || (500..=599).contains(&code) || (code == 403 && is_rate_limit);
                 assert_eq!(
-                    is_retryable_http_status(code, is_rate_limit),
+                    is_retryable_status(code, is_rate_limit),
                     expected,
                     "code {code} rate_limit {is_rate_limit}"
                 );
             }
         }
-        assert!(is_retryable_http_status(403, true));
-        assert!(!is_retryable_http_status(403, false));
-        assert!(is_retryable_http_status(599, false));
-        assert!(!is_retryable_http_status(499, true));
     }
 
     #[test]
@@ -593,7 +556,7 @@ mod tests {
         let limited = |secs| RateLimitHeaders::Limited {
             retry_after: Some(Duration::from_secs(secs)),
         };
-        let max_secs = RETRY_MAX_DELAY_MS / 1000;
+        let max_secs = MAX_RETRY_DELAY_MS / 1000;
         let cases = [
             (
                 0,

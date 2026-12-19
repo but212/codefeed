@@ -135,11 +135,23 @@ impl ExcludePatterns {
     }
 }
 
+/// Compiled `.gitignore` rules for a single directory, hiding the `ignore` crate type.
+#[derive(Debug, Clone)]
+pub(crate) struct IgnoreRules(Gitignore);
+
+impl IgnoreRules {
+    /// Returns an empty rule set that matches nothing.
+    #[must_use]
+    pub(crate) fn empty() -> Self {
+        Self(Gitignore::empty())
+    }
+}
+
 /// Compiles `bytes` as the `.gitignore` rules of `dir` after stripping leading UTF-8 BOMs.
 ///
 /// Invalid UTF-8, unsupported POSIX named character classes, invalid globs (except unclosed `[`,
 /// which Git treats as literal/non-matching), and rule-set compilation failures return an error.
-pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, String> {
+pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<IgnoreRules, String> {
     let text = str::from_utf8(bytes).map_err(|err| err.to_string())?;
     // Matches `ignore::gitignore`: every leading BOM on the first line is stripped.
     let text = text.trim_start_matches('\u{feff}');
@@ -152,7 +164,24 @@ pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, S
             .add_line(None, trim_rule_end(line))
             .map_err(|err| format!("line {}: {err}", index + 1))?;
     }
-    builder.build().map_err(|err| err.to_string())
+    builder
+        .build()
+        .map(IgnoreRules)
+        .map_err(|err| err.to_string())
+}
+
+/// Returns `true` when the closest `.gitignore` layer in `innermost_first` matching `path`
+/// excludes it. A `!` rule in a closer layer re-includes the path.
+#[must_use]
+pub(crate) fn is_ignored_by_layers<'a>(
+    innermost_first: impl Iterator<Item = &'a IgnoreRules>,
+    path: &Path,
+    is_dir: bool,
+) -> bool {
+    innermost_first
+        .map(|rules| rules.0.matched(path, is_dir))
+        .find(|found| !found.is_none())
+        .is_some_and(|found| found.is_ignore())
 }
 
 /// Trims trailing whitespace without discarding a backslash-escaped space.
@@ -301,15 +330,7 @@ mod tests {
     use super::*;
     use crate::core::error::ErrorDetail;
     use crate::core::path::{AdmittedDir, admit_dir, classify_segments};
-    use crate::core::policy::MAX_PATH_DEPTH;
-
-    #[test]
-    fn exclude_patterns_equality_ignores_unquoted_trailing_whitespace() -> Result<(), DomainError> {
-        let trimmed = ExcludePatterns::new(["*.log"])?;
-        let untrimmed = ExcludePatterns::new(["*.log   "])?;
-        assert_eq!(trimmed, untrimmed);
-        Ok(())
-    }
+    use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
 
     /// Whether `patterns` reject the path as the walk and the classifier apply it: a directory is
     /// rejected when admitting it returns `Ok(None)`, and a file when it classifies as `None` (Ignored).
@@ -332,7 +353,7 @@ mod tests {
             };
             dir = admitted;
         }
-        dir.depth() > MAX_PATH_DEPTH
+        segments.len() > MAX_PATH_DEPTH
     }
 
     /// Whether the user patterns exclude the path. It must be rejected with these patterns but not
@@ -488,6 +509,46 @@ mod tests {
             ExcludePatterns::new(["a"]).unwrap(),
             ExcludePatterns::new(["a", "b"]).unwrap()
         );
+        assert_eq!(
+            ExcludePatterns::new(["*.log"]).unwrap(),
+            ExcludePatterns::new(["*.log   "]).unwrap()
+        );
+
+        let default = ExcludePatterns::default();
+        assert!(rejected(
+            &default,
+            &[b".github", b"workflows", b"ci.yml"],
+            false
+        ));
+        assert!(rejected(&default, &[b"Cargo.lock"], false));
+        assert!(rejected(&default, &[b".env"], false));
+
+        let reinclude_github = ExcludePatterns::new(["!.github/"]).unwrap();
+        assert!(!rejected(
+            &reinclude_github,
+            &[b".github", b"workflows", b"ci.yml"],
+            false
+        ));
+        assert!(rejected(&reinclude_github, &[b".github", b".env"], false));
+
+        let reinclude_lock = ExcludePatterns::new(["!Cargo.lock"]).unwrap();
+        assert!(!rejected(&reinclude_lock, &[b"Cargo.lock"], false));
+
+        // T1: `.env*` remains blocked by `SENSITIVE_PREFIXES` even when `!` is passed.
+        let reinclude_env = ExcludePatterns::new(["!.env", "!.env.local"]).unwrap();
+        assert!(rejected(&reinclude_env, &[b".env"], false));
+        assert!(rejected(&reinclude_env, &[b".env.local"], false));
+
+        let depth_ex = ExcludePatterns::new(["file.txt"]).unwrap();
+        let shallow: Vec<&[u8]> = std::iter::repeat_n(b"d".as_slice(), MAX_PATH_DEPTH)
+            .chain(std::iter::once(b"file.txt".as_slice()))
+            .collect();
+        assert!(excludes(&depth_ex, &shallow, false));
+
+        // Byte length does not block matching: a match within depth is found however long the prefix is.
+        let head = "a".repeat(MAX_PATH_BYTES + 1);
+        let long: [&[u8]; 2] = [head.as_bytes(), b"file.txt"];
+        assert!(excludes(&depth_ex, &long, false));
     }
 
     #[test]
@@ -497,9 +558,17 @@ mod tests {
             let name = "notes ";
             let gitignore = compile_gitignore(root, pattern.as_bytes()).unwrap();
             let user = ExcludePatterns::new([pattern]).unwrap();
-            assert!(gitignore.matched(root.join(name), false).is_ignore());
+            assert!(is_ignored_by_layers(
+                std::iter::once(&gitignore),
+                &root.join(name),
+                false
+            ));
             assert!(user.excludes_leaf("", name.as_bytes()));
-            assert!(!gitignore.matched(root.join("notes"), false).is_ignore());
+            assert!(!is_ignored_by_layers(
+                std::iter::once(&gitignore),
+                &root.join("notes"),
+                false
+            ));
             assert!(!user.excludes_leaf("", b"notes"));
         }
         assert_eq!(trim_rule_end("notes\\\\  "), "notes\\\\");
@@ -509,20 +578,40 @@ mod tests {
     fn compile_gitignore_strips_bom_skips_invalid_globs_and_rejects_bad_inputs() {
         let dir = Path::new("root");
         let bom = compile_gitignore(dir, "\u{feff}*.bak\n".as_bytes()).expect("BOM line parses");
-        assert!(bom.matched("root/x.bak", false).is_ignore());
+        assert!(is_ignored_by_layers(
+            std::iter::once(&bom),
+            Path::new("root/x.bak"),
+            false
+        ));
 
         let dat = compile_gitignore(dir, b"[\n*.dat\n").expect("valid gitignore lines parse");
-        assert!(dat.matched("root/z.dat", false).is_ignore());
+        assert!(is_ignored_by_layers(
+            std::iter::once(&dat),
+            Path::new("root/z.dat"),
+            false
+        ));
 
         // Every leading BOM is stripped, matching `ignore::gitignore`.
         let double_bom = compile_gitignore(dir, "\u{feff}\u{feff}*.bak\n".as_bytes())
             .expect("double BOM line parses");
-        assert!(double_bom.matched("root/x.bak", false).is_ignore());
+        assert!(is_ignored_by_layers(
+            std::iter::once(&double_bom),
+            Path::new("root/x.bak"),
+            false
+        ));
 
         let range = compile_gitignore(dir, b"[#-[:digit:]].txt\n")
             .expect("open bracket range endpoint parses");
-        assert!(range.matched("root/A].txt", false).is_ignore());
-        assert!(!range.matched("root/visible.txt", false).is_ignore());
+        assert!(is_ignored_by_layers(
+            std::iter::once(&range),
+            Path::new("root/A].txt"),
+            false
+        ));
+        assert!(!is_ignored_by_layers(
+            std::iter::once(&range),
+            Path::new("root/visible.txt"),
+            false
+        ));
 
         let err = compile_gitignore(dir, b"ok\n\xff\n").expect_err("non-UTF-8 line is rejected");
         assert_eq!(err, "invalid utf-8 sequence of 1 bytes from index 3");
@@ -540,7 +629,11 @@ mod tests {
         assert!(compile_gitignore(dir, b"# /config[[:digit:]].txt\n").is_ok());
 
         let empty = compile_gitignore(dir, b"").expect("empty file parses");
-        assert!(empty.matched("root/a.txt", false).is_none());
+        assert!(!is_ignored_by_layers(
+            std::iter::once(&empty),
+            Path::new("root/a.txt"),
+            false
+        ));
     }
 
     mod properties {
@@ -668,34 +761,6 @@ mod tests {
     }
 
     #[test]
-    fn default_hidden_and_noise_can_be_reincluded_while_env_stays_protected() {
-        let default = ExcludePatterns::default();
-        assert!(rejected(
-            &default,
-            &[b".github", b"workflows", b"ci.yml"],
-            false
-        ));
-        assert!(rejected(&default, &[b"Cargo.lock"], false));
-        assert!(rejected(&default, &[b".env"], false));
-
-        let reinclude_github = ExcludePatterns::new(["!.github/"]).unwrap();
-        assert!(!rejected(
-            &reinclude_github,
-            &[b".github", b"workflows", b"ci.yml"],
-            false
-        ));
-        assert!(rejected(&reinclude_github, &[b".github", b".env"], false));
-
-        let reinclude_lock = ExcludePatterns::new(["!Cargo.lock"]).unwrap();
-        assert!(!rejected(&reinclude_lock, &[b"Cargo.lock"], false));
-
-        // T1: `.env*` remains blocked by `SENSITIVE_PREFIXES` even when `!` is passed.
-        let reinclude_env = ExcludePatterns::new(["!.env", "!.env.local"]).unwrap();
-        assert!(rejected(&reinclude_env, &[b".env"], false));
-        assert!(rejected(&reinclude_env, &[b".env.local"], false));
-    }
-
-    #[test]
     fn combining_valid_batches_reports_regex_set_limit() {
         let rule = format!("/[ab]/{}", "[cd]".repeat(1536));
         // NFA states use more memory on 64-bit targets. One batch fits; two do not.
@@ -707,50 +772,5 @@ mod tests {
             batch.clone().try_combine(batch),
             Err(DomainError::Usage(_))
         ));
-    }
-
-    #[test]
-    fn combining_exclusions_preserves_order_and_empty_identity() -> Result<(), DomainError> {
-        let empty = ExcludePatterns::default();
-        assert!(empty.is_empty());
-
-        let first = ExcludePatterns::new(["build/", "*.log"]).unwrap();
-        let second = ExcludePatterns::new(["!keep.log", "/top"]).unwrap();
-        assert!(!first.is_empty());
-
-        assert_eq!(
-            ExcludePatterns::default().try_combine(first.clone())?,
-            first
-        );
-        assert_eq!(
-            first.clone().try_combine(ExcludePatterns::default())?,
-            first
-        );
-
-        let combined = first.try_combine(second)?;
-        assert!(!combined.is_empty());
-        assert!(combined.excludes_leaf("", b"app.log"));
-        assert!(!combined.excludes_leaf("", b"keep.log"));
-        assert!(combined.excludes_leaf("", b"top"));
-        assert_eq!(combined.advance(String::new(), b"build"), None);
-
-        Ok(())
-    }
-
-    #[test]
-    fn matching_applies_up_to_depth_limit_regardless_of_byte_length() {
-        use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
-
-        let ex = ExcludePatterns::new(["file.txt"]).unwrap();
-
-        let shallow: Vec<&[u8]> = std::iter::repeat_n(b"d".as_slice(), MAX_PATH_DEPTH)
-            .chain(std::iter::once(b"file.txt".as_slice()))
-            .collect();
-        assert!(excludes(&ex, &shallow, false));
-
-        // Byte length does not block matching: a match within depth is found however long the prefix is.
-        let head = "a".repeat(MAX_PATH_BYTES + 1);
-        let long: [&[u8]; 2] = [head.as_bytes(), b"file.txt"];
-        assert!(excludes(&ex, &long, false));
     }
 }

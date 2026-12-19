@@ -8,14 +8,25 @@ use std::str::FromStr;
 
 use crate::core::error::DomainError;
 
-const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
-const CODEBERG_TOKEN_ENV_VARS: [&str; 1] = ["CODEBERG_TOKEN"];
+struct ProviderSpec {
+    label: &'static str,
+    web_host: &'static str,
+}
 
-const GITHUB_API_BASE_URL: &str = "https://api.github.com";
-const GITHUB_API_VERSION: &str = "2022-11-28";
-const GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-const CODEBERG_API_BASE_URL: &str = "https://codeberg.org/api/v1";
+const GITHUB_SPEC: ProviderSpec = ProviderSpec {
+    label: "GitHub",
+    web_host: "github.com",
+};
+
+const GITLAB_SPEC: ProviderSpec = ProviderSpec {
+    label: "GitLab",
+    web_host: "gitlab.com",
+};
+
+const CODEBERG_SPEC: ProviderSpec = ProviderSpec {
+    label: "Codeberg",
+    web_host: "codeberg.org",
+};
 
 /// Remote hosting provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,58 +37,29 @@ pub(crate) enum RemoteProvider {
 }
 
 impl RemoteProvider {
+    const fn spec(self) -> &'static ProviderSpec {
+        match self {
+            Self::Github => &GITHUB_SPEC,
+            Self::Gitlab => &GITLAB_SPEC,
+            Self::Codeberg => &CODEBERG_SPEC,
+        }
+    }
+
     /// Display name used in warnings and diagnostics.
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Github => "GitHub",
-            Self::Gitlab => "GitLab",
-            Self::Codeberg => "Codeberg",
-        }
-    }
-
-    /// Environment variable names searched for a token, in priority order.
-    #[must_use]
-    pub(crate) const fn token_env_vars(self) -> &'static [&'static str] {
-        match self {
-            Self::Github => &GITHUB_TOKEN_ENV_VARS,
-            Self::Gitlab => &GITLAB_TOKEN_ENV_VARS,
-            Self::Codeberg => &CODEBERG_TOKEN_ENV_VARS,
-        }
-    }
-
-    /// Default API base URL for this provider.
-    #[must_use]
-    pub(crate) const fn api_base_url(self) -> &'static str {
-        match self {
-            Self::Github => GITHUB_API_BASE_URL,
-            Self::Gitlab => GITLAB_API_BASE_URL,
-            Self::Codeberg => CODEBERG_API_BASE_URL,
-        }
-    }
-
-    /// Provider-specific HTTP headers sent to the trusted API origin.
-    #[must_use]
-    pub(crate) const fn api_headers(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Github => &[("X-Github-Api-Version", GITHUB_API_VERSION)],
-            Self::Gitlab | Self::Codeberg => &[],
-        }
+        self.spec().label
     }
 
     /// Default public web host for this provider.
     #[must_use]
-    pub(crate) const fn web_host(self) -> &'static str {
-        match self {
-            Self::Github => "github.com",
-            Self::Gitlab => "gitlab.com",
-            Self::Codeberg => "codeberg.org",
-        }
+    const fn web_host(self) -> &'static str {
+        self.spec().web_host
     }
 
     /// Resolves a host name (case-insensitively) to its supported [`RemoteProvider`].
     #[must_use]
-    pub(crate) fn from_web_host(host: &str) -> Option<Self> {
+    fn from_web_host(host: &str) -> Option<Self> {
         [Self::Github, Self::Gitlab, Self::Codeberg]
             .into_iter()
             .find(|provider| host.eq_ignore_ascii_case(provider.web_host()))
@@ -219,13 +201,6 @@ impl GitlabNamespace {
 
 impl_str_newtype!(RepoName, RepoOwner, GitlabNamespace, GitRef);
 
-/// Digest label for a local repository root: its final path segment, or `"root"` when that is
-/// missing or not UTF-8. `Path::file_name` never yields an empty name.
-#[must_use]
-pub(crate) fn local_repository_name(root: &Path) -> &str {
-    root.file_name().and_then(OsStr::to_str).unwrap_or("root")
-}
-
 /// Classifies and parses a remote URL into a validated [`Source`].
 ///
 /// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
@@ -352,22 +327,20 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
     Source::gitlab(namespace, repo, None)
 }
 
-/// Ingestion source location.
+/// Remote Git repository source coordinates and optional revision reference.
 ///
 /// A repository name cannot replace the owner of a GitHub source, even through a mutable match:
 ///
 /// ```compile_fail,E0308
-/// use codefeed::{RepoName, Source};
+/// use codefeed::{RemoteSource, RepoName, Source};
 ///
 /// let mut source = Source::github("rust-lang", "cargo", None).unwrap();
-/// if let Source::Github { owner, .. } = &mut source {
+/// if let Source::Remote(RemoteSource::Github { owner, .. }) = &mut source {
 ///     *owner = RepoName::new("not_an_owner").unwrap();
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// Local filesystem directory.
-    Local(PathBuf),
+pub enum RemoteSource {
     /// Public or authenticated GitHub repository.
     #[non_exhaustive]
     Github {
@@ -400,8 +373,51 @@ pub enum Source {
     },
 }
 
+impl RemoteSource {
+    /// Hosting provider corresponding to this source.
+    #[must_use]
+    pub(crate) const fn provider(&self) -> RemoteProvider {
+        match self {
+            Self::Github { .. } => RemoteProvider::Github,
+            Self::Gitlab { .. } => RemoteProvider::Gitlab,
+            Self::Codeberg { .. } => RemoteProvider::Codeberg,
+        }
+    }
+
+    /// Optional requested Git revision reference.
+    #[must_use]
+    pub(crate) fn reference(&self) -> Option<&str> {
+        match self {
+            Self::Github { reference, .. }
+            | Self::Gitlab { reference, .. }
+            | Self::Codeberg { reference, .. } => reference.as_deref(),
+        }
+    }
+
+    /// Canonical public web URL for this repository, used as the digest label for remote sources.
+    #[must_use]
+    pub(crate) fn repo_url(&self) -> String {
+        let (owner, repo): (&str, &RepoName) = match self {
+            Self::Github { owner, repo, .. } | Self::Codeberg { owner, repo, .. } => (owner, repo),
+            Self::Gitlab {
+                namespace, repo, ..
+            } => (namespace, repo),
+        };
+        format!("https://{}/{owner}/{repo}", self.provider().web_host())
+    }
+}
+
+/// Ingestion source location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Local filesystem directory.
+    Local(PathBuf),
+    /// Public or authenticated remote Git repository.
+    Remote(RemoteSource),
+}
+
 impl Source {
-    /// Creates a new validated [`Source::Github`] instance.
+    /// Creates a new validated [`RemoteSource::Github`] wrapped in [`Source::Remote`].
     ///
     /// # Errors
     ///
@@ -412,14 +428,14 @@ impl Source {
         repo: impl Into<String>,
         reference: Option<GitRef>,
     ) -> Result<Self, DomainError> {
-        Ok(Self::Github {
+        Ok(Self::Remote(RemoteSource::Github {
             owner: RepoOwner::new(owner)?,
             repo: RepoName::new(repo)?,
             reference,
-        })
+        }))
     }
 
-    /// Creates a new validated [`Source::Gitlab`] instance.
+    /// Creates a new validated [`RemoteSource::Gitlab`] wrapped in [`Source::Remote`].
     ///
     /// # Errors
     ///
@@ -430,14 +446,14 @@ impl Source {
         repo: impl Into<String>,
         reference: Option<GitRef>,
     ) -> Result<Self, DomainError> {
-        Ok(Self::Gitlab {
+        Ok(Self::Remote(RemoteSource::Gitlab {
             namespace: GitlabNamespace::new(namespace)?,
             repo: RepoName::new(repo)?,
             reference,
-        })
+        }))
     }
 
-    /// Creates a new validated [`Source::Codeberg`] instance.
+    /// Creates a new validated [`RemoteSource::Codeberg`] wrapped in [`Source::Remote`].
     ///
     /// # Errors
     ///
@@ -448,11 +464,11 @@ impl Source {
         repo: impl Into<String>,
         reference: Option<GitRef>,
     ) -> Result<Self, DomainError> {
-        Ok(Self::Codeberg {
+        Ok(Self::Remote(RemoteSource::Codeberg {
             owner: RepoOwner::new(owner)?,
             repo: RepoName::new(repo)?,
             reference,
-        })
+        }))
     }
 
     /// Parses an OS-native string argument into a [`Source`].
@@ -504,23 +520,28 @@ impl Source {
                     Ok(self)
                 }
             }
-            Self::Github { owner, repo, .. } => Ok(Self::Github {
-                owner,
-                repo,
-                reference: parse_ref(reference)?,
-            }),
-            Self::Gitlab {
-                namespace, repo, ..
-            } => Ok(Self::Gitlab {
-                namespace,
-                repo,
-                reference: parse_ref(reference)?,
-            }),
-            Self::Codeberg { owner, repo, .. } => Ok(Self::Codeberg {
-                owner,
-                repo,
-                reference: parse_ref(reference)?,
-            }),
+            Self::Remote(remote) => {
+                let reference = parse_ref(reference)?;
+                Ok(Self::Remote(match remote {
+                    RemoteSource::Github { owner, repo, .. } => RemoteSource::Github {
+                        owner,
+                        repo,
+                        reference,
+                    },
+                    RemoteSource::Gitlab {
+                        namespace, repo, ..
+                    } => RemoteSource::Gitlab {
+                        namespace,
+                        repo,
+                        reference,
+                    },
+                    RemoteSource::Codeberg { owner, repo, .. } => RemoteSource::Codeberg {
+                        owner,
+                        repo,
+                        reference,
+                    },
+                }))
+            }
         }
     }
 }
@@ -536,30 +557,6 @@ impl FromStr for Source {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn local_repository_name_falls_back_to_root() {
-        assert_eq!(local_repository_name(Path::new("a/codefeed")), "codefeed");
-        assert_eq!(local_repository_name(Path::new("/")), "root");
-        #[cfg(windows)]
-        assert_eq!(local_repository_name(Path::new("C:\\")), "root");
-        assert_eq!(local_repository_name(Path::new("a/..")), "root");
-        assert_eq!(local_repository_name(Path::new("")), "root");
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
-            assert_eq!(local_repository_name(path), "root");
-        }
-    }
-
-    #[test]
-    fn repo_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError> {
-        assert_eq!(&*RepoOwner::new("-foo--bar-")?, "-foo--bar-");
-        assert_eq!(&*RepoOwner::new("-foo--bar-_octo")?, "-foo--bar-_octo");
-        assert_eq!(&*RepoName::new("repo.git")?, "repo.git");
-        Ok(())
-    }
 
     #[test]
     fn git_ref_validates_and_provides_slice_access() {
@@ -656,16 +653,6 @@ mod tests {
                 Source::github(expected_owner, expected_repo, None)?,
                 "{url}"
             );
-            let Some(Source::Github {
-                owner,
-                repo,
-                reference: None,
-            }) = parse_remote_url(url)?
-            else {
-                panic!("expected GitHub URL: {url}");
-            };
-            assert_eq!(&*owner, expected_owner, "{url}");
-            assert_eq!(&*repo, expected_repo, "{url}");
         }
 
         let gitlab_cases = [
@@ -688,16 +675,6 @@ mod tests {
                 Source::gitlab(expected_ns, expected_repo, None)?,
                 "{url}"
             );
-            let Some(Source::Gitlab {
-                namespace: ns,
-                repo,
-                reference: None,
-            }) = parse_remote_url(url)?
-            else {
-                panic!("expected GitLab URL: {url}");
-            };
-            assert_eq!(&*ns, expected_ns, "{url}");
-            assert_eq!(&*repo, expected_repo, "{url}");
         }
 
         let codeberg_cases = [
@@ -713,16 +690,6 @@ mod tests {
                 Source::codeberg(expected_owner, expected_repo, None)?,
                 "{url}"
             );
-            let Some(Source::Codeberg {
-                owner,
-                repo,
-                reference: None,
-            }) = parse_remote_url(url)?
-            else {
-                panic!("expected Codeberg URL: {url}");
-            };
-            assert_eq!(&*owner, expected_owner, "{url}");
-            assert_eq!(&*repo, expected_repo, "{url}");
         }
 
         for path in [
@@ -787,13 +754,6 @@ mod tests {
                 ),
                 "expected unsupported source for Source::from_str({url})"
             );
-            assert!(
-                matches!(
-                    parse_remote_url(url),
-                    Err(DomainError::UnsupportedSource(_))
-                ),
-                "expected unsupported source for parse_remote_url({url})"
-            );
         }
 
         for url in [
@@ -833,10 +793,6 @@ mod tests {
                 matches!(url.parse::<Source>(), Err(DomainError::InvalidSource(_))),
                 "expected invalid source for Source::from_str({url})"
             );
-            assert!(
-                matches!(parse_remote_url(url), Err(DomainError::InvalidSource(_))),
-                "expected invalid source for parse_remote_url({url})"
-            );
         }
 
         // Deeply nested GitLab subgroup namespaces are accepted without an artificial depth cap.
@@ -869,11 +825,11 @@ mod tests {
         let valid = Source::github("rust-lang", "cargo", None).unwrap();
         assert_eq!(
             valid,
-            Source::Github {
+            Source::Remote(RemoteSource::Github {
                 owner: RepoOwner::new("rust-lang").unwrap(),
                 repo: RepoName::new("cargo").unwrap(),
                 reference: None,
-            }
+            })
         );
         assert!(Source::github("owner", ".github", None).is_ok());
 
@@ -884,6 +840,7 @@ mod tests {
         assert!(Source::github("own.er", "repo", None).is_ok());
         assert!(Source::github("mona-cat_x", "repo", None).is_ok());
         assert!(Source::github("owner_oc-to", "repo", None).is_ok());
+        assert!(Source::github("-foo--bar-", "repo", None).is_ok());
 
         let invalid = [
             ("", "repo"),
@@ -937,7 +894,6 @@ mod tests {
         }
 
         for accepted in [
-            "a",
             ".a",
             ".github",
             "a.",

@@ -5,18 +5,17 @@ use std::io::Read;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ureq::Agent;
 use ureq::config::RedirectAuthHeaders;
 use ureq::http::HeaderValue;
 use ureq::tls::{RootCerts, TlsConfig};
-use ureq::typestate::WithoutBody;
-use ureq::{Agent, RequestBuilder};
 use zeroize::Zeroizing;
 
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::policy::{ARCHIVE_MAX_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
+use crate::core::policy::{MAX_ARCHIVE_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
 use crate::core::remote::{
-    Auth, RateLimitHeaders, RequestOutcome, api_error, format_bearer_token, is_api_url,
-    next_retry_delay, retry_warning,
+    RateLimitHeaders, RequestOutcome, RequestPolicy, api_error, next_retry_delay,
+    resolve_token_with, retry_warning, token_env_vars,
 };
 use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
@@ -32,7 +31,7 @@ fn build_agent() -> Agent {
         .timeout_resolve(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
         .timeout_connect(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
         .timeout_recv_response(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
-        .timeout_recv_body(Some(Duration::from_secs(ARCHIVE_MAX_SECS)))
+        .timeout_recv_body(Some(Duration::from_secs(MAX_ARCHIVE_SECS)))
         .http_status_as_error(false)
         .tls_config(tls)
         .build();
@@ -67,10 +66,14 @@ pub(super) fn stream_url(
     let agent = build_agent();
     let mut attempt_count = 0_u32;
     let policy = RequestPolicy::new(provider, url, || {
-        resolve_token_with(provider.token_env_vars(), |k| env::var(k).ok())
+        resolve_token_with(token_env_vars(provider), |k| env::var(k).ok())
     });
     loop {
-        let attempt = match policy.apply(agent.get(url)).call() {
+        let mut req = agent.get(url);
+        for (name, value) in policy.headers() {
+            req = req.header(name, value);
+        }
+        let attempt = match req.call() {
             Ok(resp) if resp.status().is_success() => {
                 let content_type = resp
                     .headers()
@@ -149,51 +152,6 @@ pub(super) fn stream_url(
     }
 }
 
-/// Origin-bound request policy pairing `Auth` with the headers permitted for that origin (I-06).
-enum RequestPolicy {
-    Api {
-        provider: RemoteProvider,
-        token: Option<Zeroizing<String>>,
-    },
-    External,
-}
-
-impl RequestPolicy {
-    fn new(
-        provider: RemoteProvider,
-        url: &str,
-        resolve_token: impl FnOnce() -> Option<Zeroizing<String>>,
-    ) -> Self {
-        if is_api_url(provider, url) {
-            Self::Api {
-                provider,
-                token: resolve_token(),
-            }
-        } else {
-            Self::External
-        }
-    }
-
-    const fn auth(&self) -> Auth {
-        match self {
-            Self::Api { token: Some(_), .. } => Auth::Token,
-            Self::Api { token: None, .. } | Self::External => Auth::Anonymous,
-        }
-    }
-
-    fn apply(&self, mut request: RequestBuilder<WithoutBody>) -> RequestBuilder<WithoutBody> {
-        if let Self::Api { provider, token } = self {
-            for (name, value) in provider.api_headers() {
-                request = request.header(*name, *value);
-            }
-            if let Some(token) = token {
-                request = request.header("Authorization", token.as_str());
-            }
-        }
-        request
-    }
-}
-
 /// Returns `true` when a `Content-Type` header value has media type `text/html`.
 fn is_html_content_type(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|ct| {
@@ -216,25 +174,13 @@ fn unix_now_secs() -> u64 {
         .map_or(u64::MAX, |now| now.as_secs())
 }
 
-fn resolve_token_with<F>(env_vars: &[&str], mut lookup: F) -> Option<Zeroizing<String>>
-where
-    F: FnMut(&str) -> Option<String>,
-{
-    env_vars.iter().find_map(|key| {
-        let raw = Zeroizing::new(lookup(key)?);
-        format_bearer_token(&raw)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use std::collections::HashMap;
-
     use ureq::http::{HeaderMap, StatusCode};
 
-    use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
+    use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS};
     use crate::core::remote::RemoteApiError;
     use crate::shell::testing::{MockServer, http_response};
 
@@ -243,12 +189,6 @@ mod tests {
             panic!("{context}: expected Api error, got {err}");
         };
         api
-    }
-
-    fn header_str<'a>(headers: Option<&'a ureq::http::HeaderMap>, name: &str) -> Option<&'a str> {
-        headers
-            .and_then(|h| h.get(name))
-            .and_then(|v| v.to_str().ok())
     }
 
     #[test]
@@ -297,7 +237,7 @@ mod tests {
             }
             assert!(
                 api.retry_after()
-                    .is_some_and(|delay| delay.as_millis() > u128::from(RETRY_MAX_DELAY_MS)),
+                    .is_some_and(|delay| delay.as_millis() > u128::from(MAX_RETRY_DELAY_MS)),
                 "{value}: requested delay was discarded"
             );
             if let Some(expected) = expected_message {
@@ -356,7 +296,7 @@ mod tests {
         // (case, response, status, exact message): a 4xx is terminal, with or without remaining quota.
         let token_hint = format!(
             "(set {} to authenticate or increase rate limits)",
-            RemoteProvider::Github.token_env_vars().join(" or ")
+            token_env_vars(RemoteProvider::Github).join(" or ")
         );
         let cases = [
             (
@@ -495,59 +435,7 @@ mod tests {
         assert_eq!(timeouts.recv_response, bounded);
         assert_eq!(
             timeouts.recv_body,
-            Some(Duration::from_secs(ARCHIVE_MAX_SECS))
-        );
-    }
-
-    #[test]
-    fn resolves_token_with_correct_precedence_and_trimming() {
-        let mock_env = |map: HashMap<&'static str, &'static str>| {
-            move |key: &str| map.get(key).copied().map(String::from)
-        };
-
-        let gh_vars = RemoteProvider::Github.token_env_vars();
-        let gl_vars = RemoteProvider::Gitlab.token_env_vars();
-        let cb_vars = RemoteProvider::Codeberg.token_env_vars();
-
-        let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
-        assert_eq!(
-            resolve_token_with(gh_vars, mock_env(env)),
-            Some(Zeroizing::new("Bearer token_a".into()))
-        );
-
-        let env = HashMap::from([("GH_TOKEN", "token_b")]);
-        assert_eq!(
-            resolve_token_with(gh_vars, mock_env(env)),
-            Some(Zeroizing::new("Bearer token_b".into()))
-        );
-
-        let env = HashMap::from([("GITHUB_TOKEN", "   "), ("GH_TOKEN", "valid_token")]);
-        assert_eq!(
-            resolve_token_with(gh_vars, mock_env(env)),
-            Some(Zeroizing::new("Bearer valid_token".into()))
-        );
-
-        let env = HashMap::from([("GITHUB_TOKEN", "")]);
-        assert_eq!(resolve_token_with(gh_vars, mock_env(env)), None);
-
-        let env = HashMap::new();
-        assert_eq!(resolve_token_with(gh_vars, mock_env(env)), None);
-
-        let gl_env = HashMap::from([("GITLAB_TOKEN", "gl_a"), ("GL_TOKEN", "gl_b")]);
-        assert_eq!(
-            resolve_token_with(gl_vars, mock_env(gl_env)),
-            Some(Zeroizing::new("Bearer gl_a".into()))
-        );
-        let gl_fallback = HashMap::from([("GL_TOKEN", "gl_b")]);
-        assert_eq!(
-            resolve_token_with(gl_vars, mock_env(gl_fallback)),
-            Some(Zeroizing::new("Bearer gl_b".into()))
-        );
-
-        let cb_env = HashMap::from([("CODEBERG_TOKEN", "cb_tok")]);
-        assert_eq!(
-            resolve_token_with(cb_vars, mock_env(cb_env)),
-            Some(Zeroizing::new("Bearer cb_tok".into()))
+            Some(Duration::from_secs(MAX_ARCHIVE_SECS))
         );
     }
 
@@ -585,92 +473,6 @@ mod tests {
         assert!(
             !req2.to_ascii_lowercase().contains("authorization"),
             "redirected request must not contain authorization header: {req2}"
-        );
-    }
-
-    #[test]
-    fn remote_client_request_headers_for_api_and_non_api_origin() {
-        const GH_API_URL: &str = "https://api.github.com/repos/foo/bar/tarball";
-        const GL_API_URL: &str =
-            "https://gitlab.com/api/v4/projects/group%2Frepo/repository/archive.tar.gz";
-        const NON_API_URL: &str = "https://codeload.github.com/foo/bar/tar.gz";
-
-        let agent = build_agent();
-        let auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
-
-        let policy_with = |provider, url| RequestPolicy::new(provider, url, || auth_header.clone());
-        assert_eq!(
-            policy_with(RemoteProvider::Github, NON_API_URL).auth(),
-            Auth::Anonymous
-        );
-        assert_eq!(
-            policy_with(RemoteProvider::Github, GL_API_URL).auth(),
-            Auth::Anonymous
-        );
-        assert_eq!(
-            policy_with(RemoteProvider::Gitlab, GH_API_URL).auth(),
-            Auth::Anonymous
-        );
-        let non_api =
-            policy_with(RemoteProvider::Github, NON_API_URL).apply(agent.get(NON_API_URL));
-        let non_api_headers = non_api.headers_ref();
-        assert_eq!(non_api_headers.and_then(|h| h.get("Authorization")), None);
-        assert_eq!(
-            non_api_headers.and_then(|h| h.get("X-Github-Api-Version")),
-            None
-        );
-
-        assert_eq!(
-            policy_with(RemoteProvider::Github, GH_API_URL).auth(),
-            Auth::Token
-        );
-        let github_api =
-            policy_with(RemoteProvider::Github, GH_API_URL).apply(agent.get(GH_API_URL));
-        let github_headers = github_api.headers_ref();
-        assert_eq!(
-            header_str(github_headers, "Authorization"),
-            Some("Bearer test_token")
-        );
-        assert_eq!(
-            header_str(github_headers, "X-Github-Api-Version"),
-            Some("2022-11-28")
-        );
-
-        assert_eq!(
-            policy_with(RemoteProvider::Gitlab, GL_API_URL).auth(),
-            Auth::Token
-        );
-        let gitlab_api =
-            policy_with(RemoteProvider::Gitlab, GL_API_URL).apply(agent.get(GL_API_URL));
-        let gitlab_headers = gitlab_api.headers_ref();
-        assert_eq!(
-            header_str(gitlab_headers, "Authorization"),
-            Some("Bearer test_token")
-        );
-        assert_eq!(
-            gitlab_headers.and_then(|h| h.get("X-Github-Api-Version")),
-            None
-        );
-
-        let policy_without = |provider, url| RequestPolicy::new(provider, url, || None);
-        assert_eq!(
-            policy_without(RemoteProvider::Github, NON_API_URL).auth(),
-            Auth::Anonymous
-        );
-        assert_eq!(
-            policy_without(RemoteProvider::Github, GH_API_URL).auth(),
-            Auth::Anonymous
-        );
-        let api_no_auth =
-            policy_without(RemoteProvider::Github, GH_API_URL).apply(agent.get(GH_API_URL));
-        let api_no_auth_headers = api_no_auth.headers_ref();
-        assert_eq!(
-            api_no_auth_headers.and_then(|h| h.get("Authorization")),
-            None
-        );
-        assert_eq!(
-            header_str(api_no_auth_headers, "X-Github-Api-Version"),
-            Some("2022-11-28")
         );
     }
 }

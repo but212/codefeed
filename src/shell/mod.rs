@@ -1,8 +1,8 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
 use crate::core::config::{IngestReport, RunConfig};
-use crate::core::remote::RemoteTarget;
-use crate::core::render::render_collection;
+use crate::core::remote::api_base_url;
+use crate::core::render;
 use crate::core::source::Source;
 use crate::shell::error::IngestError;
 
@@ -32,20 +32,9 @@ fn ingest_from(
     config: &RunConfig,
     remote_api_base: Option<&str>,
 ) -> Result<IngestReport, IngestError> {
-    let resolved_output = output::resolve_output_target(&config.output)?;
+    let resolved_output = output::resolve(&config.output)?;
 
     let subpath = config.subpath.as_ref();
-    let collect_remote = |target: RemoteTarget<'_>, reference: Option<&str>| {
-        let base = remote_api_base.unwrap_or_else(|| target.provider().api_base_url());
-        remote::collect(
-            base,
-            target,
-            reference,
-            subpath,
-            &config.exclude,
-            config.limits,
-        )
-    };
     let collection = match &config.source {
         Source::Local(path) => local::collect(
             path,
@@ -54,29 +43,15 @@ fn ingest_from(
             &config.exclude,
             config.limits,
         )?,
-        Source::Github {
-            owner,
-            repo,
-            reference,
-        } => collect_remote(RemoteTarget::Github { owner, repo }, reference.as_deref())?,
-        Source::Gitlab {
-            namespace,
-            repo,
-            reference,
-        } => collect_remote(
-            RemoteTarget::Gitlab { namespace, repo },
-            reference.as_deref(),
-        )?,
-        Source::Codeberg {
-            owner,
-            repo,
-            reference,
-        } => collect_remote(RemoteTarget::Codeberg { owner, repo }, reference.as_deref())?,
+        Source::Remote(remote_source) => {
+            let base = remote_api_base.unwrap_or_else(|| api_base_url(remote_source.provider()));
+            remote::collect(base, remote_source, subpath, &config.exclude, config.limits)?
+        }
     };
 
     let included_files = collection.files.len();
     let skipped_files = collection.skipped;
-    let rendered = render_collection(&collection, config.format, config.limits.max_output_size)?;
+    let rendered = render::collection(&collection, config.format, config.limits.max_output_size)?;
     output::deliver(&resolved_output, &rendered.bytes)?;
 
     Ok(IngestReport {
@@ -148,17 +123,12 @@ mod tests {
         let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&tarball));
         let owner = RepoOwner::new("owner")?;
         let repo = RepoName::new("repo")?;
-        let remote = remote::collect(
-            &server.url(""),
-            RemoteTarget::Github {
-                owner: &owner,
-                repo: &repo,
-            },
-            None,
-            None,
-            &exclude,
-            Limits::default(),
-        )?;
+        let target = crate::core::source::RemoteSource::Github {
+            owner,
+            repo,
+            reference: None,
+        };
+        let remote = remote::collect(&server.url(""), &target, None, &exclude, Limits::default())?;
         server.join();
 
         let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();

@@ -213,43 +213,47 @@ where
     let _bin = args.next();
 
     // A help/version option can preempt the first error until `--` ends option parsing.
-    let mut acc = Ok(Parsed::default());
+    let mut parsed_result = Ok(Parsed::default());
     while let Some(arg) = args.next() {
         match classify_arg(&arg) {
-            Arg::Separator => return args.try_fold(acc?, Parsed::with_positional)?.finish(),
+            Arg::Separator => {
+                return args
+                    .try_fold(parsed_result?, Parsed::with_positional)?
+                    .finish();
+            }
             Arg::Help => return Ok(CliAction::Help),
             Arg::Version => return Ok(CliAction::Version),
             Arg::Flag {
                 flag,
                 inline: Some(value),
             } => {
-                acc = acc.map(|parsed| parsed.with_value(flag, value));
+                parsed_result = parsed_result.map(|parsed| parsed.with_value(flag, value));
             }
             Arg::Flag { flag, inline: None } => {
                 // The value position consumes one token even after an earlier error.
                 let Some(value) = args.next() else {
-                    acc?;
+                    parsed_result?;
                     return Err(DomainError::usage(format!(
                         "a value is required for '{}' but none was supplied",
                         arg.to_string_lossy()
                     )));
                 };
-                acc = acc.map(|parsed| parsed.with_value(flag, value));
+                parsed_result = parsed_result.map(|parsed| parsed.with_value(flag, value));
             }
             Arg::Unknown => {
-                if acc.is_ok() {
-                    acc = Err(DomainError::usage(format!(
+                if parsed_result.is_ok() {
+                    parsed_result = Err(DomainError::usage(format!(
                         "unknown option: {}",
                         arg.to_string_lossy()
                     )));
                 }
             }
             Arg::Positional => {
-                acc = acc.and_then(|parsed| parsed.with_positional(arg));
+                parsed_result = parsed_result.and_then(|parsed| parsed.with_positional(arg));
             }
         }
     }
-    acc?.finish()
+    parsed_result?.finish()
 }
 
 /// One-line summary of a finished run, naming where the digest went.
@@ -323,7 +327,11 @@ mod tests {
         std::ffi::OsString::from_wide(&[0xD800])
     }
 
-    fn parse_run<'a>(args: impl IntoIterator<Item = &'a str>) -> RunConfig {
+    fn parse_run<I, T>(args: I) -> RunConfig
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
         match parse(args).expect("expected parse to succeed") {
             CliAction::Run(config) => *config,
             other => panic!("expected Run action, got {other:?}"),
@@ -674,11 +682,7 @@ mod tests {
 
         let mut arg = OsString::from("--output=");
         arg.push(&path);
-        let CliAction::Run(config) =
-            parse([OsStr::new("codefeed"), OsStr::new("."), &arg]).unwrap()
-        else {
-            panic!("expected Run action");
-        };
+        let config = parse_run([OsStr::new("codefeed"), OsStr::new("."), &arg]);
         assert_eq!(config.output, OutputTarget::File(path.clone().into()));
 
         // Non-UTF-8 `--exclude` validation is deferred to `finish`, so earlier syntax errors win.
@@ -698,9 +702,7 @@ mod tests {
             OsStr::new("-o"),
             &path,
         ];
-        let CliAction::Run(spaced_config) = parse(args).unwrap() else {
-            panic!("expected Run action");
-        };
+        let spaced_config = parse_run(args);
         assert_eq!(
             spaced_config.output,
             OutputTarget::File(path.clone().into())
@@ -709,9 +711,7 @@ mod tests {
         let mut raw_source = OsString::new();
         raw_source.push(non_utf8_os_value());
         let args = [OsStr::new("codefeed"), raw_source.as_os_str()];
-        let CliAction::Run(config) = parse(args).expect("non-UTF-8 source is a path") else {
-            panic!("expected Run action");
-        };
+        let config = parse_run(args);
         assert!(
             matches!(&config.source, Source::Local(path) if path.as_os_str() == raw_source),
             "expected local path source: {raw_source:?}"
@@ -726,14 +726,11 @@ mod tests {
                 "{prefix}: {err}"
             );
 
-            let CliAction::Run(config) = parse([
+            let config = parse_run([
                 OsStr::new("codefeed"),
                 OsStr::new("--"),
                 raw_opt.as_os_str(),
-            ])
-            .expect("after --, non-UTF-8 dash token is a path") else {
-                panic!("expected Run action");
-            };
+            ]);
             assert!(
                 matches!(&config.source, Source::Local(path) if path.as_os_str() == raw_opt),
                 "expected local path source after --: {raw_opt:?}"
@@ -750,23 +747,20 @@ mod tests {
         assert_eq!(config.format, DigestFormat::Text);
 
         let bad_ref = non_utf8_os_value();
-        let CliAction::Run(config) = parse([
+        let config = parse_run([
             OsStr::new("codefeed"),
             OsStr::new(GH),
             OsStr::new("--ref"),
             &bad_ref,
             OsStr::new("--ref"),
             OsStr::new("main"),
-        ])
-        .unwrap() else {
-            panic!("expected Run action");
-        };
+        ]);
         assert!(matches!(
             config.source,
-            Source::Github {
+            Source::Remote(crate::core::source::RemoteSource::Github {
                 reference: Some(ref r),
                 ..
-            } if &**r == "main"
+            }) if &**r == "main"
         ));
     }
 }

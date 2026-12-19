@@ -5,19 +5,17 @@
 
 use std::fs;
 use std::io;
-#[cfg(windows)]
-use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec;
-
-use ignore::gitignore::Gitignore;
 
 use crate::core::error::DomainError;
 use crate::core::path::{
     AdmittedDir, Candidate, NormalizedPath, Subpath, admit_dir, classify_leaf,
 };
-use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE, compile_gitignore};
+use crate::core::policy::{
+    ExcludePatterns, IgnoreRules, Limits, MAX_FILE_SIZE, compile_gitignore, is_ignored_by_layers,
+};
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
 
@@ -50,7 +48,7 @@ pub(super) struct Walk<'a> {
     exclude: &'a ExcludePatterns,
     aborted: &'a AtomicBool,
     limits: Limits,
-    ancestor_rules: Vec<Gitignore>,
+    ancestor_rules: Vec<IgnoreRules>,
     frames: Vec<Frame>,
 }
 
@@ -58,7 +56,7 @@ pub(super) struct Walk<'a> {
 /// its admitted state.
 struct Frame {
     entries: vec::IntoIter<fs::DirEntry>,
-    rules: Gitignore,
+    rules: IgnoreRules,
     admitted: AdmittedDir,
 }
 
@@ -76,21 +74,10 @@ impl<'a> Walk<'a> {
         let mut ancestor_rules = Vec::new();
         let mut target = root.to_path_buf();
         let mut ignored_by_ancestor = false;
-        if let Some(sp) = subpath {
-            for seg in sp.split('/') {
-                #[cfg(windows)]
-                {
-                    let mut comps = Path::new(seg).components();
-                    if !matches!(
-                        (comps.next(), comps.next()),
-                        (Some(Component::Normal(_)), None)
-                    ) {
-                        return Err(DomainError::invalid_source(format!(
-                            "invalid --path subpath: {sp}"
-                        ))
-                        .into());
-                    }
-                }
+        if let Some(subpath) = subpath {
+            #[cfg(windows)]
+            subpath.validate_local()?;
+            for seg in subpath.split('/') {
                 if !ignored_by_ancestor {
                     ancestor_rules.push(read_rules(&target, MAX_FILE_SIZE)?);
                 }
@@ -99,7 +86,7 @@ impl<'a> Walk<'a> {
                     Ok(meta) => meta,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
                         return Err(DomainError::invalid_source(format!(
-                            "subpath not found: {sp}"
+                            "subpath not found: {subpath}"
                         ))
                         .into());
                     }
@@ -107,7 +94,7 @@ impl<'a> Walk<'a> {
                 };
                 if meta.is_symlink() || !meta.is_dir() {
                     return Err(DomainError::invalid_source(format!(
-                        "subpath is not a directory: {sp}"
+                        "subpath is not a directory: {subpath}"
                     ))
                     .into());
                 }
@@ -130,8 +117,12 @@ impl<'a> Walk<'a> {
             frames,
         })
     }
+}
 
-    fn next_candidate(&mut self) -> Result<Option<WalkEntry>, IngestError> {
+impl Iterator for Walk<'_> {
+    type Item = Result<WalkEntry, IngestError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
         // Check cancellation even between entries that never yield a slot.
         while !self.frames.is_empty() && !self.aborted.load(Ordering::Relaxed) {
             let top = self.frames.len() - 1;
@@ -141,9 +132,10 @@ impl<'a> Walk<'a> {
             };
             let name = entry.file_name();
             let name = name.as_encoded_bytes();
-            let kind = entry
-                .file_type()
-                .map_err(|err| IngestError::io_at(&entry.path(), &err))?;
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(err) => return Some(Err(IngestError::io_at(&entry.path(), &err))),
+            };
             if !kind.is_dir() && !kind.is_file() {
                 continue;
             }
@@ -154,31 +146,26 @@ impl<'a> Walk<'a> {
             let parent = &self.frames[top].admitted;
             if kind.is_dir() {
                 if let Some(child) = admit_dir(parent.clone(), name, self.exclude) {
-                    self.frames.push(Frame::enter(&path, child, self.limits)?);
+                    let frame = match Frame::enter(&path, child, self.limits) {
+                        Ok(frame) => frame,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    self.frames.push(frame);
                 }
-            } else if self.output != Some(path.as_path())
-                && let Some(candidate) =
-                    classify_leaf(parent, name, self.exclude, self.limits.max_path_depth)?
-            {
-                match candidate {
-                    Candidate::Valid(relative) => {
-                        return Ok(Some(WalkEntry::File(relative, path)));
-                    }
-                    Candidate::Unstorable => {
-                        return Ok(Some(WalkEntry::Unstorable));
-                    }
-                }
+            } else if self.output != Some(path.as_path()) {
+                let candidate =
+                    match classify_leaf(parent, name, self.exclude, self.limits.max_path_depth) {
+                        Ok(Some(candidate)) => candidate,
+                        Ok(None) => continue,
+                        Err(err) => return Some(Err(err.into())),
+                    };
+                return Some(Ok(match candidate {
+                    Candidate::Valid(relative) => WalkEntry::File(relative, path),
+                    Candidate::Unstorable => WalkEntry::Unstorable,
+                }));
             }
         }
-        Ok(None)
-    }
-}
-
-impl Iterator for Walk<'_> {
-    type Item = Result<WalkEntry, IngestError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.next_candidate().transpose()
+        None
     }
 }
 
@@ -214,29 +201,23 @@ fn list_dir(dir: &Path, max_dir_entries: usize) -> Result<Vec<fs::DirEntry>, Ing
 }
 
 /// Whether the closest `.gitignore` that has an opinion on `path` excludes it. A `!` pattern there re-includes it.
-fn is_ignored(ancestor_rules: &[Gitignore], frames: &[Frame], path: &Path, is_dir: bool) -> bool {
-    frames
+fn is_ignored(ancestor_rules: &[IgnoreRules], frames: &[Frame], path: &Path, is_dir: bool) -> bool {
+    let layers = frames
         .iter()
         .rev()
-        .map(|frame| frame.rules.matched(path, is_dir))
-        .chain(
-            ancestor_rules
-                .iter()
-                .rev()
-                .map(|rules| rules.matched(path, is_dir)),
-        )
-        .find(|found| !found.is_none())
-        .is_some_and(|found| found.is_ignore())
+        .map(|frame| &frame.rules)
+        .chain(ancestor_rules.iter().rev());
+    is_ignored_by_layers(layers, path, is_dir)
 }
 
 /// Reads `dir`'s `.gitignore`. A missing file, or a directory, contributes no rules. A symlink, a path
 /// that is neither a regular file nor a directory (such as a FIFO), a file over `max_file_size`, or
 /// content rejected by [`compile_gitignore`] fails the run.
-fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> {
+fn read_rules(dir: &Path, max_file_size: u64) -> Result<IgnoreRules, IngestError> {
     let gitignore = dir.join(".gitignore");
     let meta = match fs::symlink_metadata(&gitignore) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Gitignore::empty()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(IgnoreRules::empty()),
         Err(err) => return Err(IngestError::io_at(&gitignore, &err)),
     };
     if meta.is_symlink() {
@@ -246,7 +227,7 @@ fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> 
         ));
     }
     if meta.is_dir() {
-        return Ok(Gitignore::empty());
+        return Ok(IgnoreRules::empty());
     }
     if !meta.is_file() {
         return Err(IngestError::sanitized_io(
@@ -284,7 +265,9 @@ mod tests {
 
     /// Nested rules, negation, anchoring, directory-only patterns, pruning, BOM, and an invalid glob.
     /// `build/` and `sub/cache/` hold non-UTF-8 `.gitignore` files that must never be read.
-    fn write_reference_fixture(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[test]
+    fn walk_matches_ignore_crate_reference() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("walk_reference")?;
         fs::write(
             root.join(".gitignore"),
             "*.log\n!keep.log\n/top_only\nbuild/\npruned_parent/\n*.level\ntarget_dir_only/\ntarget_either\n",
@@ -390,13 +373,6 @@ mod tests {
 
         #[cfg(unix)]
         std::os::unix::fs::symlink(root.join("b.txt"), root.join("link.txt"))?;
-        Ok(())
-    }
-
-    #[test]
-    fn walk_matches_ignore_crate_reference() -> Result<(), Box<dyn std::error::Error>> {
-        let root = TempDirGuard::new("walk_reference")?;
-        write_reference_fixture(&root)?;
 
         let relative_string = |path: &Path| {
             path.strip_prefix(&*root)
@@ -405,23 +381,16 @@ mod tests {
                 .replace('\\', "/")
         };
         let exclude = ExcludePatterns::default();
-        let ours: Vec<String> = Walk::new(
-            &root,
-            None,
-            None,
-            &exclude,
-            &NOT_CANCELLED,
-            Limits::default(),
-        )
-        .expect("walk opens the root")
-        .map(|item| match item.expect("walk succeeds") {
-            WalkEntry::File(relative, path) => {
-                assert_eq!(&*relative, relative_string(&path));
-                relative.to_string()
-            }
-            WalkEntry::Unstorable => panic!("fixture paths are storable"),
-        })
-        .collect();
+        let ours: Vec<String> = walk_with(&root, None, &exclude)
+            .expect("walk opens the root")
+            .map(|item| match item.expect("walk succeeds") {
+                WalkEntry::File(relative, path) => {
+                    assert_eq!(&*relative, relative_string(&path));
+                    relative.to_string()
+                }
+                WalkEntry::Unstorable => panic!("fixture paths are storable"),
+            })
+            .collect();
         let reference: Vec<String> = WalkBuilder::new(&*root)
             .hidden(false)
             .filter_entry(|entry| {
@@ -503,46 +472,16 @@ mod tests {
             fs::create_dir(&deepest)?;
         }
         let exclude = ExcludePatterns::default();
-        assert!(
-            Walk::new(
-                &root,
-                None,
-                None,
-                &exclude,
-                &NOT_CANCELLED,
-                Limits::default()
-            )?
-            .next()
-            .is_none()
-        );
+        assert!(walk_with(&root, None, &exclude)?.next().is_none());
         // Empty directory at depth MAX_PATH_DEPTH + 1 does not abort (C1).
         let empty_over = deepest.join("empty_over");
         fs::create_dir(&empty_over)?;
-        assert!(
-            Walk::new(
-                &root,
-                None,
-                None,
-                &exclude,
-                &NOT_CANCELLED,
-                Limits::default()
-            )?
-            .next()
-            .is_none()
-        );
+        assert!(walk_with(&root, None, &exclude)?.next().is_none());
 
         // A candidate file inside a directory at depth MAX_PATH_DEPTH + 1 fails.
         let over_leaf = empty_over.join("too_deep.txt");
         fs::write(&over_leaf, "past the depth limit")?;
-        let item = Walk::new(
-            &root,
-            None,
-            None,
-            &exclude,
-            &NOT_CANCELLED,
-            Limits::default(),
-        )?
-        .next();
+        let item = walk_with(&root, None, &exclude)?.next();
         assert!(
             matches!(item, Some(Err(IngestError::Domain(DomainError::InvalidMetadata(ref msg))))
             if msg.contains("path exceeds maximum directory depth"))
@@ -552,16 +491,12 @@ mod tests {
         fs::create_dir(deepest.join("pruned"))?;
         fs::write(deepest.join("pruned/.gitignore"), b"\xff\n")?;
         let prune = ExcludePatterns::new(["pruned/"])?;
-        assert!(
-            Walk::new(&root, None, None, &prune, &NOT_CANCELLED, Limits::default())?
-                .next()
-                .is_none()
-        );
+        assert!(walk_with(&root, None, &prune)?.next().is_none());
 
         let leaf = deepest.join("file.txt");
         fs::write(&leaf, "at the depth limit")?;
         let relative = format!("{}file.txt", "d/".repeat(MAX_PATH_DEPTH));
-        let item = Walk::new(&root, None, None, &prune, &NOT_CANCELLED, Limits::default())?.next();
+        let item = walk_with(&root, None, &prune)?.next();
         assert!(matches!(
             item,
             Some(Ok(WalkEntry::File(path, entry_path))) if *path == relative && entry_path == leaf
@@ -597,14 +532,7 @@ mod tests {
         fs::write(root.join("sub").join("two.txt"), "two")?;
 
         let binding = ExcludePatterns::default();
-        let mut walk = Walk::new(
-            &root,
-            None,
-            None,
-            &binding,
-            &NOT_CANCELLED,
-            Limits::default(),
-        )?;
+        let mut walk = walk_with(&root, None, &binding)?;
         let first = walk.next().expect("one.txt is yielded")?;
         assert!(matches!(first, WalkEntry::File(_, path) if path == root.join("sub/one.txt")));
 
@@ -626,15 +554,7 @@ mod tests {
             fs::write(root.join(format!(".h{index}")), "")?;
         }
         let exclude = ExcludePatterns::default();
-        let err = Walk::new(
-            &root,
-            None,
-            None,
-            &exclude,
-            &NOT_CANCELLED,
-            Limits::default(),
-        )
-        .err();
+        let err = walk_with(&root, None, &exclude).err();
         assert!(
             matches!(&err, Some(IngestError::Domain(DomainError::InvalidMetadata(msg))) if msg.contains("exceeds")),
             "expected directory entry limit failure, got: {err:?}"
@@ -696,15 +616,20 @@ mod tests {
         content.extend_from_slice(b"\nsecret.txt");
         fs::write(limit_root.join(".gitignore"), content)?;
         let rules = read_rules(&limit_root, MAX_FILE_SIZE)?;
-        assert!(
-            rules
-                .matched(limit_root.join("secret.txt"), false)
-                .is_ignore()
-        );
+        assert!(is_ignored_by_layers(
+            std::iter::once(&rules),
+            &limit_root.join("secret.txt"),
+            false
+        ));
 
         let dir_root = TempDirGuard::new("gitignore_directory")?;
         fs::create_dir(dir_root.join(".gitignore"))?;
-        assert!(read_rules(&dir_root, MAX_FILE_SIZE)?.is_empty());
+        let dir_rules = read_rules(&dir_root, MAX_FILE_SIZE)?;
+        assert!(!is_ignored_by_layers(
+            std::iter::once(&dir_rules),
+            &dir_root.join("a.txt"),
+            false
+        ));
 
         // A NUL byte makes std reject the path before the syscall, on every platform.
         let err = read_rules(Path::new("dir\0name"), MAX_FILE_SIZE)
@@ -765,9 +690,9 @@ mod tests {
         fs::write(root.join("crates/core/debug.log"), "ignored")?;
         fs::write(root.join("outside.txt"), "outside")?;
 
-        let sp = Subpath::new("crates/core").unwrap();
+        let subpath = Subpath::new("crates/core").unwrap();
         let exclude = ExcludePatterns::default();
-        let found: Vec<String> = walk_with(&root, Some(&sp), &exclude)?
+        let found: Vec<String> = walk_with(&root, Some(&subpath), &exclude)?
             .map(|res| match res.unwrap() {
                 WalkEntry::File(path, _) => path.to_string(),
                 WalkEntry::Unstorable => "<unstorable>".into(),
@@ -790,7 +715,7 @@ mod tests {
         // Exists and is a directory, but all entries are excluded -> Ok with 0 files.
         let exclude_all = ExcludePatterns::new(["*"]).unwrap();
         let empty: Vec<_> =
-            walk_with(&root, Some(&sp), &exclude_all)?.collect::<Result<Vec<_>, _>>()?;
+            walk_with(&root, Some(&subpath), &exclude_all)?.collect::<Result<Vec<_>, _>>()?;
         assert_eq!(empty, [] as [WalkEntry; 0]);
         Ok(())
     }
@@ -804,10 +729,10 @@ mod tests {
         fs::write(root.join("ignored_dir/.gitignore"), "[[:digit:]]\n")?;
         fs::write(root.join("ignored_dir/sub/file.txt"), "hidden")?;
 
-        let sp = Subpath::new("ignored_dir/sub").unwrap();
+        let subpath = Subpath::new("ignored_dir/sub").unwrap();
         let exclude = ExcludePatterns::default();
         let found: Vec<_> =
-            walk_with(&root, Some(&sp), &exclude)?.collect::<Result<Vec<_>, _>>()?;
+            walk_with(&root, Some(&subpath), &exclude)?.collect::<Result<Vec<_>, _>>()?;
         assert!(
             found.is_empty(),
             "ancestor dir gitignore must apply: {found:?}"

@@ -10,6 +10,7 @@
 
 mod walk;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -19,11 +20,17 @@ use std::sync::{Mutex, PoisonError};
 
 use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
-use crate::core::selector::{CollectionResult, Selector};
-use crate::core::source::local_repository_name;
+use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
+
+/// Digest label for a local repository root: its final path segment, or `"root"` when that is
+/// missing or not UTF-8. `Path::file_name` never yields an empty name.
+#[must_use]
+fn repo_name(root: &Path) -> &str {
+    root.file_name().and_then(OsStr::to_str).unwrap_or("root")
+}
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -35,14 +42,14 @@ pub(super) fn collect(
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     limits: Limits,
-) -> Result<CollectionResult, IngestError> {
+) -> Result<Collection, IngestError> {
     let canonical_root = validate_root(root)?;
-    let label = local_repository_name(&canonical_root).to_string();
+    let label = repo_name(&canonical_root).to_string();
     let aborted = AtomicBool::new(false);
     let walker = Walk::new(&canonical_root, subpath, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
-    let (slot_tx, slot_rx) = sync_channel::<LocalSlot>(LOCAL_CHANNEL_CAPACITY);
+    let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
     let max_file_size = limits.max_file_size;
     let worker_count =
         std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS));
@@ -56,7 +63,7 @@ pub(super) fn collect(
             let slots = slot_tx;
             for entry in walker {
                 let slot = dispatch(entry, &jobs);
-                let fatal = matches!(slot, LocalSlot::Failed(_));
+                let fatal = matches!(slot, Slot::Failed(_));
                 if slots.send(slot).is_err() || fatal {
                     break;
                 }
@@ -98,7 +105,7 @@ struct Job {
 }
 
 /// One walk entry in walk order: decided on the producer thread, or waiting for a worker.
-enum LocalSlot {
+enum Slot {
     /// Storable path waiting for its worker reply.
     Pending(crate::core::path::NormalizedPath, Receiver<WorkerReply>),
     /// Unstorable path counted outside storable budgets.
@@ -108,17 +115,17 @@ enum LocalSlot {
 }
 
 /// Only storable candidates need a worker; errors and unstorable paths settle in place.
-fn dispatch(entry: Result<WalkEntry, IngestError>, jobs: &SyncSender<Job>) -> LocalSlot {
+fn dispatch(entry: Result<WalkEntry, IngestError>, jobs: &SyncSender<Job>) -> Slot {
     match entry {
-        Err(err) => LocalSlot::Failed(err),
-        Ok(WalkEntry::Unstorable) => LocalSlot::Unstorable,
+        Err(err) => Slot::Failed(err),
+        Ok(WalkEntry::Unstorable) => Slot::Unstorable,
         Ok(WalkEntry::File(path, entry_path)) => {
             let (reply, pending) = sync_channel(1);
             let job = Job { entry_path, reply };
             if jobs.send(job).is_err() {
-                return LocalSlot::Failed(worker_stopped());
+                return Slot::Failed(worker_stopped());
             }
-            LocalSlot::Pending(path, pending)
+            Slot::Pending(path, pending)
         }
     }
 }
@@ -147,11 +154,11 @@ fn worker_stopped() -> IngestError {
 }
 
 /// Waits for one slot's reply and settles its candidate into `selector`.
-fn settle(selector: Selector, slot: LocalSlot) -> Result<Selector, IngestError> {
+fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
     match slot {
-        LocalSlot::Failed(err) => Err(err),
-        LocalSlot::Unstorable => Ok(selector.admit_unstorable()),
-        LocalSlot::Pending(path, reply) => {
+        Slot::Failed(err) => Err(err),
+        Slot::Unstorable => Ok(selector.admit_unstorable()),
+        Slot::Pending(path, reply) => {
             match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
                 ReadOutcome::NotRegular => Ok(selector),
                 ReadOutcome::Skipped => Ok(selector.admit_file(path)?.settle(None)?),
@@ -163,7 +170,7 @@ fn settle(selector: Selector, slot: LocalSlot) -> Result<Selector, IngestError> 
 
 /// Reads one regular file's metadata and body. `Ok(ReadOutcome::NotRegular)` when the entry is a
 /// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
-/// metadata, open, or read (`is_unavailable_file`) or over `MAX_FILE_SIZE_USIZE` is
+/// metadata, open, or read (`is_unavailable_file`) or over `max_file_size` is
 /// [`ReadOutcome::Skipped`].
 fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     let meta = match fs::symlink_metadata(entry_path) {
@@ -263,7 +270,7 @@ mod tests {
         Ok(())
     }
 
-    fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
+    fn collect_default(root: &Path) -> Result<Collection, IngestError> {
         collect(
             root,
             None,
@@ -723,7 +730,7 @@ mod tests {
 
         let walk_err = IngestError::Io(io::Error::other("walk failed"));
         let slot = dispatch(Err(walk_err), &job_tx);
-        assert!(matches!(slot, LocalSlot::Failed(_)));
+        assert!(matches!(slot, Slot::Failed(_)));
 
         let res = settle(Selector::with_limits(Limits::default()), slot);
         assert!(res.is_err());
@@ -738,7 +745,7 @@ mod tests {
         };
         let entry = WalkEntry::File(valid_path.clone(), PathBuf::from("test.txt"));
         let slot = dispatch(Ok(entry), &job_tx);
-        assert!(matches!(slot, LocalSlot::Failed(_)));
+        assert!(matches!(slot, Slot::Failed(_)));
         let res = settle(Selector::with_limits(Limits::default()), slot);
         assert!(res.is_err());
 
@@ -746,7 +753,7 @@ mod tests {
         drop(reply_tx);
         let res = settle(
             Selector::with_limits(Limits::default()),
-            LocalSlot::Pending(valid_path.clone(), reply_rx),
+            Slot::Pending(valid_path.clone(), reply_rx),
         );
         assert!(res.is_err());
 
@@ -754,7 +761,7 @@ mod tests {
         reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
         let res = settle(
             Selector::with_limits(Limits::default()),
-            LocalSlot::Pending(valid_path.clone(), reply_rx),
+            Slot::Pending(valid_path.clone(), reply_rx),
         )
         .unwrap();
         let result = res.finish("t".into(), None, None).unwrap();
@@ -765,26 +772,34 @@ mod tests {
         reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
         let res = settle(
             Selector::with_limits(Limits::default()),
-            LocalSlot::Pending(valid_path, reply_rx),
+            Slot::Pending(valid_path, reply_rx),
         )
         .unwrap();
         let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let Ok(Some(Candidate::Unstorable)) = classify_leaf(
-            &AdmittedDir::root(),
-            b"\xff",
-            &ExcludePatterns::default(),
-            crate::core::policy::MAX_PATH_DEPTH,
-        ) else {
-            unreachable!();
-        };
         let unstorable = dispatch(Ok(WalkEntry::Unstorable), &job_tx);
-        assert!(matches!(unstorable, LocalSlot::Unstorable));
+        assert!(matches!(unstorable, Slot::Unstorable));
         let res = settle(Selector::with_limits(Limits::default()), unstorable).unwrap();
         let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
+    }
+
+    #[test]
+    fn repo_name_falls_back_to_root() {
+        assert_eq!(repo_name(Path::new("a/codefeed")), "codefeed");
+        assert_eq!(repo_name(Path::new("/")), "root");
+        #[cfg(windows)]
+        assert_eq!(repo_name(Path::new("C:\\")), "root");
+        assert_eq!(repo_name(Path::new("a/..")), "root");
+        assert_eq!(repo_name(Path::new("")), "root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
+            assert_eq!(repo_name(path), "root");
+        }
     }
 }

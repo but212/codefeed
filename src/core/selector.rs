@@ -9,13 +9,12 @@ use memchr::memchr;
 
 use crate::core::error::DomainError;
 use crate::core::path::{NormalizedPath, Subpath};
-use crate::core::policy::{Limits, OVERFLOW_LARGEST_DIRECTORIES, OVERFLOW_LARGEST_FILES};
+use crate::core::policy::{Limits, OVERFLOW_LARGEST_DIRS, OVERFLOW_LARGEST_FILES};
 
 /// Raw files and metadata collected by the shell before digest rendering.
 #[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
 #[must_use]
-pub(crate) struct CollectionResult {
+pub(crate) struct Collection {
     pub(crate) label: String,
     pub(crate) revision: Option<String>,
     pub(crate) subpath: Option<Subpath>,
@@ -54,7 +53,6 @@ pub(crate) struct FileRecord<'a> {
 /// Wrapper guaranteeing that stored files are sorted component-wise lexicographically by path
 /// and that no stored path is a directory prefix of another.
 #[derive(Debug)]
-#[cfg_attr(test, derive(Clone))]
 #[must_use]
 pub(crate) struct SortedFiles {
     spans: Vec<FileSpan>,
@@ -70,7 +68,7 @@ impl SortedFiles {
         content_arena: String,
     ) -> Result<Self, DomainError> {
         spans.sort_by(|a, b| cmp_path(a.path(&path_arena), b.path(&path_arena)));
-        check_no_file_directory_collision(&spans, &path_arena)?;
+        ensure_prefix_free(&spans, &path_arena)?;
         Ok(Self {
             spans,
             path_arena,
@@ -114,15 +112,17 @@ pub(crate) fn output_too_large_error<'a>(
     max_output_size: u64,
     files: impl IntoIterator<Item = FileRecord<'a>>,
 ) -> DomainError {
-    DomainError::output_too_large(max_output_size, &largest_files(files))
+    let largest = top_largest(
+        files.into_iter().map(|f| (f.path, f.content.len())),
+        OVERFLOW_LARGEST_FILES,
+        cmp_path,
+    );
+    DomainError::output_too_large(max_output_size, &largest)
 }
 
 /// Checks adjacent pairs only. If `p` is a directory prefix of some `p/…` path, the element right
 /// after `p` in `cmp_path` order also starts with `p/`, so the first colliding pair is always adjacent.
-fn check_no_file_directory_collision(
-    spans: &[FileSpan],
-    path_arena: &str,
-) -> Result<(), DomainError> {
+fn ensure_prefix_free(spans: &[FileSpan], path_arena: &str) -> Result<(), DomainError> {
     let mut paths = spans.iter().map(|span| span.path(path_arena));
     let Some(mut previous) = paths.next() else {
         return Ok(());
@@ -176,19 +176,6 @@ fn top_largest<'a>(
     top
 }
 
-/// Diagnostic ranking for digest size: selects up to `OVERFLOW_LARGEST_FILES` largest files.
-///
-/// Called only on output limit exceeded error paths to format error diagnostics.
-/// Sorts by descending file size, tie-breaking by hierarchical path order (`cmp_path`).
-#[must_use]
-fn largest_files<'a>(files: impl IntoIterator<Item = FileRecord<'a>>) -> Vec<(&'a str, usize)> {
-    top_largest(
-        files.into_iter().map(|f| (f.path, f.content.len())),
-        OVERFLOW_LARGEST_FILES,
-        cmp_path,
-    )
-}
-
 /// UTF-8 text predicate: NUL-free bytes within size limit, returning string slice.
 fn classify_content(bytes: &[u8], max_file_size: u64) -> Option<&str> {
     if (bytes.len() as u64) > max_file_size || memchr(0, bytes).is_some() {
@@ -203,10 +190,10 @@ fn first_dir_key(path: &str) -> &str {
     path.find('/').map_or("./", |slash| &path[..=slash])
 }
 
-/// Diagnostic ranking for candidate count overflow: selects up to `OVERFLOW_LARGEST_DIRECTORIES`
+/// Diagnostic ranking for candidate count overflow: selects up to `OVERFLOW_LARGEST_DIRS`
 /// top-level directories across all seen storable paths plus the overflowing candidate.
 #[must_use]
-fn largest_directories<'a>(
+fn largest_dirs<'a>(
     seen_paths: &'a HashSet<NormalizedPath>,
     overflow_path: &'a str,
 ) -> Vec<(&'a str, usize)> {
@@ -218,7 +205,7 @@ fn largest_directories<'a>(
     {
         *dirs.entry(first_dir_key(path)).or_default() += 1;
     }
-    top_largest(dirs, OVERFLOW_LARGEST_DIRECTORIES, str::cmp)
+    top_largest(dirs, OVERFLOW_LARGEST_DIRS, str::cmp)
 }
 
 /// Pure per-item selection and budget accounting. Owns no I/O; the shell feeds
@@ -249,7 +236,7 @@ impl Selector {
 
     fn check_candidate_limit(&self, path: &NormalizedPath) -> Result<(), DomainError> {
         if self.seen_paths.len() >= self.limits.max_file_count {
-            let dirs = largest_directories(&self.seen_paths, path);
+            let dirs = largest_dirs(&self.seen_paths, path);
             return Err(DomainError::candidate_limit_exceeded(
                 self.limits.max_file_count,
                 &dirs,
@@ -309,7 +296,7 @@ impl Selector {
         Ok(self)
     }
 
-    /// Finalizes selection, sorting files lexicographically in-place, and returns a [`CollectionResult`].
+    /// Finalizes selection, sorting files lexicographically in-place, and returns a [`Collection`].
     ///
     /// # Errors
     ///
@@ -319,9 +306,9 @@ impl Selector {
         label: String,
         revision: Option<String>,
         subpath: Option<Subpath>,
-    ) -> Result<CollectionResult, DomainError> {
+    ) -> Result<Collection, DomainError> {
         let skipped = (self.seen_paths.len() - self.spans.len()) + self.unstorable_skipped;
-        Ok(CollectionResult {
+        Ok(Collection {
             label,
             revision,
             subpath,
@@ -360,19 +347,6 @@ mod tests {
         MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
         OVERFLOW_LARGEST_FILES,
     };
-
-    #[derive(Debug)]
-    enum Observation {
-        Unstorable,
-        Valid(NormalizedPath, Option<Vec<u8>>),
-    }
-
-    fn observe(selector: Selector, observation: Observation) -> Result<Selector, DomainError> {
-        match observation {
-            Observation::Unstorable => Ok(selector.admit_unstorable()),
-            Observation::Valid(path, bytes) => selector.admit_file(path)?.settle(bytes.as_deref()),
-        }
-    }
 
     #[test]
     fn candidate_overflow_includes_largest_directories_diagnostic()
@@ -444,18 +418,16 @@ mod tests {
             selector = selector.admit_unstorable();
         }
         for i in 0..MAX_FILE_COUNT {
-            selector = observe(
-                selector,
-                file(&format!("file_{i}.txt"), Some(b"content".to_vec())),
-            )?;
+            selector = selector
+                .admit_file(normalized_path(&format!("file_{i}.txt")))?
+                .settle(Some(b"content"))?;
         }
-        let err = observe(selector, file("overflow.txt", Some(b"content".to_vec()))).unwrap_err();
+        let err = selector
+            .admit_file(normalized_path("overflow.txt"))
+            .and_then(|pending| pending.settle(Some(b"content")))
+            .unwrap_err();
         assert!(matches!(err, DomainError::CandidateLimitExceeded(..)));
         Ok(())
-    }
-
-    fn file(path: &str, body: Option<Vec<u8>>) -> Observation {
-        Observation::Valid(normalized_path(path), body)
     }
 
     #[test]
@@ -465,12 +437,14 @@ mod tests {
         let mut selector = Selector::with_limits(Limits::default());
         // Fill the output to one file short of its limit; the next file overflows it.
         for i in 0..MAX_OUTPUT_SIZE_USIZE / MAX_FILE_SIZE_USIZE - 1 {
-            selector = observe(
-                selector,
-                file(&format!("file_{i:02}.txt"), Some(chunk.clone())),
-            )?;
+            selector = selector
+                .admit_file(normalized_path(&format!("file_{i:02}.txt")))?
+                .settle(Some(&chunk))?;
         }
-        let err = observe(selector, file("overflow.txt", Some(chunk))).unwrap_err();
+        let err = selector
+            .admit_file(normalized_path("overflow.txt"))?
+            .settle(Some(&chunk))
+            .unwrap_err();
         let message = err.to_string();
         assert!(message.contains(&format!(
             "digest exceeds the {}.0 MiB output limit",
@@ -483,35 +457,35 @@ mod tests {
 
     #[test]
     fn observe_counts_candidates_by_content_outcome() -> Result<(), Box<dyn std::error::Error>> {
-        type ObservationCase = (Observation, usize, usize);
+        type ObservationRow<'a> = Option<(&'a str, Option<&'a [u8]>)>;
+        type ObservationCase<'a> = (ObservationRow<'a>, usize, usize);
         let mut long_utf8 = vec![b'a'; 4095];
         long_utf8.extend_from_slice("€tail\n".as_bytes());
         let mut long_utf8_nul = vec![b'a'; 4095];
         long_utf8_nul.extend_from_slice("€\0tail\n".as_bytes());
+        let exact = vec![b'x'; MAX_FILE_SIZE_USIZE];
+        let over = vec![b'x'; MAX_FILE_SIZE_USIZE + 1];
         // (candidate, included, skipped)
-        let cases: [ObservationCase; 10] = [
-            (file("a.txt", Some(b"hello".to_vec())), 1, 0),
-            (file("bin.bin", Some(vec![0, 1])), 0, 1),
-            (file("long_utf8.txt", Some(long_utf8)), 1, 0),
-            (file("long_utf8_nul.bin", Some(long_utf8_nul)), 0, 1),
-            (file("bad_utf8", Some(vec![0xff])), 0, 1),
-            (
-                file("exact.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE])),
-                1,
-                0,
-            ),
-            (
-                file("over.txt", Some(vec![b'x'; MAX_FILE_SIZE_USIZE + 1])),
-                0,
-                1,
-            ),
-            (file("skipped.txt", None), 0, 1),
-            (file("empty.txt", Some(Vec::new())), 1, 0),
-            (Observation::Unstorable, 0, 1),
+        let cases: [ObservationCase<'_>; 10] = [
+            (Some(("a.txt", Some(b"hello"))), 1, 0),
+            (Some(("bin.bin", Some(&[0, 1]))), 0, 1),
+            (Some(("long_utf8.txt", Some(&long_utf8))), 1, 0),
+            (Some(("long_utf8_nul.bin", Some(&long_utf8_nul))), 0, 1),
+            (Some(("bad_utf8", Some(&[0xff]))), 0, 1),
+            (Some(("exact.txt", Some(&exact))), 1, 0),
+            (Some(("over.txt", Some(&over))), 0, 1),
+            (Some(("skipped.txt", None)), 0, 1),
+            (Some(("empty.txt", Some(&[]))), 1, 0),
+            (None, 0, 1),
         ];
         for (candidate, included, skipped) in cases {
             let label = format!("{candidate:?}");
-            let selector = observe(Selector::with_limits(Limits::default()), candidate)?;
+            let selector = match candidate {
+                Some((path, body)) => Selector::with_limits(Limits::default())
+                    .admit_file(normalized_path(path))?
+                    .settle(body)?,
+                None => Selector::with_limits(Limits::default()).admit_unstorable(),
+            };
             let collection = selector.finish("test".into(), None, None)?;
             assert_eq!(collection.files.len(), included, "{label}");
             assert_eq!(collection.skipped, skipped, "{label}");
@@ -521,17 +495,21 @@ mod tests {
         assert_eq!(empty.files.len(), 0);
         assert_eq!(empty.skipped, 0);
 
-        let observations = [
-            file("a.txt", Some(b"content".to_vec())),
-            file("bin.bin", Some(b"\0".to_vec())),
-            file("bad_utf8", Some(b"\xff".to_vec())),
-            file("skipped.txt", None),
-            Observation::Unstorable,
-            file("empty.txt", Some(Vec::new())),
+        let observations: [ObservationRow<'_>; 6] = [
+            Some(("a.txt", Some(b"content"))),
+            Some(("bin.bin", Some(b"\0"))),
+            Some(("bad_utf8", Some(b"\xff"))),
+            Some(("skipped.txt", None)),
+            None,
+            Some(("empty.txt", Some(&[]))),
         ];
-        let selector = observations
-            .into_iter()
-            .try_fold(Selector::with_limits(Limits::default()), observe)?;
+        let mut selector = Selector::with_limits(Limits::default());
+        for observation in observations {
+            selector = match observation {
+                Some((path, body)) => selector.admit_file(normalized_path(path))?.settle(body)?,
+                None => selector.admit_unstorable(),
+            };
+        }
         let collection = selector.finish("test".into(), None, None)?;
         assert_eq!(collection.files.len(), 2);
         assert_eq!(collection.skipped, 4);
@@ -540,33 +518,40 @@ mod tests {
 
     #[test]
     fn observe_rejects_duplicate_paths_including_skipped() -> Result<(), DomainError> {
-        let stored = || Some(b"x".to_vec());
+        let stored = Some(&b"x"[..]);
         // A skipped candidate still names its path, so it collides with a stored one in either order.
         let cases = [
-            (stored(), stored()),
-            (stored(), None),
-            (None, stored()),
+            (stored, stored),
+            (stored, None),
+            (None, stored),
             (None, None),
         ];
         for (first, second) in cases {
-            let err = observe(
-                Selector::with_limits(Limits::default()),
-                file("a.txt", first),
-            )
-            .and_then(|selector| observe(selector, file("a.txt", second)))
-            .unwrap_err();
+            let err = Selector::with_limits(Limits::default())
+                .admit_file(normalized_path("a.txt"))?
+                .settle(first)
+                .and_then(|selector| {
+                    selector
+                        .admit_file(normalized_path("a.txt"))?
+                        .settle(second)
+                })
+                .unwrap_err();
             assert!(
                 matches!(&err, DomainError::InvalidMetadata(msg) if msg == "duplicate entry path: a.txt")
             );
         }
 
         // I-01 applies only to stored `SortedFiles`, so a skipped file does not conflict with a nested stored file.
-        for (first, second) in [
-            (file("a", None), file("a/b", Some(b"nested".to_vec()))),
-            (file("a/b", Some(b"nested".to_vec())), file("a", None)),
+        for ((first_path, first_body), (second_path, second_body)) in [
+            (("a", None), ("a/b", Some(&b"nested"[..]))),
+            (("a/b", Some(&b"nested"[..])), ("a", None)),
         ] {
-            let selector = observe(Selector::with_limits(Limits::default()), first)?;
-            let collection = observe(selector, second)?.finish("test".into(), None, None)?;
+            let collection = Selector::with_limits(Limits::default())
+                .admit_file(normalized_path(first_path))?
+                .settle(first_body)?
+                .admit_file(normalized_path(second_path))?
+                .settle(second_body)?
+                .finish("test".into(), None, None)?;
             assert_eq!(collection.files.len(), 1);
             assert_eq!(collection.files.iter().next().unwrap().path, "a/b");
             assert_eq!(collection.skipped, 1);
@@ -654,7 +639,17 @@ mod tests {
                 .copied()
                 .take(OVERFLOW_LARGEST_FILES)
                 .collect();
-            assert_eq!(largest_files(files.iter().copied()), expected);
+            let DomainError::OutputTooLarge(details) =
+                output_too_large_error(MAX_OUTPUT_SIZE, files.iter().copied())
+            else {
+                panic!("expected OutputTooLarge");
+            };
+            let actual: Vec<(&str, usize)> = details
+                .largest
+                .iter()
+                .map(|(path, size)| (path.as_ref(), *size))
+                .collect();
+            assert_eq!(actual, expected);
         }
     }
 
@@ -687,8 +682,8 @@ mod tests {
 
         let reconstructed = collected
             .into_iter()
-            .try_fold(Selector::with_limits(Limits::default()), |acc, record| {
-                acc.push_file(&normalized_path(record.path), record.content)
+            .try_fold(Selector::with_limits(Limits::default()), |state, record| {
+                state.push_file(&normalized_path(record.path), record.content)
             })?;
         let reconstructed = SortedFiles::new(
             reconstructed.spans,

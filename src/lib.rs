@@ -38,7 +38,7 @@ pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::path::Subpath;
 pub use core::policy::{ExcludePatterns, Limits};
 pub use core::remote::RemoteApiError;
-pub use core::source::{GitRef, GitlabNamespace, RepoName, RepoOwner, Source};
+pub use core::source::{GitRef, GitlabNamespace, RemoteSource, RepoName, RepoOwner, Source};
 pub use shell::error::IngestError;
 pub use shell::ingest;
 

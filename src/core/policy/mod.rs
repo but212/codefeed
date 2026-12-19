@@ -5,7 +5,7 @@ use memchr::memrchr;
 mod exclude;
 
 pub use exclude::ExcludePatterns;
-pub(crate) use exclude::compile_gitignore;
+pub(crate) use exclude::{IgnoreRules, compile_gitignore, is_ignored_by_layers};
 
 /// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
 ///
@@ -25,10 +25,11 @@ const SENSITIVE_PREFIXES: &[&str] = &[
 
 /// Returns `true` if `file_name` matches a sensitive credentials pattern (T1).
 #[must_use]
-pub(crate) fn is_ignored_filename(file_name: &[u8]) -> bool {
+pub(crate) fn is_sensitive_filename(file_name: &[u8]) -> bool {
     let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
-        let p_bytes = prefix.as_bytes();
-        file_name.len() >= p_bytes.len() && file_name[..p_bytes.len()].eq_ignore_ascii_case(p_bytes)
+        let prefix_bytes = prefix.as_bytes();
+        file_name.len() >= prefix_bytes.len()
+            && file_name[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
     });
     if has_sensitive_prefix {
         return true;
@@ -67,7 +68,7 @@ pub(crate) const MAX_FILE_COUNT: usize = 10_000;
 /// Largest files listed by the `MAX_OUTPUT_SIZE` overflow diagnostic.
 pub(crate) const OVERFLOW_LARGEST_FILES: usize = 5;
 /// Largest directories listed by the `MAX_FILE_COUNT` overflow diagnostic.
-pub(crate) const OVERFLOW_LARGEST_DIRECTORIES: usize = 3;
+pub(crate) const OVERFLOW_LARGEST_DIRS: usize = 3;
 /// Maximum directory nesting depth for local descent and classified archive files.
 pub(crate) const MAX_PATH_DEPTH: usize = 256;
 /// Maximum allowable path length in bytes. Paths exceeding this limit are skipped.
@@ -75,12 +76,12 @@ pub(crate) const MAX_PATH_BYTES: usize = 4096;
 /// Maximum entries one local directory may list, hidden and ignored ones included. Overflow fails the run.
 pub(crate) const MAX_DIR_ENTRIES: usize = 20_000;
 /// Maximum decompressed archive stream length, entry bodies included. Overflow fails the run.
-pub(crate) const ARCHIVE_MAX_DECOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// Capacity in bytes for buffering incoming archive decompression streams.
 pub(crate) const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
 /// Bytes one tar entry-header read may consume from the decompressed archive stream. Covers the
 /// previous entry's padding plus the GNU `L`/`K` and PAX `x` extension bodies and the header itself.
-pub(crate) const ARCHIVE_MAX_HEADER_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_ARCHIVE_HEADER_BYTES: u64 = 64 * 1024;
 /// Bytes of a PAX global header read for its `comment=<sha>` revision record.
 pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 /// Bytes of a non-success remote API response body kept for the error message.
@@ -94,7 +95,7 @@ pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;
 pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
 
 /// Maximum duration in seconds allowed for whole-archive Tarball transfer.
-pub(crate) const ARCHIVE_MAX_SECS: u64 = 300;
+pub(crate) const MAX_ARCHIVE_SECS: u64 = 300;
 /// Maximum total HTTP request attempts.
 pub(crate) const MAX_ATTEMPTS: usize = 3;
 /// Fast byte-level token heuristic constant for English text and source code.
@@ -102,7 +103,7 @@ pub(crate) const ASCII_BYTES_PER_TOKEN: usize = 4;
 /// Base initial delay in milliseconds for exponential backoff.
 pub(crate) const RETRY_INITIAL_DELAY_MS: u64 = 250;
 /// Maximum delay cap in milliseconds for exponential backoff.
-pub(crate) const RETRY_MAX_DELAY_MS: u64 = 5_000;
+pub(crate) const MAX_RETRY_DELAY_MS: u64 = 5_000;
 /// HTTP response headers timeout in seconds for remote API requests.
 pub(crate) const REMOTE_TIMEOUT_SECS: u64 = 30;
 
@@ -115,22 +116,22 @@ const _: () = {
     assert!(MAX_FILE_COUNT > 0);
     assert!(MAX_PATH_DEPTH > 0);
     assert!(OVERFLOW_LARGEST_FILES > 0);
-    assert!(OVERFLOW_LARGEST_DIRECTORIES > 0);
+    assert!(OVERFLOW_LARGEST_DIRS > 0);
     assert!(ASCII_BYTES_PER_TOKEN > 0);
     assert!(MAX_ATTEMPTS > 0);
-    assert!(REMOTE_TIMEOUT_SECS <= ARCHIVE_MAX_SECS);
+    assert!(REMOTE_TIMEOUT_SECS <= MAX_ARCHIVE_SECS);
     assert!(ARCHIVE_BUFFER_BYTES > 0);
     // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.
-    assert!(ARCHIVE_MAX_HEADER_BYTES >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + 1024) + 512);
+    assert!(MAX_ARCHIVE_HEADER_BYTES >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + 1024) + 512);
     // One maximal record `NN comment=<64 hex>\n` (`parse_pax_comment` accepts 64-hex SHAs).
     assert!(ARCHIVE_PAX_GLOBAL_BYTES >= ("NN comment=".len() + 64 + 1) as u64);
     assert!(MAX_DIR_ENTRIES > 0);
-    assert!(ARCHIVE_MAX_DECOMPRESSED_BYTES >= MAX_OUTPUT_SIZE);
+    assert!(MAX_ARCHIVE_BYTES >= MAX_OUTPUT_SIZE);
     assert!(LOCAL_CHANNEL_CAPACITY > 0);
     assert!(MAX_LOCAL_WORKERS > 0);
     assert!(MAX_FILE_SIZE as usize as u64 == MAX_FILE_SIZE);
     assert!(MAX_OUTPUT_SIZE as usize as u64 == MAX_OUTPUT_SIZE);
-    assert!(ARCHIVE_MAX_HEADER_BYTES as usize as u64 == ARCHIVE_MAX_HEADER_BYTES);
+    assert!(MAX_ARCHIVE_HEADER_BYTES as usize as u64 == MAX_ARCHIVE_HEADER_BYTES);
 };
 
 /// Configurable finite resource limits for repository ingestion (T2).
@@ -167,7 +168,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_ignored_filename_applies_each_rule() {
+    fn is_sensitive_filename_applies_each_rule() {
         // Sensitive prefixes match the start of the name, ignoring ASCII case.
         for prefix in SENSITIVE_PREFIXES {
             for name in [
@@ -175,10 +176,10 @@ mod tests {
                 prefix.to_ascii_uppercase(),
                 format!("{prefix}.pub"),
             ] {
-                assert!(is_ignored_filename(name.as_bytes()), "{name}");
+                assert!(is_sensitive_filename(name.as_bytes()), "{name}");
             }
             assert!(
-                !is_ignored_filename(format!("x{prefix}").as_bytes()),
+                !is_sensitive_filename(format!("x{prefix}").as_bytes()),
                 "x{prefix}"
             );
         }
@@ -188,15 +189,15 @@ mod tests {
                 format!("x.{ext}"),
                 format!("X.{}", ext.to_ascii_uppercase()),
             ] {
-                assert!(is_ignored_filename(name.as_bytes()), "{name}");
+                assert!(is_sensitive_filename(name.as_bytes()), "{name}");
             }
             assert!(
-                !is_ignored_filename(format!("x.{ext}s").as_bytes()),
+                !is_sensitive_filename(format!("x.{ext}s").as_bytes()),
                 "x.{ext}s"
             );
         }
         for name in ["Cargo.toml", "main.rs", "Makefile", "environment.rs"] {
-            assert!(!is_ignored_filename(name.as_bytes()), "{name}");
+            assert!(!is_sensitive_filename(name.as_bytes()), "{name}");
         }
     }
 }

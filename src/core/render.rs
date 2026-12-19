@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::core::config::DigestFormat;
 use crate::core::error::DomainError;
 use crate::core::policy::ASCII_BYTES_PER_TOKEN;
-use crate::core::selector::{CollectionResult, SortedFiles, output_too_large_error};
+use crate::core::selector::{Collection, SortedFiles, output_too_large_error};
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -92,8 +92,8 @@ impl BoundedBuffer {
 /// # Errors
 ///
 /// Returns [`DomainError::OutputTooLarge`] if output exceeds `max_output_size`.
-pub(crate) fn render_collection(
-    collection: &CollectionResult,
+pub(crate) fn collection(
+    collection: &Collection,
     format: DigestFormat,
     max_output_size: u64,
 ) -> Result<RenderedDigest, DomainError> {
@@ -103,24 +103,24 @@ pub(crate) fn render_collection(
             collection.files.total_bytes() / 16 + collection.files.len() * 64 + 4096
         }
     };
-    let max_cap = usize::try_from(max_output_size).unwrap_or(usize::MAX);
+    let max_capacity = usize::try_from(max_output_size).unwrap_or(usize::MAX);
     let capacity = collection
         .files
         .total_bytes()
         .saturating_add(extra)
-        .min(max_cap);
+        .min(max_capacity);
     let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
     render_digest(buf, collection, format)
         .map(BoundedBuffer::finish)
         .ok_or_else(|| output_too_large_error(max_output_size, collection.files.iter()))
 }
 
-const REPOSITORY_PREFIX: &str = "Repository: ";
+const REPO_PREFIX: &str = "Repository: ";
 const REVISION_PREFIX: &str = "Revision: ";
 const SUBPATH_PREFIX: &str = "Subpath: ";
 const FILES_PREFIX: &str = "Files: ";
 const SKIPPED_PREFIX: &str = "\nSkipped: ";
-const DIRECTORY_HEADER: &str = "Directory structure:\n";
+const DIR_HEADER: &str = "Directory structure:\n";
 const FILES_HEADER: &str = "\nFiles:\n\n";
 const FILE_BLOCK_PREFIX: &str = "==================================================\nFILE: ";
 const FILE_BLOCK_SUFFIX: &str = "\n==================================================\n\n";
@@ -137,54 +137,41 @@ const XML_FILES_START: &str = "<files>\n";
 const XML_FILES_END: &str = "</files>\n";
 const XML_REPO_END: &str = "</repository>\n";
 const XML_FILE_START: &str = "<file path=\"";
-
-struct FileFrame {
-    prefix: &'static str,
-    mid: &'static str,
-    path_escape: &'static [Escape; 256],
-    body_escape: Option<&'static [Escape; 256]>,
-    non_empty_tail: &'static str,
-    empty_tail: &'static str,
-}
-
-const TEXT_FILE_FRAME: FileFrame = FileFrame {
-    prefix: FILE_BLOCK_PREFIX,
-    mid: FILE_BLOCK_SUFFIX,
-    path_escape: &HEADER_ESCAPE,
-    body_escape: None,
-    non_empty_tail: "\n",
-    empty_tail: "",
-};
-
-const XML_FILE_FRAME: FileFrame = FileFrame {
-    prefix: XML_FILE_START,
-    mid: XML_TAG_CLOSE,
-    path_escape: &XML_SINGLE_LINE_ESCAPE,
-    body_escape: Some(&XML_BODY_ESCAPE),
-    non_empty_tail: "</file>\n",
-    empty_tail: "</file>\n",
-};
+const XML_FILE_END: &str = "</file>\n";
 
 fn render_files(
     mut buf: BoundedBuffer,
     files: &SortedFiles,
-    frame: &FileFrame,
+    format: DigestFormat,
 ) -> Option<BoundedBuffer> {
-    for file in files.iter() {
-        buf = buf.push_str(frame.prefix)?;
-        buf = write_escaped(buf, file.path, frame.path_escape)?;
-        buf = buf.push_str(frame.mid)?;
-        if file.content.is_empty() {
-            buf = buf.push_str(frame.empty_tail)?;
-        } else {
-            buf = match frame.body_escape {
-                Some(lut) => write_escaped(buf, file.content, lut)?,
-                None => buf.push_bytes(file.content.as_bytes())?,
-            };
-            if !file.content.ends_with('\n') {
-                buf = buf.push_str(NEWLINE)?;
+    match format {
+        DigestFormat::Text => {
+            for file in files.iter() {
+                buf = buf.push_str(FILE_BLOCK_PREFIX)?;
+                buf = write_escaped(buf, file.path, &HEADER_ESCAPE)?;
+                buf = buf.push_str(FILE_BLOCK_SUFFIX)?;
+                if !file.content.is_empty() {
+                    buf = buf.push_bytes(file.content.as_bytes())?;
+                    if !file.content.ends_with('\n') {
+                        buf = buf.push_str(NEWLINE)?;
+                    }
+                    buf = buf.push_str(NEWLINE)?;
+                }
             }
-            buf = buf.push_str(frame.non_empty_tail)?;
+        }
+        DigestFormat::Xml => {
+            for file in files.iter() {
+                buf = buf.push_str(XML_FILE_START)?;
+                buf = write_escaped(buf, file.path, &XML_SINGLE_LINE_ESCAPE)?;
+                buf = buf.push_str(XML_TAG_CLOSE)?;
+                if !file.content.is_empty() {
+                    buf = write_escaped(buf, file.content, &XML_BODY_ESCAPE)?;
+                    if !file.content.ends_with('\n') {
+                        buf = buf.push_str(NEWLINE)?;
+                    }
+                }
+                buf = buf.push_str(XML_FILE_END)?;
+            }
         }
     }
     Some(buf)
@@ -192,13 +179,13 @@ fn render_files(
 
 fn render_digest(
     mut buf: BoundedBuffer,
-    collection: &CollectionResult,
+    collection: &Collection,
     format: DigestFormat,
 ) -> Option<BoundedBuffer> {
     let subpath = collection.subpath.as_deref();
     match format {
         DigestFormat::Text => {
-            buf = buf.push_str(REPOSITORY_PREFIX)?;
+            buf = buf.push_str(REPO_PREFIX)?;
             buf = write_escaped(buf, &collection.label, &HEADER_ESCAPE)?;
             buf = buf.push_str(NEWLINE)?;
             for (prefix, value) in [
@@ -216,10 +203,10 @@ fn render_digest(
             buf = buf.push_str(SKIPPED_PREFIX)?;
             buf = buf.push_str(&collection.skipped.to_string())?;
             buf = buf.push_str(METADATA_SUFFIX)?;
-            buf = buf.push_str(DIRECTORY_HEADER)?;
+            buf = buf.push_str(DIR_HEADER)?;
             buf = render_tree(buf, &collection.files, &HEADER_ESCAPE)?;
             buf = buf.push_str(FILES_HEADER)?;
-            render_files(buf, &collection.files, &TEXT_FILE_FRAME)
+            render_files(buf, &collection.files, DigestFormat::Text)
         }
         DigestFormat::Xml => {
             buf = buf.push_str(XML_REPO_START)?;
@@ -238,7 +225,7 @@ fn render_digest(
             buf = render_tree(buf, &collection.files, &XML_SINGLE_LINE_ESCAPE)?;
             buf = buf.push_str(XML_DIR_END)?;
             buf = buf.push_str(XML_FILES_START)?;
-            buf = render_files(buf, &collection.files, &XML_FILE_FRAME)?;
+            buf = render_files(buf, &collection.files, DigestFormat::Xml)?;
             buf = buf.push_str(XML_FILES_END)?;
             buf.push_str(XML_REPO_END)
         }
@@ -261,7 +248,7 @@ enum Escape {
     XmlTab,
     XmlLf,
     XmlCr,
-    NoncharLead,
+    NoncharacterLead,
 }
 
 impl Escape {
@@ -279,7 +266,7 @@ impl Escape {
             Self::XmlTab => "&#9;",
             Self::XmlLf => "&#10;",
             Self::XmlCr => "&#13;",
-            Self::Pass | Self::NoncharLead => "",
+            Self::Pass | Self::NoncharacterLead => "",
         }
     }
 }
@@ -304,7 +291,7 @@ const fn xml_body_tag(b: u8) -> Escape {
         b'\'' => Escape::Apos,
         b'<' => Escape::Lt,
         b'>' => Escape::Gt,
-        0xEF => Escape::NoncharLead,
+        0xEF => Escape::NoncharacterLead,
         _ => Escape::Pass,
     }
 }
@@ -321,7 +308,7 @@ const fn xml_single_line_tag(b: u8) -> Escape {
 
 macro_rules! escape_table {
     ($fn:ident) => {{
-        let mut lut = [Escape::Pass; 256];
+        let mut table = [Escape::Pass; 256];
         let mut b = 0usize;
         while b < 256 {
             #[expect(
@@ -329,11 +316,11 @@ macro_rules! escape_table {
                 reason = "loop index b is bounded to 0..256"
             )]
             {
-                lut[b] = $fn(b as u8);
+                table[b] = $fn(b as u8);
             }
             b += 1;
         }
-        lut
+        table
     }};
 }
 
@@ -341,17 +328,17 @@ const HEADER_ESCAPE: [Escape; 256] = escape_table!(header_tag);
 const XML_BODY_ESCAPE: [Escape; 256] = escape_table!(xml_body_tag);
 const XML_SINGLE_LINE_ESCAPE: [Escape; 256] = escape_table!(xml_single_line_tag);
 
-fn find_special(bytes: &[u8], mut i: usize, lut: &[Escape; 256]) -> usize {
+fn find_special(bytes: &[u8], mut i: usize, escape_table: &[Escape; 256]) -> usize {
     while let Some(chunk) = bytes.get(i..i + 8) {
         let mask = chunk
             .iter()
-            .fold(0u8, |acc, &b| acc | (lut[b as usize] as u8));
+            .fold(0u8, |state, &b| state | (escape_table[b as usize] as u8));
         if mask != 0 {
             break;
         }
         i += 8;
     }
-    while i < bytes.len() && (lut[bytes[i] as usize] as u8) == 0 {
+    while i < bytes.len() && (escape_table[bytes[i] as usize] as u8) == 0 {
         i += 1;
     }
     i
@@ -359,18 +346,18 @@ fn find_special(bytes: &[u8], mut i: usize, lut: &[Escape; 256]) -> usize {
 fn write_escaped(
     mut buf: BoundedBuffer,
     value: &str,
-    lut: &[Escape; 256],
+    escape_table: &[Escape; 256],
 ) -> Option<BoundedBuffer> {
     let bytes = value.as_bytes();
     let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
-        i = find_special(bytes, i, lut);
+        i = find_special(bytes, i, escape_table);
         if i == bytes.len() {
             break;
         }
-        let tag = lut[bytes[i] as usize];
-        if tag == Escape::NoncharLead {
+        let tag = escape_table[bytes[i] as usize];
+        if tag == Escape::NoncharacterLead {
             if let Some(&[0xBF, 0xBE | 0xBF]) = bytes.get(i + 1..i + 3) {
                 buf = buf.push_bytes(&bytes[last..i])?;
                 buf = buf.push_str("\u{FFFD}")?;
@@ -391,16 +378,16 @@ fn write_escaped(
 
 const TREE_BRANCH: &str = "├── ";
 const TREE_LAST: &str = "└── ";
-const TREE_VERT: &str = "│   ";
+const TREE_VERTICAL: &str = "│   ";
 const TREE_SPACE: &str = "    ";
 
 /// Renders the tree of pre-sorted files using the caller's escape lookup table.
 fn render_tree(
     buf: BoundedBuffer,
     files: &SortedFiles,
-    lut: &[Escape; 256],
+    escape_table: &[Escape; 256],
 ) -> Option<BoundedBuffer> {
-    render_level(buf, files, 0..files.len(), 0, String::new(), lut).map(|(buf, _)| buf)
+    render_level(buf, files, 0..files.len(), 0, String::new(), escape_table).map(|(buf, _)| buf)
 }
 
 fn render_level(
@@ -409,7 +396,7 @@ fn render_level(
     range: Range<usize>,
     offset: usize,
     mut prefix: String,
-    lut: &[Escape; 256],
+    escape_table: &[Escape; 256],
 ) -> Option<(BoundedBuffer, String)> {
     let mut i = range.start;
     while i < range.end {
@@ -429,14 +416,20 @@ fn render_level(
 
         buf = buf.push_str(&prefix)?;
         buf = buf.push_str(if is_last { TREE_LAST } else { TREE_BRANCH })?;
-        buf = write_escaped(buf, name, lut)?;
+        buf = write_escaped(buf, name, escape_table)?;
 
         if is_dir {
             buf = buf.push_bytes(b"/\n")?;
             let saved_len = prefix.len();
-            prefix.push_str(if is_last { TREE_SPACE } else { TREE_VERT });
-            (buf, prefix) =
-                render_level(buf, files, start..end, offset + name.len() + 1, prefix, lut)?;
+            prefix.push_str(if is_last { TREE_SPACE } else { TREE_VERTICAL });
+            (buf, prefix) = render_level(
+                buf,
+                files,
+                start..end,
+                offset + name.len() + 1,
+                prefix,
+                escape_table,
+            )?;
             prefix.truncate(saved_len);
         } else {
             buf = buf.push_bytes(b"\n")?;
@@ -480,7 +473,7 @@ mod tests {
         revision: Option<&str>,
         files: &[FileRecord<'_>],
         skipped: usize,
-    ) -> Result<CollectionResult, DomainError> {
+    ) -> Result<Collection, DomainError> {
         let mut selector = Selector::with_limits(Limits::default());
         for file in files {
             selector = selector
@@ -563,7 +556,7 @@ mod tests {
             .admit_file(normalized_path(tail_name))?
             .settle(Some(tail_content.as_bytes()))?;
         let collection = selector.finish("repo".into(), None, None)?;
-        match render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
+        match super::collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
                 assert_ne!(err.largest, [] as [(ErrorDetail, usize); 0]);
             }
@@ -585,14 +578,14 @@ mod tests {
             0,
         )?;
 
-        let text_digest = render_collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
+        let text_digest = super::collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
         let text_rendered = std::str::from_utf8(&text_digest.bytes)?;
         assert!(
             text_rendered.contains(raw_ansi),
             "Text format must preserve raw ANSI/control characters for LLM fidelity"
         );
 
-        let xml_digest = render_collection(&collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
+        let xml_digest = super::collection(&collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
         let xml_str = std::str::from_utf8(&xml_digest.bytes)?;
         assert!(
             !xml_str.contains('\x1b'),
@@ -606,11 +599,11 @@ mod tests {
         let mut scoped_collection = collection;
         scoped_collection.subpath = Some(Subpath::new("crates/core").unwrap());
         let scoped_text = String::from_utf8(
-            render_collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
+            super::collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
         )?;
         assert!(scoped_text.contains("Repository: repo\nSubpath: crates/core\n"));
         let scoped_xml = String::from_utf8(
-            render_collection(&scoped_collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?.bytes,
+            super::collection(&scoped_collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?.bytes,
         )?;
         assert!(scoped_xml.contains("<repository name=\"repo\" subpath=\"crates/core\">"));
 
@@ -722,11 +715,11 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         }
     }
 
-    fn escape_with(spec: &[Escape; 256], value: &str) -> String {
+    fn escape_with(escape_table: &[Escape; 256], value: &str) -> String {
         let buf = write_escaped(
             BoundedBuffer::with_capacity(0, MAX_OUTPUT_SIZE),
             value,
-            spec,
+            escape_table,
         )
         .unwrap();
         String::from_utf8(buf.finish().bytes).unwrap()
@@ -790,9 +783,9 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
             ),
         ];
 
-        for &(spec, text, expected_escaped) in cases {
+        for &(escape_table, text, expected_escaped) in cases {
             assert_eq!(
-                escape_with(spec, text),
+                escape_with(escape_table, text),
                 expected_escaped,
                 "escape mismatch for {text:?}"
             );
@@ -872,9 +865,9 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
             /// Each escaper maps every character independently, as its documented table says.
             #[test]
             fn escaping_matches_the_per_character_table(value in text()) {
-                for (name, spec, model) in escapers() {
+                for (name, escape_table, model) in escapers() {
                     let expected: String = value.chars().map(model).collect();
-                    prop_assert_eq!(escape_with(spec, &value), expected, "{}", name);
+                    prop_assert_eq!(escape_with(escape_table, &value), expected, "{}", name);
                 }
             }
 

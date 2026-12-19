@@ -1,73 +1,49 @@
 //! Output delivery: target resolution, atomic file replacement, and stdout streaming.
 
-use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::config::OutputTarget;
-use crate::core::error::DomainError;
 #[cfg(unix)]
 use crate::core::error::sanitize_single_line;
+use crate::core::path::{output_parent_dir, split_output_path};
 use crate::shell::error::IngestError;
 #[cfg(unix)]
 use crate::shell::io::write_stderr_line;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Output target resolved against the filesystem (`None` = stdout, `Some(path)` = canonical file).
-/// Only [`resolve_output_target`] constructs it, so collection and delivery never receive an
+/// Output target resolved against the filesystem.
+/// Only [`resolve`] constructs it, so collection and delivery never receive an
 /// unresolved request.
 #[derive(Debug)]
-pub(super) struct ResolvedOutput(Option<PathBuf>);
+pub(super) enum ResolvedOutput {
+    /// Canonical file path written atomically and excluded from the local walk.
+    File(PathBuf),
+    /// Standard output stream.
+    Stdout,
+}
 
 impl ResolvedOutput {
     /// Canonical file path to exclude from the local walk, if any.
     pub(super) fn file(&self) -> Option<&Path> {
-        self.0.as_deref()
+        match self {
+            Self::File(path) => Some(path.as_path()),
+            Self::Stdout => None,
+        }
     }
-}
-
-/// Extracts the terminal filename for [`OutputTarget::File`], rejecting
-/// directory-suffixed paths (`out/`, `out/.`) or paths without a filename component.
-fn output_file_name(path: &Path) -> Result<&OsStr, DomainError> {
-    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let trimmed = bytes
-        .strip_suffix(b".")
-        .filter(|prefix| {
-            prefix
-                .last()
-                .is_some_and(|&b| path::is_separator(char::from(b)))
-        })
-        .unwrap_or(bytes);
-    let has_dir_syntax = trimmed
-        .last()
-        .is_some_and(|&b| path::is_separator(char::from(b)));
-
-    (!has_dir_syntax)
-        .then(|| path.file_name())
-        .flatten()
-        .ok_or_else(|| DomainError::usage("output path has no filename"))
-}
-
-/// Parent directory of `path`, or `.` when the path is a bare filename.
-fn parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
 }
 
 /// Resolves an [`OutputTarget`] into its delivery destination: stdout passes through, and a
 /// file target becomes the canonical path the digest is written to.
-pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOutput, IngestError> {
+pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestError> {
     match target {
-        OutputTarget::Stdout => Ok(ResolvedOutput(None)),
+        OutputTarget::Stdout => Ok(ResolvedOutput::Stdout),
         OutputTarget::File(path) => {
-            let file_name = output_file_name(path)?;
-            let parent = parent_dir(path);
+            let (parent, file_name) = split_output_path(path)?;
             let canonical_parent = fs::canonicalize(parent).map_err(|e| {
                 IngestError::sanitized_io(
                     e.kind(),
@@ -97,7 +73,7 @@ pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOut
             {
                 resolved = canonical;
             }
-            Ok(ResolvedOutput(Some(resolved)))
+            Ok(ResolvedOutput::File(resolved))
         }
     }
 }
@@ -107,9 +83,9 @@ pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOut
 /// A file target is written atomically via temporary file and rename;
 /// stdout target streams the buffer directly.
 pub(super) fn deliver(resolved_target: &ResolvedOutput, bytes: &[u8]) -> Result<(), IngestError> {
-    match &resolved_target.0 {
-        Some(path) => write_atomic(path, bytes),
-        None => {
+    match resolved_target {
+        ResolvedOutput::File(path) => write_atomic(path, bytes),
+        ResolvedOutput::Stdout => {
             let stdout = io::stdout();
             render_stdout_to(&mut stdout.lock(), bytes)
         }
@@ -192,7 +168,7 @@ fn sync_warning(parent: &Path, synced: io::Result<()>) -> Option<String> {
 /// Returns [`IngestError::Io`] on create, write, sync, or rename failure; a post-rename
 /// parent-directory sync failure logs a warning to stderr and succeeds.
 fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
-    let parent = parent_dir(output);
+    let parent = output_parent_dir(output);
     let (temp, mut file) = TempPath::create(parent)?;
 
     #[cfg(unix)]
@@ -251,7 +227,7 @@ mod tests {
 
     /// Resolves a file target and returns the canonical path it will be written to.
     fn resolve_file(path: PathBuf) -> Result<PathBuf, IngestError> {
-        let resolved = resolve_output_target(&OutputTarget::File(path))?;
+        let resolved = resolve(&OutputTarget::File(path))?;
         resolved.file().map_or_else(
             || unreachable!("a file target resolves to a file"),
             |file| Ok(file.to_path_buf()),
@@ -281,7 +257,7 @@ mod tests {
         ];
 
         for (path, expected_kind, expected_fragment) in cases {
-            match resolve_output_target(&OutputTarget::File(path)) {
+            match resolve(&OutputTarget::File(path)) {
                 Err(IngestError::Io(err)) => {
                     assert_eq!(err.kind(), expected_kind);
                     if let Some(fragment) = expected_fragment {
@@ -300,7 +276,7 @@ mod tests {
             no_filename_cases.extend(["out\\", "out\\."]);
         }
         for raw in no_filename_cases {
-            let err = resolve_output_target(&OutputTarget::File(PathBuf::from(raw))).unwrap_err();
+            let err = resolve(&OutputTarget::File(PathBuf::from(raw))).unwrap_err();
             assert!(
                 matches!(err, IngestError::Domain(DomainError::Usage(ref msg)) if msg.contains("no filename")),
                 "expected no-filename error for {raw:?}, got {err:?}"
@@ -329,11 +305,11 @@ mod tests {
 
     #[test]
     fn resolve_output_target_handles_stdout_and_file() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(resolve_output_target(&OutputTarget::Stdout)?.file(), None);
+        assert_eq!(resolve(&OutputTarget::Stdout)?.file(), None);
 
         let root = TempDirGuard::new("output_target_test")?;
         let output = root.join("digest.txt");
-        let resolved = resolve_output_target(&OutputTarget::File(output.clone()))?;
+        let resolved = resolve(&OutputTarget::File(output.clone()))?;
         assert_eq!(resolved.file(), Some(output.as_path()));
 
         fs::create_dir_all(root.join("subdir"))?;

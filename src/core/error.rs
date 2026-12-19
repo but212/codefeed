@@ -80,7 +80,7 @@ pub enum DomainError {
     CandidateLimitExceeded(Box<LimitExceededError>),
     /// Source string or CLI argument is syntactically invalid.
     InvalidSource(ErrorDetail),
-    /// Source scheme or host is unsupported (e.g. non-GitHub remote or SSH).
+    /// Source scheme or host is unsupported (e.g. unsupported host or SSH).
     UnsupportedSource(ErrorDetail),
     /// Repository metadata or API response payload is malformed.
     InvalidMetadata(ErrorDetail),
@@ -100,13 +100,10 @@ impl DomainError {
     /// Constructs a [`CandidateLimitExceeded`](Self::CandidateLimitExceeded) error with diagnostic directory counts.
     /// The directory names are sanitized.
     #[cold]
-    pub(crate) fn candidate_limit_exceeded(
-        limit: usize,
-        largest_directories: &[(&str, usize)],
-    ) -> Self {
+    pub(crate) fn candidate_limit_exceeded(limit: usize, largest_dirs: &[(&str, usize)]) -> Self {
         Self::CandidateLimitExceeded(Box::new(LimitExceededError {
             limit: limit as u64,
-            largest: sanitized_counts(largest_directories),
+            largest: sanitized_counts(largest_dirs),
         }))
     }
 

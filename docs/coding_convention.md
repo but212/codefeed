@@ -12,7 +12,9 @@
 
 ## 1. Naming
 
-Follow [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html) (`C-CASE`, `C-GETTER`, `C-CTOR`, `C-ITER`; RFC 430). Spell out domain terms (`extension`, not `ext`).
+Follow [Rust API Guidelines](https://rust-lang.github.io/api-guidelines/naming.html) (`C-CASE`, `C-GETTER`, `C-CTOR`, `C-ITER`; RFC 430). Spell out domain terms (`extension`, not `ext`). Unless established by convention, choose names that are neither overly verbose nor overly abbreviated.
+
+Canonical internal terms and prefixes: `dir` (not `directory`), `repo` (not `repository`), `archive` (not `tarball`), `MAX_*` for upper-bound constants (`MAX_ARCHIVE_BYTES`, `MAX_RETRY_DELAY_MS`), `sensitive` for T1 credential filenames, `ignore` for `.gitignore` rules, and `exclude` for user `--exclude` patterns.
 
 ## 2. Conversions
 
@@ -30,7 +32,7 @@ Referentially transparent and pure: no I/O, clock, environment, network, `crate:
 
 1. `Display::fmt(&self, f: &mut Formatter<'_>)`.
 2. Local `let mut` variables and owned value parameters (`mut self`, `mut val`).
-3. Internal dependency buffers unobservable through APIs (e.g. `ignore::gitignore::Gitignore` buffer pool in `policy/exclude.rs`).
+3. Internal dependency buffers unobservable through APIs (e.g. `ignore::gitignore::Gitignore` inside opaque `IgnoreRules` in `policy/exclude.rs`).
 
 ### 3.2 `src/shell/` (Imperative Shell)
 
@@ -40,7 +42,7 @@ Encapsulates all I/O and process boundaries. Drives candidate traversal, worker 
 
 Parse untrusted input at the boundary into valid-by-construction types (enums/newtypes over sentinels, linear typestates, closed value transitions, immutable invariant wrappers).
 
-- **`#[must_use]`:** Required on phase types (`Selector`, `CollectionResult`, `RenderedDigest`, `BoundedBuffer`, `SortedFiles`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
+- **`#[must_use]`:** Required on phase types (`Selector`, `Collection`, `RenderedDigest`, `BoundedBuffer`, `SortedFiles`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
 - **Limit Relations:** Enforce via `const _: () = { assert!(...); };`.
 
 ### 3.4 Cohesion and Coupling

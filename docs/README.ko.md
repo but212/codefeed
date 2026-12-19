@@ -92,7 +92,7 @@ codefeed -- -my-directory
 수치와 적용 세부사항: [`src/core/policy/mod.rs`](../src/core/policy/mod.rs). 타임아웃 및 재시도: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **항목별 한도는 건너뜀** (요약에 집계): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
-- **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(무시되지 않은 후보 파일 도달 시), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `ARCHIVE_MAX_HEADER_BYTES`(제외 대상 항목에도 적용), `ARCHIVE_MAX_DECOMPRESSED_BYTES`.
+- **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(무시되지 않은 후보 파일 도달 시), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `MAX_ARCHIVE_HEADER_BYTES`(제외 대상 항목에도 적용), `MAX_ARCHIVE_BYTES`.
 - **제어 파일 예외**: 안전하지 않거나 읽을 수 없거나 `MAX_FILE_SIZE`를 초과하는 `.gitignore` 파일은 건너뛰지 않고 실행을 중단합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
 
 ## 원격 저장소 접근 및 신뢰

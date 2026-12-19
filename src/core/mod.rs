@@ -36,7 +36,6 @@ pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
     }
 }
 
-pub(crate) mod archive;
 pub(crate) mod cli;
 pub(crate) mod config;
 pub(crate) mod error;

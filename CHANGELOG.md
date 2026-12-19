@@ -18,6 +18,7 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 - **`GithubOwner` replaced by `RepoOwner`**: Unified `GithubOwner` and the unreleased `CodebergOwner` into `RepoOwner` across `Source::Github`, `Source::Codeberg`, and `src/lib.rs` (`src/core/source.rs`, `src/lib.rs`).
 - **`GithubName` replaced by `RepoName`, `Source::Gitlab` variant added**: Unified `GithubName` and the new GitLab repository name into `RepoName` across `Source::Github`, `Source::Gitlab`, and `src/lib.rs`; added `#[non_exhaustive] Source::Gitlab { namespace, repo, reference }` along with `GitlabNamespace` and `Source::gitlab` (`src/core/source.rs`, `src/lib.rs`).
 - **`RunConfig::subpath` field added**: Added `pub subpath: Option<Subpath>` to `RunConfig` (`src/core/config.rs`, initialized to `None` by `RunConfig::new`).
+- **`Source` split into `Source::Local(PathBuf)` and `Source::Remote(RemoteSource)`**: Moved `Github`, `Gitlab`, and `Codeberg` variants into the newly exported `RemoteSource` enum (`src/core/source.rs`, `src/lib.rs`), removing the duplicate `RemoteTarget` enum and the defensive `expect` in `src/shell/mod.rs`. `Source::github`, `Source::gitlab`, and `Source::codeberg` constructors remain unchanged.
 
 #### Added
 
@@ -27,7 +28,9 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 
 ### Contributors
 
+- **Boundary realignment (`core` / `shell`)**: Moved provider HTTP protocol constants/helpers (`*_TOKEN_ENV_VARS`, `*_API_BASE_URL`, `GITHUB_API_VERSION`, `api_base_url`, `token_env_vars`) from `src/core/source.rs` into `src/core/remote/mod.rs`; narrowed `RemoteProvider::from_web_host` to private; moved `local_repository_name` into `src/shell/local/mod.rs`; wrapped `ignore::gitignore::Gitignore` in opaque `IgnoreRules` (`src/core/policy/exclude.rs`) to remove `ignore` from `src/shell/local/walk.rs`; moved `src/core/archive.rs` to `src/core/remote/archive.rs`; fixed stale `probe_tar_subpath_entry` reference in `context.md` § 3.2 to `classify_tar_entry`.
 - **Internal cleanup (`core` / `shell`)**: Removed single-use `AdmittedDir::{match_prefix, output_prefix}` getters (`src/core/path.rs`) and `Arg::Flag::spelling` (`src/core/cli.rs`); moved `is_html_content_type` into `src/shell/remote/client.rs` and `repository_url` onto `RemoteTarget` (`src/core/remote/mod.rs`); made `Candidate` non-generic with local pipeline types `WalkEntry`/`LocalSlot` (`src/core/path.rs`, `src/shell/local/`); merged `src/shell/stdio.rs` into `src/shell/io.rs` (updating `clippy.toml`).
+- **Functional-core boundary extraction**: Moved `MeterState`/`Overrun` (`src/core/remote/archive.rs`), `RequestPolicy`/`resolve_token_with`/`ArchivePlan`/`DefaultBranchPlan` (`src/core/remote/mod.rs`), `output_parent_dir`/`split_output_path` (`src/core/path.rs`), `is_ignored_by_layers` (`src/core/policy/exclude.rs`), and Windows `Subpath::validate_local` (`src/core/path.rs`) out of `src/shell/`, keeping pure state transitions and protocol planning in `src/core/` (updating `context.md` `I-05`/`I-06` owners).
 
 ---
 
