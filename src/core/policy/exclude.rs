@@ -306,7 +306,7 @@ fn invalid_pattern(pattern: &str, reason: impl std::fmt::Display) -> DomainError
 mod tests {
     use super::*;
     use crate::core::error::ErrorDetail;
-    use crate::core::path::{AdmittedDir, admit_dir, classify_leaf};
+    use crate::core::path::{AdmittedDir, admit_dir};
 
     #[test]
     fn exclude_patterns_equality_ignores_unquoted_trailing_whitespace() -> Result<(), DomainError> {
@@ -321,23 +321,16 @@ mod tests {
     /// Paths exceeding `MAX_PATH_DEPTH` fail admission with `Err(DomainError)`.
     fn rejected(patterns: &ExcludePatterns, segments: &[&[u8]], is_dir: bool) -> bool {
         if !is_dir {
-            let mut filtered = segments
+            let filtered = segments
                 .iter()
                 .copied()
                 .filter(|seg| !seg.is_empty() && *seg != b".");
-            let Some(mut leaf) = filtered.next() else {
-                return false;
-            };
-            let mut dir = AdmittedDir::root();
-            for next in filtered {
-                let Some(admitted) = admit_dir(dir, leaf, patterns) else {
-                    return true;
-                };
-                dir = admitted;
-                leaf = next;
-            }
             return !matches!(
-                classify_leaf(&dir, leaf, patterns, crate::core::policy::MAX_PATH_DEPTH),
+                crate::core::path::classify_segments(
+                    filtered,
+                    patterns,
+                    crate::core::policy::MAX_PATH_DEPTH
+                ),
                 Ok(Some(_))
             );
         }

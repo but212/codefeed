@@ -1,4 +1,4 @@
-//! Input source parsing and validated GitHub/GitLab repository identifiers.
+//! Input source parsing and validated GitHub/GitLab/Codeberg repository identifiers.
 
 use std::ffi::OsStr;
 use std::fmt::{Display, Formatter, Result as FmtResult};
@@ -67,30 +67,30 @@ impl RepoName {
     }
 }
 
-/// Validated GitHub user or organization name.
+/// Validated repository owner (user or organization) name.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct GithubOwner(String);
+pub struct RepoOwner(String);
 
-impl GithubOwner {
-    /// Creates a validated GitHub owner name.
+impl RepoOwner {
+    /// Creates a validated repository owner name.
     ///
     /// # Examples
     ///
     /// ```
-    /// use codefeed::GithubOwner;
+    /// use codefeed::RepoOwner;
     ///
-    /// assert_eq!(&*GithubOwner::new("rust-lang")?, "rust-lang");
-    /// assert_eq!(&*GithubOwner::new("mona-cat_octo")?, "mona-cat_octo");
-    /// assert!(GithubOwner::new("bad/owner").is_err());
+    /// assert_eq!(&*RepoOwner::new("rust-lang")?, "rust-lang");
+    /// assert_eq!(&*RepoOwner::new("mona-cat_octo")?, "mona-cat_octo");
+    /// assert!(RepoOwner::new("bad/owner").is_err());
     /// # Ok::<(), codefeed::DomainError>(())
     /// ```
     ///
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
-    /// or contains URL path delimiters (`/`, `\`, `?`, `#`), whitespace, or control characters.
+    /// or contains URL path delimiters (`/`, `\`, `?`, `#`, `%`), whitespace, or control characters.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        validate_url_segment(value, "invalid GitHub owner name").map(Self)
+        validate_url_segment(value, "invalid repository owner name").map(Self)
     }
 }
 
@@ -183,7 +183,7 @@ impl Subpath {
     }
 }
 
-impl_str_newtype!(RepoName, GithubOwner, GitlabNamespace, GitRef, Subpath);
+impl_str_newtype!(RepoName, RepoOwner, GitlabNamespace, GitRef, Subpath);
 
 /// Digest label for a local repository root: its final path segment, or `"root"` when that is
 /// missing or not UTF-8. `Path::file_name` never yields an empty name.
@@ -204,7 +204,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
         .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
     {
         return Err(DomainError::unsupported_source(
-            "only local paths and public HTTPS GitHub/GitLab URLs are supported",
+            "only local paths and public HTTPS GitHub/GitLab/Codeberg URLs are supported",
         ));
     }
     // A drive-absolute Windows path can begin with a letter followed by `://`.
@@ -228,9 +228,9 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
             return Ok(None);
         }
         let message = if scheme.eq_ignore_ascii_case("ssh") {
-            "only local paths and public HTTPS GitHub/GitLab URLs are supported"
+            "only local paths and public HTTPS GitHub/GitLab/Codeberg URLs are supported"
         } else {
-            "only https://github.com/<owner>/<repo> and https://gitlab.com/<namespace>/<repo> are supported"
+            "only https://github.com/<owner>/<repo>, https://gitlab.com/<namespace>/<repo>, and https://codeberg.org/<owner>/<repo> are supported"
         };
         return Err(DomainError::unsupported_source(message));
     }
@@ -268,9 +268,10 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
     };
     let is_github = host.eq_ignore_ascii_case("github.com");
     let is_gitlab = host.eq_ignore_ascii_case("gitlab.com");
-    if !is_github && !is_gitlab {
+    let is_codeberg = host.eq_ignore_ascii_case("codeberg.org");
+    if !is_github && !is_gitlab && !is_codeberg {
         return Err(DomainError::unsupported_source(
-            "only https://github.com/<owner>/<repo> and https://gitlab.com/<namespace>/<repo> are supported",
+            "only https://github.com/<owner>/<repo>, https://gitlab.com/<namespace>/<repo>, and https://codeberg.org/<owner>/<repo> are supported",
         ));
     }
     if rest.contains(['?', '#']) {
@@ -279,18 +280,25 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
         ));
     }
 
-    if is_github {
+    if is_github || is_codeberg {
         let mut parts = rest.split('/').filter(|part| !part.is_empty());
         let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next())
         else {
-            return Err(DomainError::invalid_source(
-                "expected https://github.com/<owner>/<repo>",
-            ));
+            let expected = if is_github {
+                "expected https://github.com/<owner>/<repo>"
+            } else {
+                "expected https://codeberg.org/<owner>/<repo>"
+            };
+            return Err(DomainError::invalid_source(expected));
         };
         let repo = repo_segment
             .strip_suffix(GIT_URL_SUFFIX)
             .unwrap_or(repo_segment);
-        return Source::github(owner, repo, None);
+        return if is_github {
+            Source::github(owner, repo, None)
+        } else {
+            Source::codeberg(owner, repo, None)
+        };
     }
 
     let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
@@ -331,7 +339,7 @@ pub enum Source {
     #[non_exhaustive]
     Github {
         /// Repository owner (user or organization).
-        owner: GithubOwner,
+        owner: RepoOwner,
         /// Repository name.
         repo: RepoName,
         /// Optional GitHub branch, tag, or commit SHA.
@@ -347,6 +355,16 @@ pub enum Source {
         /// Optional GitLab branch, tag, or commit SHA.
         reference: Option<GitRef>,
     },
+    /// Public or authenticated Codeberg repository (`codeberg.org`).
+    #[non_exhaustive]
+    Codeberg {
+        /// Repository owner (user or organization).
+        owner: RepoOwner,
+        /// Repository name.
+        repo: RepoName,
+        /// Optional Codeberg branch, tag, or commit SHA.
+        reference: Option<GitRef>,
+    },
 }
 
 impl Source {
@@ -355,14 +373,14 @@ impl Source {
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidSource`] if `owner` or `repo` fails the validation of
-    /// [`GithubOwner::new`] or [`RepoName::new`], respectively.
+    /// [`RepoOwner::new`] or [`RepoName::new`], respectively.
     pub fn github(
         owner: impl Into<String>,
         repo: impl Into<String>,
         reference: Option<GitRef>,
     ) -> Result<Self, DomainError> {
         Ok(Self::Github {
-            owner: GithubOwner::new(owner)?,
+            owner: RepoOwner::new(owner)?,
             repo: RepoName::new(repo)?,
             reference,
         })
@@ -381,6 +399,24 @@ impl Source {
     ) -> Result<Self, DomainError> {
         Ok(Self::Gitlab {
             namespace: GitlabNamespace::new(namespace)?,
+            repo: RepoName::new(repo)?,
+            reference,
+        })
+    }
+
+    /// Creates a new validated [`Source::Codeberg`] instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `owner` or `repo` fails the validation of
+    /// [`RepoOwner::new`] or [`RepoName::new`], respectively.
+    pub fn codeberg(
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+        reference: Option<GitRef>,
+    ) -> Result<Self, DomainError> {
+        Ok(Self::Codeberg {
+            owner: RepoOwner::new(owner)?,
             repo: RepoName::new(repo)?,
             reference,
         })
@@ -424,6 +460,7 @@ impl Source {
     /// Returns [`DomainError::InvalidSource`] if `reference` is [`Some`] when called on a [`Source::Local`] variant,
     /// or if the reference string is empty, only whitespace, `.`, or `..`.
     pub fn with_reference(self, reference: Option<impl Into<String>>) -> Result<Self, DomainError> {
+        let parse_ref = |r: Option<_>| r.map(GitRef::new).transpose();
         match self {
             Self::Local(_) => {
                 if reference.is_some() {
@@ -434,24 +471,23 @@ impl Source {
                     Ok(self)
                 }
             }
-            Self::Github { owner, repo, .. } => {
-                let reference = reference.map(GitRef::new).transpose()?;
-                Ok(Self::Github {
-                    owner,
-                    repo,
-                    reference,
-                })
-            }
+            Self::Github { owner, repo, .. } => Ok(Self::Github {
+                owner,
+                repo,
+                reference: parse_ref(reference)?,
+            }),
             Self::Gitlab {
                 namespace, repo, ..
-            } => {
-                let reference = reference.map(GitRef::new).transpose()?;
-                Ok(Self::Gitlab {
-                    namespace,
-                    repo,
-                    reference,
-                })
-            }
+            } => Ok(Self::Gitlab {
+                namespace,
+                repo,
+                reference: parse_ref(reference)?,
+            }),
+            Self::Codeberg { owner, repo, .. } => Ok(Self::Codeberg {
+                owner,
+                repo,
+                reference: parse_ref(reference)?,
+            }),
         }
     }
 }
@@ -485,10 +521,9 @@ mod tests {
     }
 
     #[test]
-    fn github_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError>
-    {
-        assert_eq!(&*GithubOwner::new("-foo--bar-")?, "-foo--bar-");
-        assert_eq!(&*GithubOwner::new("-foo--bar-_octo")?, "-foo--bar-_octo");
+    fn repo_owner_and_name_apply_uniform_character_rules() -> std::result::Result<(), DomainError> {
+        assert_eq!(&*RepoOwner::new("-foo--bar-")?, "-foo--bar-");
+        assert_eq!(&*RepoOwner::new("-foo--bar-_octo")?, "-foo--bar-_octo");
         assert_eq!(&*RepoName::new("repo.git")?, "repo.git");
         Ok(())
     }
@@ -632,6 +667,31 @@ mod tests {
             assert_eq!(&*repo, expected_repo, "{url}");
         }
 
+        let codeberg_cases = [
+            ("https://codeberg.org/owner/repo", "owner", "repo"),
+            ("https://codeberg.org/owner/repo.git", "owner", "repo"),
+            ("https://codeberg.org/owner/repo/", "owner", "repo"),
+            ("https://codeberg.org:443/owner/repo", "owner", "repo"),
+            ("HTTPS://Codeberg.org/owner/repo", "owner", "repo"),
+        ];
+        for (url, expected_owner, expected_repo) in codeberg_cases {
+            assert_eq!(
+                url.parse::<Source>()?,
+                Source::codeberg(expected_owner, expected_repo, None)?,
+                "{url}"
+            );
+            let Some(Source::Codeberg {
+                owner,
+                repo,
+                reference: None,
+            }) = parse_remote_url(url)?
+            else {
+                panic!("expected Codeberg URL: {url}");
+            };
+            assert_eq!(&*owner, expected_owner, "{url}");
+            assert_eq!(&*repo, expected_repo, "{url}");
+        }
+
         for path in [
             "local/path",
             "./cache://repo",
@@ -729,6 +789,12 @@ mod tests {
             "https://gitlab.com/group/repo?plain=1",
             "https://gitlab.com/group/repo#L1",
             "https://gitlab.com/group/.git",
+            "https://codeberg.org/only-owner",
+            "https://codeberg.org/a/b/c",
+            "https://codeberg.org/owner/repo?tab=readme",
+            "https://codeberg.org/owner/repo#readme",
+            "https://codeberg.org/owner/.git",
+            "https://codeberg.org:8080/owner/repo",
         ] {
             assert!(
                 matches!(url.parse::<Source>(), Err(DomainError::InvalidSource(_))),
@@ -771,7 +837,7 @@ mod tests {
         assert_eq!(
             valid,
             Source::Github {
-                owner: GithubOwner::new("rust-lang").unwrap(),
+                owner: RepoOwner::new("rust-lang").unwrap(),
                 repo: RepoName::new("cargo").unwrap(),
                 reference: None,
             }
@@ -882,6 +948,8 @@ mod tests {
             "./.",
             "..",
             "crates/../core",
+            "crates/..",
+            "a/../../b",
             "/crates/core",
             "crates\\core",
             "crates\0core",

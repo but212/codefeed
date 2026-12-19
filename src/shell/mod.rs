@@ -1,8 +1,5 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
-use std::fmt::Display;
-use std::io::{self, Write as _};
-
 use crate::core::config::{IngestReport, RunConfig};
 use crate::core::remote::RemoteTarget;
 use crate::core::render::render_collection;
@@ -14,13 +11,9 @@ pub(crate) mod error;
 mod local;
 mod output;
 mod remote;
+mod stdio;
 #[cfg(test)]
 mod testing;
-
-/// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
-pub(super) fn write_stderr_line(line: impl Display) {
-    let _ = writeln!(io::stderr().lock(), "{line}");
-}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -74,6 +67,11 @@ fn ingest_from(
             RemoteTarget::Gitlab { namespace, repo },
             reference.as_deref(),
         )?,
+        Source::Codeberg {
+            owner,
+            repo,
+            reference,
+        } => collect_remote(RemoteTarget::Codeberg { owner, repo }, reference.as_deref())?,
     };
 
     let included_files = collection.files.len();

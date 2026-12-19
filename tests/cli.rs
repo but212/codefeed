@@ -58,6 +58,11 @@ fn invalid_invocation_exits_one_with_an_error_line() {
 
     for (args, expected_stderr, forbidden_stderr) in [
         (
+            &["https://codeberg.org/only-owner"][..],
+            "error: invalid source: expected https://codeberg.org/<owner>/<repo>",
+            None,
+        ),
+        (
             &[".", "--unknown"][..],
             "error: unknown option: --unknown",
             Some("error: invalid source: unknown option"),

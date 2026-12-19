@@ -1,8 +1,7 @@
 //! Candidate observation, budget accounting, and arena storage accumulation.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
-use std::hash::{BuildHasher as _, RandomState};
+use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::str;
 
@@ -209,60 +208,19 @@ fn first_dir_key(path: &str) -> &str {
     path.find('/').map_or("./", |slash| &path[..=slash])
 }
 
-#[derive(Debug, Clone, Copy)]
-enum ArenaKind {
-    Included,
-    Skipped,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct PathRef {
-    kind: ArenaKind,
-    offset: usize,
-    len: usize,
-}
-
-impl PathRef {
-    fn as_str<'a>(self, included: &'a str, skipped: &'a str) -> &'a str {
-        let arena = match self.kind {
-            ArenaKind::Included => included,
-            ArenaKind::Skipped => skipped,
-        };
-        &arena[self.offset..self.offset + self.len]
-    }
-}
-
-#[derive(Debug)]
-enum SeenBucket {
-    One(PathRef),
-    Many(Vec<PathRef>),
-}
-
-impl SeenBucket {
-    fn iter(&self) -> impl Iterator<Item = PathRef> + '_ {
-        let (first, rest) = match self {
-            Self::One(item) => (Some(*item), [].as_slice()),
-            Self::Many(items) => (None, items.as_slice()),
-        };
-        first.into_iter().chain(rest.iter().copied())
-    }
-}
-
 /// Diagnostic ranking for candidate count overflow: selects up to `OVERFLOW_LARGEST_DIRECTORIES`
 /// top-level directories across all seen storable paths plus the overflowing candidate.
 #[must_use]
 fn largest_directories<'a>(
-    seen_index: &'a HashMap<u64, SeenBucket>,
-    path_arena: &'a str,
-    skipped_path_arena: &'a str,
+    seen_paths: &'a HashSet<NormalizedPath>,
     overflow_path: &'a str,
 ) -> Vec<(&'a str, usize)> {
     let mut dirs: HashMap<&'a str, usize> = HashMap::new();
-    let seen_paths = seen_index
-        .values()
-        .flat_map(SeenBucket::iter)
-        .map(|path_ref| path_ref.as_str(path_arena, skipped_path_arena));
-    for path in seen_paths.chain(once(overflow_path)) {
+    for path in seen_paths
+        .iter()
+        .map(std::ops::Deref::deref)
+        .chain(once(overflow_path))
+    {
         *dirs.entry(first_dir_key(path)).or_default() += 1;
     }
     top_largest(dirs, OVERFLOW_LARGEST_DIRECTORIES, str::cmp)
@@ -275,11 +233,8 @@ fn largest_directories<'a>(
 pub(crate) struct Selector {
     spans: Vec<FileSpan>,
     path_arena: String,
-    skipped_path_arena: String,
     content_arena: String,
-    seen_index: HashMap<u64, SeenBucket>,
-    seen_count: usize,
-    hasher: RandomState,
+    seen_paths: HashSet<NormalizedPath>,
     unstorable_skipped: usize,
     limits: Limits,
 }
@@ -290,51 +245,16 @@ impl Selector {
         Self {
             spans: Vec::with_capacity(512),
             path_arena: String::with_capacity(16 * 1024),
-            skipped_path_arena: String::new(),
             content_arena: String::with_capacity(256 * 1024),
-            seen_index: HashMap::with_capacity(512),
-            seen_count: 0,
-            hasher: RandomState::new(),
+            seen_paths: HashSet::with_capacity(512),
             unstorable_skipped: 0,
             limits,
         }
     }
 
-    fn contains_seen(&self, path: &str) -> bool {
-        let hash = self.hasher.hash_one(path);
-        self.seen_index.get(&hash).is_some_and(|bucket| {
-            bucket
-                .iter()
-                .any(|path_ref| path_ref.as_str(&self.path_arena, &self.skipped_path_arena) == path)
-        })
-    }
-
-    fn record_seen(mut self, path_ref: PathRef, path: &str) -> Self {
-        let hash = self.hasher.hash_one(path);
-        match self.seen_index.entry(hash) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(SeenBucket::One(path_ref));
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
-                SeenBucket::One(existing) => {
-                    let existing = *existing;
-                    *slot.get_mut() = SeenBucket::Many(vec![existing, path_ref]);
-                }
-                SeenBucket::Many(items) => items.push(path_ref),
-            },
-        }
-        self.seen_count += 1;
-        self
-    }
-
     fn check_candidate_limit(&self, path: &NormalizedPath) -> Result<(), DomainError> {
-        if self.seen_count >= self.limits.max_file_count {
-            let dirs = largest_directories(
-                &self.seen_index,
-                &self.path_arena,
-                &self.skipped_path_arena,
-                path,
-            );
+        if self.seen_paths.len() >= self.limits.max_file_count {
+            let dirs = largest_directories(&self.seen_paths, path);
             return Err(DomainError::candidate_limit_exceeded(
                 self.limits.max_file_count,
                 &dirs,
@@ -346,7 +266,7 @@ impl Selector {
     /// Checks a storable path before its body is available.
     pub(crate) fn admit_file(self, path: NormalizedPath) -> Result<PendingFile, DomainError> {
         self.check_candidate_limit(&path)?;
-        if self.contains_seen(&path) {
+        if self.seen_paths.contains(&path) {
             return Err(DomainError::invalid_metadata(format!(
                 "duplicate entry path: {}",
                 &*path
@@ -405,7 +325,7 @@ impl Selector {
         revision: Option<String>,
         subpath: Option<Subpath>,
     ) -> Result<CollectionResult, DomainError> {
-        let skipped = (self.seen_count - self.spans.len()) + self.unstorable_skipped;
+        let skipped = (self.seen_paths.len() - self.spans.len()) + self.unstorable_skipped;
         Ok(CollectionResult {
             label,
             revision,
@@ -430,28 +350,9 @@ impl PendingFile {
         if let Some(bytes) = bytes
             && let Some(content) = classify_content(bytes, selector.limits.max_file_size)
         {
-            let offset = selector.path_arena.len();
             selector = selector.push_file(&path, content)?;
-            selector = selector.record_seen(
-                PathRef {
-                    kind: ArenaKind::Included,
-                    offset,
-                    len: path.len(),
-                },
-                &path,
-            );
-        } else {
-            let offset = selector.skipped_path_arena.len();
-            selector.skipped_path_arena.push_str(&path);
-            selector = selector.record_seen(
-                PathRef {
-                    kind: ArenaKind::Skipped,
-                    offset,
-                    len: path.len(),
-                },
-                &path,
-            );
         }
+        selector.seen_paths.insert(path);
         Ok(selector)
     }
 }

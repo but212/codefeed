@@ -6,7 +6,7 @@
 #![warn(clippy::missing_errors_doc)]
 #![warn(clippy::missing_panics_doc)]
 
-//! Converts local directories or GitHub/GitLab repositories into LLM prompt digests (text or XML).
+//! Converts local directories or GitHub/GitLab/Codeberg repositories into LLM prompt digests (text or XML).
 //!
 //! Built on Functional Core, Imperative Shell (FCIS):
 //! - `core`: pure policy limits, filtering, ASCII tree rendering, and formatting.
@@ -37,7 +37,7 @@ pub use core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
 pub use core::policy::{ExcludePatterns, Limits};
 pub use core::remote::RemoteApiError;
-pub use core::source::{GitRef, GithubOwner, GitlabNamespace, RepoName, Source, Subpath};
+pub use core::source::{GitRef, GitlabNamespace, RepoName, RepoOwner, Source, Subpath};
 pub use shell::error::IngestError;
 pub use shell::ingest;
 

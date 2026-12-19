@@ -85,6 +85,8 @@ pub(crate) const ARCHIVE_MAX_HEADER_BYTES: u64 = 64 * 1024;
 pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 /// Bytes of a non-success remote API response body kept for the error message.
 pub(crate) const REMOTE_ERROR_BODY_BYTES: u64 = 4 * 1024;
+/// Maximum bytes read from a remote repository metadata JSON response (e.g. `default_branch` lookup).
+pub(crate) const REMOTE_METADATA_BODY_BYTES: u64 = 64 * 1024;
 /// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
 /// sender, which bounds the file bodies held at once to this value plus two.
 pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;

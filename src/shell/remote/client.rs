@@ -12,14 +12,14 @@ use ureq::typestate::WithoutBody;
 use ureq::{Agent, Body, RequestBuilder};
 use zeroize::Zeroizing;
 
-use crate::core::error::ErrorDetail;
+use crate::core::error::{DomainError, ErrorDetail};
 use crate::core::policy::{ARCHIVE_MAX_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
 use crate::core::remote::{
     Auth, RateLimitHeaders, RemoteProvider, RequestOutcome, api_error, format_bearer_token,
     is_api_url, is_html_content_type, next_retry_delay, retry_warning,
 };
 use crate::shell::error::IngestError;
-use crate::shell::write_stderr_line;
+use crate::shell::stdio::write_stderr_line;
 
 const REMOTE_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
@@ -37,6 +37,27 @@ fn build_agent() -> Agent {
         .build();
 
     Agent::new_with_config(config)
+}
+
+/// Downloads up to `max_bytes` from `url` using the same retry and origin policy as [`stream_url`].
+pub(super) fn fetch_bytes(
+    provider: RemoteProvider,
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, IngestError> {
+    let reader = stream_url(provider, url)?;
+    let mut buf = Vec::new();
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| IngestError::Http(ErrorDetail::new(err.to_string())))?;
+    if buf.len() > cap {
+        return Err(
+            DomainError::invalid_metadata("remote repository metadata exceeds size limit").into(),
+        );
+    }
+    Ok(buf)
 }
 
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
@@ -58,7 +79,7 @@ pub(super) fn stream_url(
                     .and_then(|v| v.to_str().ok());
                 if is_html_content_type(content_type) {
                     return Err(IngestError::Http(ErrorDetail::new(format!(
-                        "{} returned an HTML page instead of an archive (authentication may be required)",
+                        "{} returned an HTML page instead of expected content (authentication may be required)",
                         provider.label()
                     ))));
                 }
@@ -225,11 +246,11 @@ fn unix_now_secs() -> u64 {
         .map_or(u64::MAX, |now| now.as_secs())
 }
 
-fn resolve_token_with<F>(env_vars: [&str; 2], mut lookup: F) -> Option<Zeroizing<String>>
+fn resolve_token_with<F>(env_vars: &[&str], mut lookup: F) -> Option<Zeroizing<String>>
 where
     F: FnMut(&str) -> Option<String>,
 {
-    env_vars.into_iter().find_map(|key| {
+    env_vars.iter().find_map(|key| {
         let raw = Zeroizing::new(lookup(key)?);
         format_bearer_token(&raw)
     })
@@ -245,7 +266,6 @@ mod tests {
 
     use crate::core::policy::{MAX_ATTEMPTS, RETRY_MAX_DELAY_MS};
     use crate::core::remote::RemoteApiError;
-    use crate::core::remote::{GITHUB_TOKEN_ENV_VARS, GITLAB_TOKEN_ENV_VARS};
     use crate::shell::testing::{MockServer, http_response};
 
     fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
@@ -366,7 +386,7 @@ mod tests {
         // (case, response, status, exact message): a 4xx is terminal, with or without remaining quota.
         let token_hint = format!(
             "(set {} to authenticate or increase rate limits)",
-            GITHUB_TOKEN_ENV_VARS.join(" or ")
+            RemoteProvider::Github.token_env_vars().join(" or ")
         );
         let cases = [
             (
@@ -515,45 +535,49 @@ mod tests {
             move |key: &str| map.get(key).copied().map(String::from)
         };
 
+        let gh_vars = RemoteProvider::Github.token_env_vars();
+        let gl_vars = RemoteProvider::Gitlab.token_env_vars();
+        let cb_vars = RemoteProvider::Codeberg.token_env_vars();
+
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
+            resolve_token_with(gh_vars, mock_env(env)),
             Some(Zeroizing::new("Bearer token_a".into()))
         );
 
         let env = HashMap::from([("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
+            resolve_token_with(gh_vars, mock_env(env)),
             Some(Zeroizing::new("Bearer token_b".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "   "), ("GH_TOKEN", "valid_token")]);
         assert_eq!(
-            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
+            resolve_token_with(gh_vars, mock_env(env)),
             Some(Zeroizing::new("Bearer valid_token".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "")]);
-        assert_eq!(
-            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
-            None
-        );
+        assert_eq!(resolve_token_with(gh_vars, mock_env(env)), None);
 
         let env = HashMap::new();
-        assert_eq!(
-            resolve_token_with(GITHUB_TOKEN_ENV_VARS, mock_env(env)),
-            None
-        );
+        assert_eq!(resolve_token_with(gh_vars, mock_env(env)), None);
 
         let gl_env = HashMap::from([("GITLAB_TOKEN", "gl_a"), ("GL_TOKEN", "gl_b")]);
         assert_eq!(
-            resolve_token_with(GITLAB_TOKEN_ENV_VARS, mock_env(gl_env)),
+            resolve_token_with(gl_vars, mock_env(gl_env)),
             Some(Zeroizing::new("Bearer gl_a".into()))
         );
         let gl_fallback = HashMap::from([("GL_TOKEN", "gl_b")]);
         assert_eq!(
-            resolve_token_with(GITLAB_TOKEN_ENV_VARS, mock_env(gl_fallback)),
+            resolve_token_with(gl_vars, mock_env(gl_fallback)),
             Some(Zeroizing::new("Bearer gl_b".into()))
+        );
+
+        let cb_env = HashMap::from([("CODEBERG_TOKEN", "cb_tok")]);
+        assert_eq!(
+            resolve_token_with(cb_vars, mock_env(cb_env)),
+            Some(Zeroizing::new("Bearer cb_tok".into()))
         );
     }
 
