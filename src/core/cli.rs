@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 use crate::core::error::{DomainError, sanitize_single_line};
+use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::{Source, Subpath};
+use crate::core::source::Source;
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...";
 
@@ -131,10 +132,9 @@ enum Arg {
     Help,
     /// `-V` or `--version`.
     Version,
-    /// A value option, preserving its spelling for diagnostics.
+    /// A value option, optionally carrying an inline `=` value.
     Flag {
         flag: Flag,
-        spelling: &'static str,
         inline: Option<OsString>,
     },
     /// An option-like argument that is not a known flag.
@@ -157,25 +157,21 @@ fn classify_arg(arg: &OsStr) -> Arg {
 
     let separator = bytes.iter().position(|&byte| byte == b'=');
     let prefix = &bytes[..separator.unwrap_or(bytes.len())];
-    let (flag, spelling) = match prefix {
-        b"-o" => (Flag::Output, "-o"),
-        b"--output" => (Flag::Output, "--output"),
-        b"-r" => (Flag::Reference, "-r"),
-        b"--ref" => (Flag::Reference, "--ref"),
-        b"-p" => (Flag::Subpath, "-p"),
-        b"--path" => (Flag::Subpath, "--path"),
-        b"-f" => (Flag::Format, "-f"),
-        b"--format" => (Flag::Format, "--format"),
-        b"-x" => (Flag::Exclude, "-x"),
-        b"--exclude" => (Flag::Exclude, "--exclude"),
+    let flag = match prefix {
+        b"-o" => Flag::Output,
+        b"--output" => Flag::Output,
+        b"-r" => Flag::Reference,
+        b"--ref" => Flag::Reference,
+        b"-p" => Flag::Subpath,
+        b"--path" => Flag::Subpath,
+        b"-f" => Flag::Format,
+        b"--format" => Flag::Format,
+        b"-x" => Flag::Exclude,
+        b"--exclude" => Flag::Exclude,
         _ => return Arg::Unknown,
     };
     let inline = separator.map(|sep| inline_value(arg, sep + 1));
-    Arg::Flag {
-        flag,
-        spelling,
-        inline,
-    }
+    Arg::Flag { flag, inline }
 }
 
 /// Extracts the value after the matched ASCII `flag=` prefix.
@@ -226,20 +222,16 @@ where
             Arg::Flag {
                 flag,
                 inline: Some(value),
-                ..
             } => {
                 acc = acc.map(|parsed| parsed.with_value(flag, value));
             }
-            Arg::Flag {
-                flag,
-                spelling,
-                inline: None,
-            } => {
+            Arg::Flag { flag, inline: None } => {
                 // The value position consumes one token even after an earlier error.
                 let Some(value) = args.next() else {
                     acc?;
                     return Err(DomainError::usage(format!(
-                        "a value is required for '{spelling}' but none was supplied"
+                        "a value is required for '{}' but none was supplied",
+                        arg.to_string_lossy()
                     )));
                 };
                 acc = acc.map(|parsed| parsed.with_value(flag, value));

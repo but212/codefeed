@@ -8,7 +8,7 @@ use httpdate::parse_http_date;
 
 use crate::core::error::sanitize_single_line;
 use crate::core::policy::{MAX_ATTEMPTS, RETRY_INITIAL_DELAY_MS, RETRY_MAX_DELAY_MS};
-use crate::core::remote::RemoteProvider;
+use crate::core::source::RemoteProvider;
 
 /// Non-success remote API response. `Display` renders the message without the error-kind prefix.
 ///
@@ -218,16 +218,16 @@ impl RateLimitHeaders {
     }
 }
 
-/// Action outcome from a network / HTTP attempt.
+/// Outcome of a single HTTP attempt used to decide whether to retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestOutcome {
+    /// Server responded with an HTTP status code and parsed rate-limit headers.
     HttpStatus {
         status: u16,
         rate_limit: RateLimitHeaders,
     },
-    TransportError {
-        retryable: bool,
-    },
+    /// Request failed before receiving a response.
+    TransportError { retryable: bool },
 }
 
 /// Returns the backoff delay if `outcome` at zero-based `attempt` should be retried, or `None` to fail.

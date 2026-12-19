@@ -1,7 +1,5 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
-use std::io::{self, Read};
-
 use crate::core::config::{IngestReport, RunConfig};
 use crate::core::remote::RemoteTarget;
 use crate::core::render::render_collection;
@@ -10,24 +8,12 @@ use crate::shell::error::IngestError;
 
 pub(crate) mod cli;
 pub(crate) mod error;
+mod io;
 mod local;
 mod output;
 mod remote;
-mod stdio;
 #[cfg(test)]
 mod testing;
-
-/// Reads up to `max_bytes.saturating_add(1)` bytes from `reader` into `buf`.
-///
-/// The extra sentinel byte lets callers distinguish an exact-limit payload from an overrun without
-/// reading the rest of the stream.
-pub(in crate::shell) fn read_capped(
-    reader: impl Read,
-    max_bytes: u64,
-    buf: &mut Vec<u8>,
-) -> io::Result<usize> {
-    reader.take(max_bytes.saturating_add(1)).read_to_end(buf)
-}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -113,9 +99,76 @@ mod tests {
 
     use crate::core::config::{DigestFormat, OutputTarget};
     use crate::core::error::{DomainError, ErrorDetail};
-    use crate::core::remote::{Auth, RemoteProvider, api_error};
-    use crate::core::source::GitRef;
+    use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE_USIZE};
+    use crate::core::remote::{Auth, api_error};
+    use crate::core::source::{GitRef, RemoteProvider, RepoName, RepoOwner};
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
+
+    #[test]
+    fn user_exclusions_select_the_same_files_locally_and_from_an_archive()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let oversized = vec![b'x'; MAX_FILE_SIZE_USIZE + 1];
+        let entries: [(&str, &[u8]); 13] = [
+            ("src/main.rs", b"fn main() {}"),
+            ("src/app.log", b"log"),
+            ("src/keep.log", b"keep"),
+            // Binary body under an excluded dir verifies excluded entries are not counted as skipped.
+            ("build/out.txt", b"\0\x01\x02"),
+            ("build/keep.log", b"pruned"),
+            ("lib/build/x.txt", b"x"),
+            ("top", b"anchored"),
+            ("lib/top", b"nested"),
+            (".hidden", b"hidden"),
+            ("Cargo.lock", b"[lockfile]"),
+            (".env", b"SECRET=true"),
+            ("oversized.txt", oversized.as_slice()),
+            ("data.bin", b"\0\x01"),
+        ];
+        let exclude = ExcludePatterns::new(["build/", "*.log"])?
+            .try_combine(ExcludePatterns::new(["!keep.log", "/top"])?)?;
+
+        let root = TempDirGuard::new("differential_exclude")?;
+        for (path, body) in entries {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
+            fs::write(file, body)?;
+        }
+        let local = local::collect(&root, None, None, &exclude, Limits::default())?;
+
+        let names: Vec<String> = entries
+            .iter()
+            .map(|(path, _)| format!("repo-root/{path}"))
+            .collect();
+        let tar_entries: Vec<(&str, &[u8], EntryType)> = names
+            .iter()
+            .zip(entries)
+            .map(|(name, (_, body))| (name.as_str(), body, EntryType::Regular))
+            .collect();
+        let tarball = gzip_tarball(&tar_entries);
+        let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&tarball));
+        let owner = RepoOwner::new("owner")?;
+        let repo = RepoName::new("repo")?;
+        let remote = remote::collect(
+            &server.url(""),
+            RemoteTarget::Github {
+                owner: &owner,
+                repo: &repo,
+            },
+            None,
+            None,
+            &exclude,
+            Limits::default(),
+        )?;
+        server.join();
+
+        let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();
+        let remote_paths: Vec<&str> = remote.files.iter().map(|f| f.path).collect();
+        assert_eq!(local_paths, vec!["lib/top", "src/keep.log", "src/main.rs"]);
+        assert_eq!(local_paths, remote_paths);
+        assert_eq!(local.skipped, 2, "data.bin and oversized.txt are skipped");
+        assert_eq!(local.skipped, remote.skipped);
+        Ok(())
+    }
 
     #[test]
     fn ingest_report_output_keeps_the_requested_path() -> Result<(), Box<dyn std::error::Error>> {

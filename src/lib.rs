@@ -35,9 +35,10 @@ pub(crate) mod shell;
 
 pub use core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
+pub use core::path::Subpath;
 pub use core::policy::{ExcludePatterns, Limits};
 pub use core::remote::RemoteApiError;
-pub use core::source::{GitRef, GitlabNamespace, RepoName, RepoOwner, Source, Subpath};
+pub use core::source::{GitRef, GitlabNamespace, RepoName, RepoOwner, Source};
 pub use shell::error::IngestError;
 pub use shell::ingest;
 

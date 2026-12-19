@@ -300,7 +300,8 @@ fn invalid_pattern(pattern: &str, reason: impl std::fmt::Display) -> DomainError
 mod tests {
     use super::*;
     use crate::core::error::ErrorDetail;
-    use crate::core::path::{AdmittedDir, admit_dir};
+    use crate::core::path::{AdmittedDir, admit_dir, classify_segments};
+    use crate::core::policy::MAX_PATH_DEPTH;
 
     #[test]
     fn exclude_patterns_equality_ignores_unquoted_trailing_whitespace() -> Result<(), DomainError> {
@@ -320,11 +321,7 @@ mod tests {
                 .copied()
                 .filter(|seg| !seg.is_empty() && *seg != b".");
             return !matches!(
-                crate::core::path::classify_segments(
-                    filtered,
-                    patterns,
-                    crate::core::policy::MAX_PATH_DEPTH
-                ),
+                classify_segments(filtered, patterns, MAX_PATH_DEPTH),
                 Ok(Some(_))
             );
         }
@@ -335,7 +332,7 @@ mod tests {
             };
             dir = admitted;
         }
-        dir.depth() > crate::core::policy::MAX_PATH_DEPTH
+        dir.depth() > MAX_PATH_DEPTH
     }
 
     /// Whether the user patterns exclude the path. It must be rejected with these patterns but not

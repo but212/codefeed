@@ -1,4 +1,4 @@
-//! Remote HTTP API protocol: provider registry, URL/token helpers, retry policy, and metadata parsing.
+//! Remote HTTP API protocol: URL/token helpers, retry policy, and metadata parsing.
 
 mod metadata;
 mod retry;
@@ -13,82 +13,8 @@ pub(crate) use retry::{
 
 use zeroize::Zeroizing;
 
-use crate::core::source::{GitlabNamespace, RepoName, RepoOwner, Subpath};
-
-const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
-const CODEBERG_TOKEN_ENV_VARS: [&str; 1] = ["CODEBERG_TOKEN"];
-
-const GITHUB_API_BASE_URL: &str = "https://api.github.com";
-const GITHUB_API_VERSION: &str = "2022-11-28";
-const GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-const CODEBERG_API_BASE_URL: &str = "https://codeberg.org/api/v1";
-
-/// Remote hosting provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemoteProvider {
-    Github,
-    Gitlab,
-    Codeberg,
-}
-
-impl RemoteProvider {
-    /// Display name used in warnings and diagnostics.
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Github => "GitHub",
-            Self::Gitlab => "GitLab",
-            Self::Codeberg => "Codeberg",
-        }
-    }
-
-    /// Environment variable names searched for a token, in priority order.
-    #[must_use]
-    pub(crate) const fn token_env_vars(self) -> &'static [&'static str] {
-        match self {
-            Self::Github => &GITHUB_TOKEN_ENV_VARS,
-            Self::Gitlab => &GITLAB_TOKEN_ENV_VARS,
-            Self::Codeberg => &CODEBERG_TOKEN_ENV_VARS,
-        }
-    }
-
-    /// Default API base URL for this provider.
-    #[must_use]
-    pub(crate) const fn api_base_url(self) -> &'static str {
-        match self {
-            Self::Github => GITHUB_API_BASE_URL,
-            Self::Gitlab => GITLAB_API_BASE_URL,
-            Self::Codeberg => CODEBERG_API_BASE_URL,
-        }
-    }
-
-    /// Provider-specific HTTP headers sent to the trusted API origin.
-    #[must_use]
-    pub(crate) const fn api_headers(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Github => &[("X-Github-Api-Version", GITHUB_API_VERSION)],
-            Self::Gitlab | Self::Codeberg => &[],
-        }
-    }
-    /// Default public web host for this provider.
-    #[must_use]
-    pub(crate) const fn web_host(self) -> &'static str {
-        match self {
-            Self::Github => "github.com",
-            Self::Gitlab => "gitlab.com",
-            Self::Codeberg => "codeberg.org",
-        }
-    }
-
-    /// Resolves a host name (case-insensitively) to its supported [`RemoteProvider`].
-    #[must_use]
-    pub(crate) fn from_web_host(host: &str) -> Option<Self> {
-        [Self::Github, Self::Gitlab, Self::Codeberg]
-            .into_iter()
-            .find(|provider| host.eq_ignore_ascii_case(provider.web_host()))
-    }
-}
+use crate::core::path::Subpath;
+use crate::core::source::{GitlabNamespace, RemoteProvider, RepoName, RepoOwner};
 
 /// Borrowed target repository coordinates enforcing provider-specific identifier types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,45 +43,19 @@ impl RemoteTarget<'_> {
             Self::Codeberg { .. } => RemoteProvider::Codeberg,
         }
     }
+
+    /// Canonical public web URL for this repository, used as the digest label for remote sources.
+    #[must_use]
+    pub(crate) fn repository_url(self) -> String {
+        let (owner, repo): (&str, &RepoName) = match self {
+            Self::Github { owner, repo } | Self::Codeberg { owner, repo } => (owner, repo),
+            Self::Gitlab { namespace, repo } => (namespace, repo),
+        };
+        format!("https://{}/{owner}/{repo}", self.provider().web_host())
+    }
 }
 
-/// Returns `true` when a `Content-Type` header value has media type `text/html`.
-#[must_use]
-pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
-    content_type.is_some_and(|ct| {
-        let media_type = ct.split(';').next().unwrap_or(ct).trim();
-        media_type.eq_ignore_ascii_case("text/html")
-    })
-}
-
-/// Returns `true` when `url` targets the trusted API origin for `provider`.
-#[must_use]
-pub(crate) fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
-    let base = provider.api_base_url();
-    url.strip_prefix(base)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
-/// Normalizes a raw token string into a `Bearer <token>` header value, returning `None` if blank.
-#[must_use]
-pub(crate) fn format_bearer_token(raw: &str) -> Option<Zeroizing<String>> {
-    let trimmed = raw.trim_ascii();
-    (!trimmed.is_empty()).then(|| Zeroizing::new(format!("Bearer {trimmed}")))
-}
-
-/// Canonical public web URL for a repository, used as the digest label for remote sources.
-#[must_use]
-pub(crate) fn repository_url(target: RemoteTarget<'_>) -> String {
-    let (owner, repo): (&str, &RepoName) = match target {
-        RemoteTarget::Github { owner, repo } | RemoteTarget::Codeberg { owner, repo } => {
-            (owner, repo)
-        }
-        RemoteTarget::Gitlab { namespace, repo } => (namespace, repo),
-    };
-    format!("https://{}/{owner}/{repo}", target.provider().web_host())
-}
-
-/// Repository metadata API URL for Codeberg (`GET /repos/{owner}/{repo}`).
+/// Repository metadata API URL (`GET /repos/{owner}/{repo}`), used for GitHub and Codeberg.
 #[must_use]
 pub(crate) fn repo_metadata_url(base: &str, owner: &RepoOwner, repo: &RepoName) -> String {
     let mut url = format!("{base}/repos/");
@@ -163,16 +63,6 @@ pub(crate) fn repo_metadata_url(base: &str, owner: &RepoOwner, repo: &RepoName) 
     url.push('/');
     push_percent_encoded(&mut url, repo);
     url
-}
-
-fn push_percent_encoded(url: &mut String, segment: &str) {
-    for b in segment.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            url.push(b as char);
-        } else {
-            let _ = write!(url, "%{b:02X}");
-        }
-    }
 }
 
 /// Constructs the GitHub tarball download URL under `base`.
@@ -185,7 +75,6 @@ pub(crate) fn github_tarball_url(
 ) -> String {
     let mut url = repo_metadata_url(base, owner, repo);
     url.push_str("/tarball");
-
     if let Some(reference) = reference {
         url.push('/');
         push_percent_encoded(&mut url, reference);
@@ -236,6 +125,31 @@ pub(crate) fn codeberg_tarball_url(
     push_percent_encoded(&mut url, reference);
     url.push_str(".tar.gz");
     url
+}
+
+/// Returns `true` when `url` targets the trusted API origin for `provider`.
+#[must_use]
+pub(crate) fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
+    let base = provider.api_base_url();
+    url.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Normalizes a raw token string into a `Bearer <token>` header value, returning `None` if blank.
+#[must_use]
+pub(crate) fn format_bearer_token(raw: &str) -> Option<Zeroizing<String>> {
+    let trimmed = raw.trim_ascii();
+    (!trimmed.is_empty()).then(|| Zeroizing::new(format!("Bearer {trimmed}")))
+}
+
+fn push_percent_encoded(url: &mut String, segment: &str) {
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            url.push(b as char);
+        } else {
+            let _ = write!(url, "%{b:02X}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -312,64 +226,69 @@ mod tests {
         let owner = |s: &str| RepoOwner::new(s).unwrap();
         let ns = |s: &str| GitlabNamespace::new(s).unwrap();
 
+        fn gh<'a>(owner: &'a RepoOwner, repo: &'a RepoName) -> RemoteTarget<'a> {
+            RemoteTarget::Github { owner, repo }
+        }
+        fn gl<'a>(namespace: &'a GitlabNamespace, repo: &'a RepoName) -> RemoteTarget<'a> {
+            RemoteTarget::Gitlab { namespace, repo }
+        }
+        fn cb<'a>(owner: &'a RepoOwner, repo: &'a RepoName) -> RemoteTarget<'a> {
+            RemoteTarget::Codeberg { owner, repo }
+        }
+
         assert_eq!(
-            repository_url(RemoteTarget::Github {
-                owner: &owner("but212"),
-                repo: &name("codefeed"),
-            }),
+            gh(&owner("but212"), &name("codefeed")).repository_url(),
             "https://github.com/but212/codefeed"
         );
         assert_eq!(
-            repository_url(RemoteTarget::Gitlab {
-                namespace: &ns("group/sub"),
-                repo: &name("repo"),
-            }),
+            gl(&ns("group/sub"), &name("repo")).repository_url(),
             "https://gitlab.com/group/sub/repo"
         );
         assert_eq!(
-            repository_url(RemoteTarget::Codeberg {
-                owner: &owner("forge"),
-                repo: &name("repo"),
-            }),
+            cb(&owner("forge"), &name("repo")).repository_url(),
             "https://codeberg.org/forge/repo"
         );
         assert_eq!(
-            repo_metadata_url(CODEBERG_API_BASE_URL, &owner("forge"), &name("repo")),
+            repo_metadata_url(
+                RemoteProvider::Codeberg.api_base_url(),
+                &owner("forge"),
+                &name("repo"),
+            ),
             "https://codeberg.org/api/v1/repos/forge/repo"
         );
         assert_eq!(
             codeberg_tarball_url(
-                CODEBERG_API_BASE_URL,
+                RemoteProvider::Codeberg.api_base_url(),
                 &owner("forge"),
                 &name("repo"),
-                "feature/1"
+                "feature/1",
             ),
             "https://codeberg.org/api/v1/repos/forge/repo/archive/feature%2F1.tar.gz"
         );
         assert_eq!(
             github_tarball_url(
-                GITHUB_API_BASE_URL,
+                RemoteProvider::Github.api_base_url(),
                 &owner("rust-lang"),
                 &name("cargo"),
-                None
+                None,
             ),
             "https://api.github.com/repos/rust-lang/cargo/tarball"
         );
         assert_eq!(
             github_tarball_url(
-                GITHUB_API_BASE_URL,
+                RemoteProvider::Github.api_base_url(),
                 &owner("rust-lang"),
                 &name("cargo"),
-                Some("main")
+                Some("main"),
             ),
             "https://api.github.com/repos/rust-lang/cargo/tarball/main"
         );
         assert_eq!(
             github_tarball_url(
-                GITHUB_API_BASE_URL,
+                RemoteProvider::Github.api_base_url(),
                 &owner("owner"),
                 &name("repo"),
-                Some("feature/test")
+                Some("feature/test"),
             ),
             "https://api.github.com/repos/owner/repo/tarball/feature%2Ftest"
         );
@@ -378,33 +297,33 @@ mod tests {
                 "http://127.0.0.1:8080",
                 &owner("owner"),
                 &name("repo"),
-                Some("main")
+                Some("main"),
             ),
             "http://127.0.0.1:8080/repos/owner/repo/tarball/main"
         );
         assert_eq!(
             gitlab_tarball_url(
-                GITLAB_API_BASE_URL,
+                RemoteProvider::Gitlab.api_base_url(),
                 &ns("group/sub"),
                 &name("repo"),
                 None,
-                None
+                None,
             ),
             "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz"
         );
         assert_eq!(
             gitlab_tarball_url(
-                GITLAB_API_BASE_URL,
+                RemoteProvider::Gitlab.api_base_url(),
                 &ns("group/sub"),
                 &name("repo"),
                 Some("feature/1"),
-                None
+                None,
             ),
             "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=feature%2F1"
         );
         assert_eq!(
             gitlab_tarball_url(
-                GITLAB_API_BASE_URL,
+                RemoteProvider::Gitlab.api_base_url(),
                 &ns("group/sub"),
                 &name("repo"),
                 None,
@@ -414,7 +333,7 @@ mod tests {
         );
         assert_eq!(
             gitlab_tarball_url(
-                GITLAB_API_BASE_URL,
+                RemoteProvider::Gitlab.api_base_url(),
                 &ns("group/sub"),
                 &name("repo"),
                 Some("main"),
@@ -440,31 +359,41 @@ mod tests {
                 format!("%{byte:02X}")
             };
             assert_eq!(
-                github_tarball_url(GITHUB_API_BASE_URL, &o, &r, Some(&c.to_string())),
+                github_tarball_url(
+                    RemoteProvider::Github.api_base_url(),
+                    &o,
+                    &r,
+                    Some(&c.to_string()),
+                ),
                 format!("{PREFIX}{expected}"),
                 "{c:?}"
             );
         }
         assert_eq!(
-            github_tarball_url(GITHUB_API_BASE_URL, &o, &r, Some("\u{e9}")),
+            github_tarball_url(
+                RemoteProvider::Github.api_base_url(),
+                &o,
+                &r,
+                Some("\u{e9}")
+            ),
             format!("{PREFIX}%C3%A9")
         );
         assert_eq!(
             github_tarball_url(
-                GITHUB_API_BASE_URL,
+                RemoteProvider::Github.api_base_url(),
                 &owner("caf\u{e9}"),
                 &name("repo"),
-                None
+                None,
             ),
             "https://api.github.com/repos/caf%C3%A9/repo/tarball"
         );
         let encoded_repo = concat!("r{", "c}");
         assert_eq!(
             github_tarball_url(
-                GITHUB_API_BASE_URL,
+                RemoteProvider::Github.api_base_url(),
                 &owner("a<b>"),
                 &name(encoded_repo),
-                Some("v1")
+                Some("v1"),
             ),
             "https://api.github.com/repos/a%3Cb%3E/r%7Bc%7D/tarball/v1"
         );

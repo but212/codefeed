@@ -10,21 +10,21 @@ use crate::core::archive::{
     TarEntry, normalize_tar_entry_path, parse_pax_comment, probe_tar_subpath_entry,
 };
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::path::Candidate;
+use crate::core::path::{Candidate, Subpath};
 use crate::core::policy::{
     ARCHIVE_BUFFER_BYTES, ARCHIVE_MAX_DECOMPRESSED_BYTES, ARCHIVE_MAX_HEADER_BYTES,
     ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
 };
 use crate::core::selector::{CollectionResult, Selector};
-use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
+use crate::shell::io::read_capped;
 
 /// Collects files from a tarball reader into a [`CollectionResult`].
 ///
 /// Streams entries via [`ARCHIVE_BUFFER_BYTES`], reads PAX global commit revisions (falling back to
 /// `default_reference`), filters entries via core policies (and optional `subpath` scoping), and
 /// feeds candidates to [`Selector`].
-pub(in crate::shell) fn collect<R: Read>(
+pub(super) fn collect<R: Read>(
     reader: R,
     label: impl Into<String>,
     default_reference: Option<&str>,
@@ -67,18 +67,14 @@ pub(in crate::shell) fn collect<R: Read>(
                         saw_subpath = true;
                         selector = selector.admit_unstorable();
                     }
-                    TarEntry::Candidate(Candidate::Valid(path, ())) => {
+                    TarEntry::Candidate(Candidate::Valid(path)) => {
                         saw_subpath = true;
                         let pending = selector.admit_file(path)?;
                         let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            crate::shell::read_capped(
-                                &mut entry,
-                                limits.max_file_size,
-                                &mut content_scratch,
-                            )
-                            .map_err(|err| meter.stream_error(&err))?;
+                            read_capped(&mut entry, limits.max_file_size, &mut content_scratch)
+                                .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
                         selector = pending.settle(bytes)?;

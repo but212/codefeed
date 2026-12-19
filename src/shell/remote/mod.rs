@@ -1,20 +1,17 @@
 //! Remote repository collection orchestration: tarball URL, HTTP stream, and archive ingestion.
 
-#[cfg(not(test))]
 mod archive;
-#[cfg(test)]
-pub(in crate::shell) mod archive;
 mod client;
 
 use std::borrow::Cow;
 
+use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits, REMOTE_METADATA_BODY_BYTES};
 use crate::core::remote::{
     RemoteTarget, codeberg_tarball_url, github_tarball_url, gitlab_tarball_url,
-    parse_default_branch, repo_metadata_url, repository_url,
+    parse_default_branch, repo_metadata_url,
 };
 use crate::core::selector::CollectionResult;
-use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
@@ -51,7 +48,7 @@ pub(super) fn collect(
         }
     };
     let reader = client::stream_url(provider, &url)?;
-    let label = repository_url(target);
+    let label = target.repository_url();
     archive::collect(
         reader,
         label,

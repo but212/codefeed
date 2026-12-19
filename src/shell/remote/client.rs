@@ -15,11 +15,12 @@ use zeroize::Zeroizing;
 use crate::core::error::{DomainError, ErrorDetail};
 use crate::core::policy::{ARCHIVE_MAX_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
 use crate::core::remote::{
-    Auth, RateLimitHeaders, RemoteProvider, RequestOutcome, api_error, format_bearer_token,
-    is_api_url, is_html_content_type, next_retry_delay, retry_warning,
+    Auth, RateLimitHeaders, RequestOutcome, api_error, format_bearer_token, is_api_url,
+    next_retry_delay, retry_warning,
 };
+use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
-use crate::shell::stdio::write_stderr_line;
+use crate::shell::io::{read_capped, write_stderr_line};
 
 const REMOTE_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
 
@@ -48,7 +49,7 @@ pub(super) fn fetch_bytes(
     let reader = stream_url(provider, url)?;
     let mut buf = Vec::new();
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    crate::shell::read_capped(reader, max_bytes, &mut buf)
+    read_capped(reader, max_bytes, &mut buf)
         .map_err(|err| IngestError::Http(ErrorDetail::new(err.to_string())))?;
     if buf.len() > cap {
         return Err(
@@ -191,6 +192,14 @@ impl RequestPolicy {
         }
         request
     }
+}
+
+/// Returns `true` when a `Content-Type` header value has media type `text/html`.
+fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| {
+        let media_type = ct.split(';').next().unwrap_or(ct).trim();
+        media_type.eq_ignore_ascii_case("text/html")
+    })
 }
 
 const fn is_retryable_transport(error: &ureq::Error) -> bool {

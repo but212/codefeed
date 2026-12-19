@@ -1,14 +1,19 @@
 //! Output delivery: target resolution, atomic file replacement, and stdout streaming.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::config::OutputTarget;
-use crate::core::path::output_file_name;
+use crate::core::error::DomainError;
+#[cfg(unix)]
+use crate::core::error::sanitize_single_line;
 use crate::shell::error::IngestError;
+#[cfg(unix)]
+use crate::shell::io::write_stderr_line;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -23,6 +28,29 @@ impl ResolvedOutput {
     pub(super) fn file(&self) -> Option<&Path> {
         self.0.as_deref()
     }
+}
+
+/// Extracts the terminal filename for [`OutputTarget::File`], rejecting
+/// directory-suffixed paths (`out/`, `out/.`) or paths without a filename component.
+fn output_file_name(path: &Path) -> Result<&OsStr, DomainError> {
+    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let trimmed = bytes
+        .strip_suffix(b".")
+        .filter(|prefix| {
+            prefix
+                .last()
+                .is_some_and(|&b| path::is_separator(char::from(b)))
+        })
+        .unwrap_or(bytes);
+    let has_dir_syntax = trimmed
+        .last()
+        .is_some_and(|&b| path::is_separator(char::from(b)));
+
+    (!has_dir_syntax)
+        .then(|| path.file_name())
+        .flatten()
+        .ok_or_else(|| DomainError::usage("output path has no filename"))
 }
 
 /// Parent directory of `path`, or `.` when the path is a bare filename.
@@ -152,11 +180,9 @@ impl Drop for TempPath {
 /// Warning text for a failed parent-directory sync, or `None` when the sync succeeded.
 #[cfg(unix)]
 fn sync_warning(parent: &Path, synced: io::Result<()>) -> Option<String> {
-    synced.err().map(|err| {
-        use crate::core::error::sanitize_single_line;
-
-        sanitize_single_line(format!("warning: {}: {err}", parent.display()))
-    })
+    synced
+        .err()
+        .map(|err| sanitize_single_line(format!("warning: {}: {err}", parent.display())))
 }
 
 /// Replaces `output` atomically with `bytes`, leaving the previous file intact on failure.
@@ -189,7 +215,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     {
         let synced = fs::File::open(parent).and_then(|dir| dir.sync_all());
         if let Some(warning) = sync_warning(parent, synced) {
-            crate::shell::stdio::write_stderr_line(&warning);
+            write_stderr_line(&warning);
         }
     }
 

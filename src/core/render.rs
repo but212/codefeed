@@ -467,8 +467,9 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
 mod tests {
     use super::*;
 
-    use crate::ErrorDetail;
+    use crate::core::error::ErrorDetail;
     use crate::core::normalized_path;
+    use crate::core::path::Subpath;
     use crate::core::policy::{
         ASCII_BYTES_PER_TOKEN, Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
     };
@@ -603,7 +604,7 @@ mod tests {
         );
 
         let mut scoped_collection = collection;
-        scoped_collection.subpath = Some(crate::core::source::Subpath::new("crates/core").unwrap());
+        scoped_collection.subpath = Some(Subpath::new("crates/core").unwrap());
         let scoped_text = String::from_utf8(
             render_collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?.bytes,
         )?;

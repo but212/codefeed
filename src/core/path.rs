@@ -1,8 +1,7 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
-use std::ffi::OsStr;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::Deref;
-use std::path::{self, Path};
 use std::str;
 
 use memchr::memchr;
@@ -22,41 +21,74 @@ impl Deref for NormalizedPath {
     }
 }
 
-/// Candidate path outcome from classification, optionally carrying a read body (I-03).
+/// Candidate path outcome from classification (I-03).
 ///
-/// An entry is either a storable path (with `()` at classification, a local path for dispatch, or a worker reply receiver in local pipeline slots)
-/// or an unstorable entry (non-UTF-8 or exceeding `MAX_PATH_BYTES`) counted as skipped outside storable budgets.
+/// An entry is either a storable path or an unstorable entry (non-UTF-8 or exceeding `MAX_PATH_BYTES`)
+/// counted as skipped outside storable budgets.
 /// Ignored entries (hidden, conventional noise, sensitive patterns, or empty/root) are represented by `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Candidate<B = ()> {
+pub(crate) enum Candidate {
     /// Normalized relative UTF-8 path within `MAX_PATH_BYTES`.
-    Valid(NormalizedPath, B),
+    Valid(NormalizedPath),
     /// Path that is not hidden/ignored but cannot be stored, because it is non-UTF-8 or longer
     /// than `MAX_PATH_BYTES`. Counted as skipped without occupying storable candidate slots.
     Unstorable,
 }
 
-/// Extracts the terminal filename for [`crate::core::config::OutputTarget::File`], rejecting
-/// directory-suffixed paths (`out/`, `out/.`) or paths without a filename component.
-pub(crate) fn output_file_name(path: &Path) -> Result<&OsStr, DomainError> {
-    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let trimmed = bytes
-        .strip_suffix(b".")
-        .filter(|prefix| {
-            prefix
-                .last()
-                .is_some_and(|&b| path::is_separator(char::from(b)))
-        })
-        .unwrap_or(bytes);
-    let has_dir_syntax = trimmed
-        .last()
-        .is_some_and(|&b| path::is_separator(char::from(b)));
+/// Validated relative directory subpath for structural root scoping (`I-07`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Subpath(String);
 
-    (!has_dir_syntax)
-        .then(|| path.file_name())
-        .flatten()
-        .ok_or_else(|| DomainError::usage("output path has no filename"))
+impl Subpath {
+    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
+    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
+    /// segments.
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
+        let raw = value.into();
+        if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(DomainError::invalid_source(
+                "--path must be a relative slash-separated path without control characters",
+            ));
+        }
+        let mut segments = Vec::new();
+        for seg in raw.split('/') {
+            if seg == ".." {
+                return Err(DomainError::invalid_source("invalid --path subpath"));
+            }
+            if !seg.is_empty() && seg != "." {
+                segments.push(seg);
+            }
+        }
+        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
+            return Err(DomainError::invalid_source("invalid --path subpath"));
+        }
+        let normalized_len =
+            segments.iter().map(|seg| seg.len()).sum::<usize>() + segments.len() - 1;
+        if normalized_len == raw.len() {
+            Ok(Self(raw))
+        } else {
+            Ok(Self(segments.join("/")))
+        }
+    }
+}
+
+impl Deref for Subpath {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Display for Subpath {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(&self.0)
+    }
 }
 
 /// A directory whose ancestors passed structural and exclusion checks.
@@ -98,14 +130,6 @@ impl AdmittedDir {
     #[must_use]
     pub(crate) const fn depth(&self) -> usize {
         self.depth
-    }
-
-    fn match_prefix(&self) -> &str {
-        &self.match_prefix
-    }
-
-    fn output_prefix(&self) -> Option<&str> {
-        self.output_prefix.as_deref()
     }
 }
 
@@ -154,7 +178,7 @@ pub(crate) fn classify_leaf(
     if !is_valid_segment(name) {
         return Ok(None);
     }
-    if exclude.excludes_leaf(parent.match_prefix(), name) {
+    if exclude.excludes_leaf(&parent.match_prefix, name) {
         return Ok(None);
     }
     if is_ignored_filename(name) {
@@ -166,13 +190,13 @@ pub(crate) fn classify_leaf(
         ));
     }
 
-    if let (Some(prefix), Ok(segment)) = (parent.output_prefix(), str::from_utf8(name))
+    if let (Some(prefix), Ok(segment)) = (parent.output_prefix.as_deref(), str::from_utf8(name))
         && prefix.len() + segment.len() <= MAX_PATH_BYTES
     {
         let mut s = String::with_capacity(prefix.len() + segment.len());
         s.push_str(prefix);
         s.push_str(segment);
-        return Ok(Some(Candidate::Valid(NormalizedPath(s), ())));
+        return Ok(Some(Candidate::Valid(NormalizedPath(s))));
     }
 
     Ok(Some(Candidate::Unstorable))
@@ -248,7 +272,7 @@ mod tests {
             assert!(
                 matches!(
                     classify(MAX_PATH_BYTES),
-                    Ok(Some(Candidate::Valid(path, ()))) if path.len() == MAX_PATH_BYTES
+                    Ok(Some(Candidate::Valid(path))) if path.len() == MAX_PATH_BYTES
                 ),
                 "prefix {prefix:?}: at the limit"
             );
@@ -276,7 +300,7 @@ mod tests {
                 .collect()
         }
         let valid = |p: &str| -> Result<Option<Candidate>, ()> {
-            Ok(Some(Candidate::Valid(NormalizedPath(p.into()), ())))
+            Ok(Some(Candidate::Valid(NormalizedPath(p.into()))))
         };
         let nonutf8 =
             |_identity: &[u8]| -> Result<Option<Candidate>, ()> { Ok(Some(Candidate::Unstorable)) };
@@ -384,6 +408,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn subpath_validates_and_normalizes_segments() {
+        assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
+        assert_eq!(
+            Subpath::new("a/b/c")
+                .unwrap()
+                .split('/')
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        let long = "a".repeat(5000);
+        assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
+
+        for rejected in [
+            "",
+            "   ",
+            "/",
+            ".",
+            "./.",
+            "..",
+            "crates/../core",
+            "crates/..",
+            "a/../../b",
+            "/crates/core",
+            "crates\\core",
+            "crates\0core",
+            "crates\ncore",
+            "crates\x7fcore",
+        ] {
+            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
     mod properties {
         use super::*;
         use proptest::prelude::*;
@@ -419,7 +480,7 @@ mod tests {
                 let joined = segments.join(&b'/');
                 let result = classify_path_segments(&joined, &ExcludePatterns::default());
                 match result {
-                    Ok(Some(Candidate::Valid(path, ()))) => {
+                    Ok(Some(Candidate::Valid(path))) => {
                         let expected: Vec<&str> = kept
                             .iter()
                             .map(|seg| str::from_utf8(seg).expect("valid candidates are UTF-8"))

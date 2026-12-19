@@ -8,9 +8,8 @@ use std::str;
 use memchr::memchr;
 
 use crate::core::error::DomainError;
-use crate::core::path::NormalizedPath;
+use crate::core::path::{NormalizedPath, Subpath};
 use crate::core::policy::{Limits, OVERFLOW_LARGEST_DIRECTORIES, OVERFLOW_LARGEST_FILES};
-use crate::core::source::Subpath;
 
 /// Raw files and metadata collected by the shell before digest rendering.
 #[derive(Debug)]
@@ -357,19 +356,21 @@ impl PendingFile {
 mod tests {
     use super::*;
     use crate::core::normalized_path;
-    use crate::core::path::Candidate;
     use crate::core::policy::{
         MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
         OVERFLOW_LARGEST_FILES,
     };
 
-    fn observe(
-        selector: Selector,
-        candidate: Candidate<Option<Vec<u8>>>,
-    ) -> Result<Selector, DomainError> {
-        match candidate {
-            Candidate::Unstorable => Ok(selector.admit_unstorable()),
-            Candidate::Valid(path, bytes) => selector.admit_file(path)?.settle(bytes.as_deref()),
+    #[derive(Debug)]
+    enum Observation {
+        Unstorable,
+        Valid(NormalizedPath, Option<Vec<u8>>),
+    }
+
+    fn observe(selector: Selector, observation: Observation) -> Result<Selector, DomainError> {
+        match observation {
+            Observation::Unstorable => Ok(selector.admit_unstorable()),
+            Observation::Valid(path, bytes) => selector.admit_file(path)?.settle(bytes.as_deref()),
         }
     }
 
@@ -453,8 +454,8 @@ mod tests {
         Ok(())
     }
 
-    fn file(path: &str, body: Option<Vec<u8>>) -> Candidate<Option<Vec<u8>>> {
-        Candidate::Valid(normalized_path(path), body)
+    fn file(path: &str, body: Option<Vec<u8>>) -> Observation {
+        Observation::Valid(normalized_path(path), body)
     }
 
     #[test]
@@ -482,7 +483,7 @@ mod tests {
 
     #[test]
     fn observe_counts_candidates_by_content_outcome() -> Result<(), Box<dyn std::error::Error>> {
-        type ObservationCase = (Candidate<Option<Vec<u8>>>, usize, usize);
+        type ObservationCase = (Observation, usize, usize);
         let mut long_utf8 = vec![b'a'; 4095];
         long_utf8.extend_from_slice("€tail\n".as_bytes());
         let mut long_utf8_nul = vec![b'a'; 4095];
@@ -506,7 +507,7 @@ mod tests {
             ),
             (file("skipped.txt", None), 0, 1),
             (file("empty.txt", Some(Vec::new())), 1, 0),
-            (Candidate::Unstorable, 0, 1),
+            (Observation::Unstorable, 0, 1),
         ];
         for (candidate, included, skipped) in cases {
             let label = format!("{candidate:?}");
@@ -525,7 +526,7 @@ mod tests {
             file("bin.bin", Some(b"\0".to_vec())),
             file("bad_utf8", Some(b"\xff".to_vec())),
             file("skipped.txt", None),
-            Candidate::Unstorable,
+            Observation::Unstorable,
             file("empty.txt", Some(Vec::new())),
         ];
         let selector = observations

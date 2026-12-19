@@ -5,9 +5,8 @@ use std::str;
 use memchr::memchr;
 
 use crate::core::error::DomainError;
-use crate::core::path::{Candidate, classify_segments};
+use crate::core::path::{Candidate, Subpath, classify_segments};
 use crate::core::policy::ExcludePatterns;
-use crate::core::source::Subpath;
 
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
@@ -220,7 +219,7 @@ mod tests {
 
     #[test]
     fn normalizes_archive_entry_path_correctly() {
-        let valid = |p: &str| TarEntry::Candidate(Candidate::Valid(normalized_path(p), ()));
+        let valid = |p: &str| TarEntry::Candidate(Candidate::Valid(normalized_path(p)));
         let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
         let exclude_cases: [(&[u8], TarEntry); 4] = [
             (b"repo-root/build/x.txt", TarEntry::Outside),
@@ -325,7 +324,7 @@ mod tests {
                 MAX_PATH_DEPTH
             )
             .unwrap(),
-            TarEntry::Candidate(Candidate::Valid(normalized_path("src/lib.rs"), ()))
+            TarEntry::Candidate(Candidate::Valid(normalized_path("src/lib.rs")))
         );
         assert_eq!(
             normalize_tar_entry_path(

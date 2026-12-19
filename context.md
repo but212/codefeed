@@ -23,7 +23,7 @@ Converts a local directory or public/authenticated GitHub, GitLab (`gitlab.com`)
 
 ### Candidate Collection
 
-- `Candidate<B = ()>`: `Valid(NormalizedPath, B)` or `Unstorable` (`()` at classification, `PathBuf` for local walk results, `Receiver<WorkerReply>` in local pipeline slots). Unstorable entries (non-UTF-8 or `> MAX_PATH_BYTES`) are counted in `unstorable_skipped` outside storable candidate budgets. Ignored entries are `None` at classification and discarded before selection.
+- `Candidate`: `Valid(NormalizedPath)` or `Unstorable`. Unstorable entries (non-UTF-8 or `> MAX_PATH_BYTES`) are counted in `unstorable_skipped` outside storable candidate budgets. Ignored entries are `None` at classification and discarded before selection.
 - `NormalizedPath`: Non-empty, slash-separated UTF-8 relative path without empty, `.`, or `..` segments, within `MAX_PATH_BYTES` (I-03).
 - `Selector`: Linear state managing contiguous path/content arenas (`spans`, `path_arena`, `content_arena`), `seen_paths` (`HashSet<NormalizedPath>`), `unstorable_skipped`, and `limits`. Admission checks the storable candidate budget from `seen_paths.len()` against `limits.max_file_count`, derives per-directory tallies on overflow via `first_dir_key`, and checks path uniqueness. `finish` derives the skipped tally as `(seen_paths.len() - spans.len()) + unstorable_skipped`.
 - `PendingFile`: A storable path that passed `Selector::admit_file`. Owns the selector until `settle` records the body outcome.
@@ -64,11 +64,11 @@ All domain invariants derive from five overarching laws (extending [AGENTS.md §
 | :--- | :--- | :--- | :--- | :--- |
 | **I-01** | L4, L5 | `runtime` | `SortedFiles::new` | No stored path is a directory prefix of another; enforced on adjacent pairs after `cmp_path` sorting. |
 | **I-02** | L2, L5 | `runtime` | `Selector` admission | No two storable candidates share a `NormalizedPath` (`seen_paths`); `Unstorable` entries are counted separately in `unstorable_skipped` without consuming storable candidate slots. |
-| **I-03** | L1, L3 | `boundary`, `type` | `src/core/path.rs` (`admit_dir`, `classify_leaf`, `NormalizedPath`, `Candidate<B>`) | `NormalizedPath` is private and `classify_leaf` is its sole non-test constructor, guaranteeing non-empty, slash-separated relative UTF-8 without empty, `.`, or `..` segments within `MAX_PATH_BYTES` (returning `Valid` or `Unstorable`). Segment validity (`.`/`..`/empty/`/`) is enforced structurally in `admit_dir` and `classify_leaf`, independent of policy exclusion rules. |
+| **I-03** | L1, L3 | `boundary`, `type` | `src/core/path.rs` (`admit_dir`, `classify_leaf`, `NormalizedPath`, `Candidate`) | `NormalizedPath` is private and `classify_leaf` is its sole non-test constructor, guaranteeing non-empty, slash-separated relative UTF-8 without empty, `.`, or `..` segments within `MAX_PATH_BYTES` (returning `Valid` or `Unstorable`). Segment validity (`.`/`..`/empty/`/`) is enforced structurally in `admit_dir` and `classify_leaf`, independent of policy exclusion rules. |
 | **I-04** | L1 | `type` | `ErrorDetail::new`, `sanitize_single_line` | Idempotent sanitizing map ($\sigma \circ \sigma = \sigma$) for untrusted error/path diagnostics; `ErrorDetail::new` sanitizes at construction and shell effects (`io::Error`, `RemoteApiError`, warnings, `Wrote <PATH>`) sanitize through it. |
 | **I-05** | L3, L5 | `shell-adapter` | `shell/remote/archive.rs` (`StreamMeter`, `drain_entry`) | Shell/adapter DoS defense: one `Entries::next` call reads `<= ARCHIVE_MAX_HEADER_BYTES` via a shared-reader meter and each entry body is drained before the next call to bound `tar` extension reads; the archive budget includes bytes synthesized by `tar`'s sparse reader. |
-| **I-06** | L1 | `shell-adapter` | `RequestPolicy`, `Auth`, `api_error` (`client.rs`) | Shell/adapter boundary: only the active provider's API origin (`is_api_url(provider, url)` for `GITHUB_API_BASE_URL`, `GITLAB_API_BASE_URL`, or `CODEBERG_API_BASE_URL`) receives tokens; `Authorization`, `X-Github-Api-Version` (GitHub only), and error `Auth` derive from a single private `RequestPolicy`. `api_error` constructs provider-specific token hints (`GITHUB_TOKEN_ENV_VARS`, `GITLAB_TOKEN_ENV_VARS`, or `CODEBERG_TOKEN_ENV_VARS` from `remote/mod.rs`) only when `Auth` is absent. |
-| **I-07** | L1, L2 | `boundary`, `type` | `Subpath` (`source.rs`), `Walk` (`walk.rs`), `archive.rs` | `Subpath` guarantees a non-empty, slash-separated relative path without leading `/`, trailing `/`, `\`, NUL, ASCII control characters, or empty/`.`/`..` segments (collapsing empty and `.` segments at construction). Local and remote pipelines re-root `AdmittedDir::root()`, exclusions, and `max_path_depth` at `Subpath`, failing fast if `Subpath` is missing or not a directory while allowing empty digests when all entries inside are filtered out. |
+| **I-06** | L1 | `shell-adapter` | `RequestPolicy`, `Auth`, `api_error` (`client.rs`) | Shell/adapter boundary: only the active provider's API origin (`is_api_url(provider, url)` for `GITHUB_API_BASE_URL`, `GITLAB_API_BASE_URL`, or `CODEBERG_API_BASE_URL`) receives tokens; `Authorization`, `X-Github-Api-Version` (GitHub only), and error `Auth` derive from a single private `RequestPolicy`. `api_error` constructs provider-specific token hints (`GITHUB_TOKEN_ENV_VARS`, `GITLAB_TOKEN_ENV_VARS`, or `CODEBERG_TOKEN_ENV_VARS` from `source.rs`) only when `Auth` is absent. |
+| **I-07** | L1, L2 | `boundary`, `type` | `Subpath` (`path.rs`), `Walk` (`walk.rs`), `archive.rs` | `Subpath` guarantees a non-empty, slash-separated relative path without leading `/`, trailing `/`, `\`, NUL, ASCII control characters, or empty/`.`/`..` segments (collapsing empty and `.` segments at construction). Local and remote pipelines re-root `AdmittedDir::root()`, exclusions, and `max_path_depth` at `Subpath`, failing fast if `Subpath` is missing or not a directory while allowing empty digests when all entries inside are filtered out. |
 
 ### 3.2 Non-Reducible Domain & Pipeline Contracts
 
@@ -84,7 +84,7 @@ All domain invariants derive from five overarching laws (extending [AGENTS.md §
 
 ## 4. Limits and Tunables
 
-[`src/core/policy/mod.rs`](src/core/policy/mod.rs) is the single source of truth for all numerical limits and sensitive exclusion lists (`SENSITIVE_PREFIXES`, `SENSITIVE_EXTENSIONS`; `NOISE` lockfiles live in [`src/core/policy/exclude.rs`](src/core/policy/exclude.rs), and `GITHUB_TOKEN_ENV_VARS`/`GITLAB_TOKEN_ENV_VARS`/`CODEBERG_TOKEN_ENV_VARS` live in [`src/core/remote/mod.rs`](src/core/remote/mod.rs)). Limit relations are verified by compile-time assertions in `policy/mod.rs` and `remote/retry.rs` ([coding convention § 3.3](docs/coding_convention.md#33-type-invariants)); user-facing outcomes at each limit are in [`README.md`](README.md#limits).
+[`src/core/policy/mod.rs`](src/core/policy/mod.rs) is the single source of truth for all numerical limits and sensitive exclusion lists (`SENSITIVE_PREFIXES`, `SENSITIVE_EXTENSIONS`; `NOISE` lockfiles live in [`src/core/policy/exclude.rs`](src/core/policy/exclude.rs), and `*_TOKEN_ENV_VARS`/`*_API_BASE_URL` live alongside `RemoteProvider` in [`src/core/source.rs`](src/core/source.rs)). Limit relations are verified by compile-time assertions in `policy/mod.rs` and `remote/retry.rs` ([coding convention § 3.3](docs/coding_convention.md#33-type-invariants)); user-facing outcomes at each limit are in [`README.md`](README.md#limits).
 
 ## 5. Functional Core and Imperative Shell
 
@@ -96,22 +96,22 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 - `cli.rs`: CLI argument parsing, help, and version text.
 - `config.rs`: `RunConfig`, `OutputTarget`, `DigestFormat`, and `IngestReport`.
 - `error.rs`: Domain errors, `ErrorDetail`, and `sanitize_single_line`.
-- `remote/`: GitHub/GitLab/Codeberg API/tarball URL helpers and `RemoteProvider` (`mod.rs`), `parse_default_branch` (`metadata.rs`), retry policy, rate-limit header parsing, and `RemoteApiError` (`retry.rs`).
-- `path.rs`: `NormalizedPath`, `Candidate`, `AdmittedDir`, `output_file_name`, and segment classification.
+- `remote/`: GitHub/GitLab/Codeberg API/tarball URL helpers and `RemoteTarget` (`mod.rs`), `parse_default_branch` (`metadata.rs`), retry policy, rate-limit header parsing, and `RemoteApiError` (`retry.rs`).
+- `path.rs`: `NormalizedPath`, `Candidate`, `AdmittedDir`, `Subpath`, and segment classification.
 - `policy/`: `Limits`, limit constants, exclusions, user exclude patterns, and `.gitignore` compilation.
 - `render.rs`: Text/XML formatting, escaping, tree rendering, output budget, and token estimation.
 - `selector.rs`: Candidate settlement, budget accounting, `CollectionResult`, and arena-backed `SortedFiles`.
-- `source.rs`: `Source`, `local_repository_name`, `RepoOwner`, `GitlabNamespace`, `RepoName`, `GitRef`, `Subpath`, and remote URL parsing.
+- `source.rs`: `Source`, `RemoteProvider`, `local_repository_name`, `RepoOwner`, `GitlabNamespace`, `RepoName`, `GitRef`, and remote URL parsing.
 
 ### Shell (`src/shell/`)
 
 - `mod.rs`: `ingest` pipeline orchestration.
-- `stdio.rs`: Standard output and error line helpers (`write_stdout_line`, `write_stderr_line`).
+- `io.rs`: Shared leaf I/O and stdio line helpers (`read_capped`, `write_stdout_line`, `write_stderr_line`).
 - `cli.rs`: CLI orchestration, stream selection, stdout/stderr reporting, and exit codes.
 - `error.rs`: `IngestError` and sanitized I/O error constructors.
 - `local/`: Local walk (`walk.rs`), `.gitignore` loading, and ordered producer/worker pipeline (`mod.rs`).
 - `remote/`: Collection orchestration in `mod.rs`; HTTP configuration, credentials, request execution, retries, and response errors in `client.rs`; metered tarball ingestion in `archive.rs`.
-- `output.rs`: Destination resolution, atomic file writes, and delivery.
+- `output.rs`: Destination resolution (`output_file_name`), atomic file writes, and delivery.
 - `testing.rs`, `testing/temp_dir.rs`: Test helpers and shared `TempDirGuard`.
 
 ### Public API (`src/lib.rs`)

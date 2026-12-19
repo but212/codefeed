@@ -14,10 +14,12 @@ use std::vec;
 use ignore::gitignore::Gitignore;
 
 use crate::core::error::DomainError;
-use crate::core::path::{AdmittedDir, Candidate, admit_dir, classify_leaf};
+use crate::core::path::{
+    AdmittedDir, Candidate, NormalizedPath, Subpath, admit_dir, classify_leaf,
+};
 use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE, compile_gitignore};
-use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
+use crate::shell::io::read_capped;
 
 /// Resolves `root` to a canonical directory path, failing with [`DomainError::InvalidSource`]
 /// when it cannot be resolved or is not a directory.
@@ -30,6 +32,15 @@ pub(super) fn validate_root(root: &Path) -> Result<PathBuf, IngestError> {
         return Err(DomainError::invalid_source(format!("{display} is not a directory")).into());
     }
     Ok(canonical)
+}
+
+/// Walk entry yielded by [`Walk`] in sorted traversal order.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WalkEntry {
+    /// Storable relative path paired with its local filesystem path.
+    File(NormalizedPath, PathBuf),
+    /// Path that cannot be stored (non-UTF-8 or over `MAX_PATH_BYTES`).
+    Unstorable,
 }
 
 /// Depth-first walk in file-name order. The frames are the directories on the current path, innermost last.
@@ -120,7 +131,7 @@ impl<'a> Walk<'a> {
         })
     }
 
-    fn next_candidate(&mut self) -> Result<Option<Candidate<PathBuf>>, IngestError> {
+    fn next_candidate(&mut self) -> Result<Option<WalkEntry>, IngestError> {
         // Check cancellation even between entries that never yield a slot.
         while !self.frames.is_empty() && !self.aborted.load(Ordering::Relaxed) {
             let top = self.frames.len() - 1;
@@ -150,11 +161,11 @@ impl<'a> Walk<'a> {
                     classify_leaf(parent, name, self.exclude, self.limits.max_path_depth)?
             {
                 match candidate {
-                    Candidate::Valid(relative, ()) => {
-                        return Ok(Some(Candidate::Valid(relative, path)));
+                    Candidate::Valid(relative) => {
+                        return Ok(Some(WalkEntry::File(relative, path)));
                     }
                     Candidate::Unstorable => {
-                        return Ok(Some(Candidate::Unstorable));
+                        return Ok(Some(WalkEntry::Unstorable));
                     }
                 }
             }
@@ -164,7 +175,7 @@ impl<'a> Walk<'a> {
 }
 
 impl Iterator for Walk<'_> {
-    type Item = Result<Candidate<PathBuf>, IngestError>;
+    type Item = Result<WalkEntry, IngestError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.next_candidate().transpose()
@@ -246,7 +257,7 @@ fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> 
     let capacity = usize::try_from(meta.len().min(max_file_size)).unwrap_or(0);
     let file = fs::File::open(&gitignore).map_err(|err| IngestError::io_at(&gitignore, &err))?;
     let mut bytes = Vec::with_capacity(capacity);
-    crate::shell::read_capped(file, max_file_size, &mut bytes)
+    read_capped(file, max_file_size, &mut bytes)
         .map_err(|err| IngestError::io_at(&gitignore, &err))?;
     if (bytes.len() as u64) > max_file_size {
         return Err(IngestError::sanitized_io(
@@ -404,11 +415,11 @@ mod tests {
         )
         .expect("walk opens the root")
         .map(|item| match item.expect("walk succeeds") {
-            Candidate::Valid(relative, path) => {
+            WalkEntry::File(relative, path) => {
                 assert_eq!(&*relative, relative_string(&path));
                 relative.to_string()
             }
-            Candidate::Unstorable => panic!("fixture paths are storable"),
+            WalkEntry::Unstorable => panic!("fixture paths are storable"),
         })
         .collect();
         let reference: Vec<String> = WalkBuilder::new(&*root)
@@ -553,7 +564,7 @@ mod tests {
         let item = Walk::new(&root, None, None, &prune, &NOT_CANCELLED, Limits::default())?.next();
         assert!(matches!(
             item,
-            Some(Ok(Candidate::Valid(path, entry_path))) if *path == relative && entry_path == leaf
+            Some(Ok(WalkEntry::File(path, entry_path))) if *path == relative && entry_path == leaf
         ));
         Ok(())
     }
@@ -571,7 +582,7 @@ mod tests {
         let aborted = AtomicBool::new(false);
         let mut walk = Walk::new(&root, None, None, &exclude, &aborted, Limits::default())?;
         let first = walk.next().expect("first file is yielded")?;
-        assert!(matches!(first, Candidate::Valid(_, path) if path == root.join("a.txt")));
+        assert!(matches!(first, WalkEntry::File(_, path) if path == root.join("a.txt")));
         aborted.store(true, Ordering::Relaxed);
         assert!(walk.next().is_none());
         Ok(())
@@ -595,7 +606,7 @@ mod tests {
             Limits::default(),
         )?;
         let first = walk.next().expect("one.txt is yielded")?;
-        assert!(matches!(first, Candidate::Valid(_, path) if path == root.join("sub/one.txt")));
+        assert!(matches!(first, WalkEntry::File(_, path) if path == root.join("sub/one.txt")));
 
         // Corrupt the rules after they were read. A second read would fail with InvalidData;
         // the walk must keep the rules it already holds, so two.txt stays excluded and the walk ends.
@@ -758,8 +769,8 @@ mod tests {
         let exclude = ExcludePatterns::default();
         let found: Vec<String> = walk_with(&root, Some(&sp), &exclude)?
             .map(|res| match res.unwrap() {
-                Candidate::Valid(path, _) => path.to_string(),
-                Candidate::Unstorable => "<unstorable>".into(),
+                WalkEntry::File(path, _) => path.to_string(),
+                WalkEntry::Unstorable => "<unstorable>".into(),
             })
             .collect();
         assert_eq!(found, ["src/lib.rs"]);
@@ -780,7 +791,7 @@ mod tests {
         let exclude_all = ExcludePatterns::new(["*"]).unwrap();
         let empty: Vec<_> =
             walk_with(&root, Some(&sp), &exclude_all)?.collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(empty, [] as [Candidate<PathBuf>; 0]);
+        assert_eq!(empty, [] as [WalkEntry; 0]);
         Ok(())
     }
 
