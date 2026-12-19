@@ -252,7 +252,7 @@ where
 {
     env_vars.iter().find_map(|key| {
         let raw = Zeroizing::new(lookup(key)?);
-        format_bearer_token(&raw).map(Zeroizing::new)
+        format_bearer_token(&raw)
     })
 }
 

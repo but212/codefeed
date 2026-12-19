@@ -3,20 +3,25 @@
 use crate::core::error::DomainError;
 use crate::core::source::GitRef;
 
+fn trim_json_ws_start(input: &str) -> &str {
+    input.trim_start_matches([' ', '\t', '\r', '\n'])
+}
+
+fn trim_json_ws(input: &str) -> &str {
+    input.trim_matches([' ', '\t', '\r', '\n'])
+}
+
 /// Extracts and validates the top-level `"default_branch"` string from a repository JSON response.
 ///
 /// # Errors
 ///
 /// Returns [`DomainError::InvalidMetadata`] if `bytes` is not a valid UTF-8 JSON object,
-/// lacks a top-level string `"default_branch"`, or its value is not a valid [`GitRef`].
+/// lacks a unique top-level string `"default_branch"`, or its value is not a valid [`GitRef`].
 pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> {
     let invalid = || DomainError::invalid_metadata("invalid repository metadata JSON");
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut rest = text.trim_ascii_start();
-    rest = rest
-        .strip_prefix('{')
-        .ok_or_else(invalid)?
-        .trim_ascii_start();
+    let mut rest = trim_json_ws_start(text);
+    rest = trim_json_ws_start(rest.strip_prefix('{').ok_or_else(invalid)?);
     if rest.starts_with('}') {
         return Err(DomainError::invalid_metadata(
             "missing default_branch in repository metadata",
@@ -26,28 +31,29 @@ pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> 
     let mut found: Option<GitRef> = None;
     loop {
         let (key, after_key) = parse_json_string(rest).ok_or_else(invalid)?;
-        rest = after_key
-            .trim_ascii_start()
-            .strip_prefix(':')
-            .ok_or_else(invalid)?
-            .trim_ascii_start();
+        rest = trim_json_ws_start(
+            trim_json_ws_start(after_key)
+                .strip_prefix(':')
+                .ok_or_else(invalid)?,
+        );
 
         if key == "default_branch" {
+            if found.is_some() {
+                return Err(invalid());
+            }
             let (branch, after_val) = parse_json_string(rest).ok_or_else(invalid)?;
             found = Some(GitRef::new(branch).map_err(|_| {
                 DomainError::invalid_metadata("invalid default_branch in repository metadata")
             })?);
-            rest = after_val.trim_ascii_start();
+            rest = trim_json_ws_start(after_val);
         } else {
-            rest = skip_json_value(rest)
-                .ok_or_else(invalid)?
-                .trim_ascii_start();
+            rest = trim_json_ws_start(skip_json_value(rest).ok_or_else(invalid)?);
         }
 
         if let Some(next) = rest.strip_prefix(',') {
-            rest = next.trim_ascii_start();
+            rest = trim_json_ws_start(next);
         } else if let Some(after_obj) = rest.strip_prefix('}') {
-            if !after_obj.trim_ascii().is_empty() {
+            if !trim_json_ws(after_obj).is_empty() {
                 return Err(invalid());
             }
             return found.ok_or_else(|| {
@@ -113,46 +119,120 @@ fn parse_hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
     Some(val)
 }
 
+#[derive(Clone, Copy)]
+enum Container {
+    Object,
+    Array,
+}
+
 fn skip_json_value(input: &str) -> Option<&str> {
-    let first = input.as_bytes().first()?;
-    match first {
-        b'"' => {
-            let (_, rest) = parse_json_string(input)?;
-            Some(rest)
-        }
-        b'{' | b'[' => {
-            let mut depth = 0_usize;
-            let mut idx = 0_usize;
-            let bytes = input.as_bytes();
-            while idx < bytes.len() {
-                match bytes[idx] {
-                    b'"' => {
-                        let (_, rest) = parse_json_string(&input[idx..])?;
-                        idx = input.len() - rest.len();
-                    }
-                    b'{' | b'[' => {
-                        depth += 1;
-                        idx += 1;
-                    }
-                    b'}' | b']' => {
-                        depth = depth.checked_sub(1)?;
-                        idx += 1;
-                        if depth == 0 {
-                            return Some(&input[idx..]);
-                        }
-                    }
-                    _ => idx += 1,
+    let mut rest = input;
+    let mut stack = Vec::new();
+    'value: loop {
+        rest = trim_json_ws_start(rest);
+        match rest.as_bytes().first()? {
+            b'"' => {
+                let (_, after) = parse_json_string(rest)?;
+                rest = after;
+            }
+            b'{' => {
+                rest = trim_json_ws_start(&rest[1..]);
+                if let Some(after) = rest.strip_prefix('}') {
+                    rest = after;
+                } else {
+                    let (_, after_key) = parse_json_string(rest)?;
+                    rest = trim_json_ws_start(after_key).strip_prefix(':')?;
+                    stack.push(Container::Object);
+                    continue 'value;
                 }
             }
-            None
+            b'[' => {
+                rest = trim_json_ws_start(&rest[1..]);
+                if let Some(after) = rest.strip_prefix(']') {
+                    rest = after;
+                } else {
+                    stack.push(Container::Array);
+                    continue 'value;
+                }
+            }
+            _ => {
+                let end = rest
+                    .find([',', '}', ']', ' ', '\t', '\r', '\n'])
+                    .unwrap_or(rest.len());
+                let token = &rest[..end];
+                if !(is_json_literal(token) || is_json_number(token)) {
+                    return None;
+                }
+                rest = &rest[end..];
+            }
         }
-        _ => {
-            let end = input
-                .find([',', '}', ']', ' ', '\t', '\r', '\n'])
-                .unwrap_or(input.len());
-            (end > 0).then(|| &input[end..])
+        loop {
+            let Some(&container) = stack.last() else {
+                return Some(rest);
+            };
+            rest = trim_json_ws_start(rest);
+            match (container, rest.as_bytes().first()?) {
+                (Container::Object, b',') => {
+                    let (_, after_key) = parse_json_string(trim_json_ws_start(&rest[1..]))?;
+                    rest = trim_json_ws_start(after_key).strip_prefix(':')?;
+                    continue 'value;
+                }
+                (Container::Array, b',') => {
+                    rest = &rest[1..];
+                    continue 'value;
+                }
+                (Container::Object, b'}') | (Container::Array, b']') => {
+                    stack.pop();
+                    rest = &rest[1..];
+                }
+                _ => return None,
+            }
         }
     }
+}
+
+fn is_json_literal(token: &str) -> bool {
+    matches!(token, "true" | "false" | "null")
+}
+
+fn is_json_number(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        _ => return false,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    i == bytes.len()
 }
 
 #[cfg(test)]
@@ -162,7 +242,10 @@ mod tests {
     #[test]
     fn parses_codeberg_default_branch_from_repository_json() {
         assert_eq!(
-            &*parse_default_branch(br#"{"id":1,"default_branch":"main"}"#).unwrap(),
+            &*parse_default_branch(
+                br#"{"id":1,"flag":true,"empty":null,"ratio":-0.5e+2,"default_branch":"main"}"#
+            )
+            .unwrap(),
             "main"
         );
         assert_eq!(
@@ -184,6 +267,18 @@ mod tests {
             br#"{"default_branch":""}"#,
             br#"{"default_branch":".."}"#,
             br#"{"default_branch":"main""#,
+            br#"{"a":{],"default_branch":"main"}"#,
+            br#"{"a":garbage,"default_branch":"main"}"#,
+            br#"{"a":01,"default_branch":"main"}"#,
+            br#"{"a":1.,"default_branch":"main"}"#,
+            br#"{"a":{"b":garbage},"default_branch":"main"}"#,
+            br#"{"a":[01],"default_branch":"main"}"#,
+            br#"{"a":{{}},"default_branch":"main"}"#,
+            br#"{"a":[1,],"default_branch":"main"}"#,
+            br#"{"a":{"b":1,},"default_branch":"main"}"#,
+            br#"{"a":{"b" 1},"default_branch":"main"}"#,
+            b"{\"default_branch\":\x0c\"main\"}",
+            br#"{"default_branch":"main","default_branch":"other"}"#,
         ] {
             assert!(
                 matches!(

@@ -2,7 +2,6 @@
 
 use std::path::Path;
 use std::str;
-use std::sync::OnceLock;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
@@ -20,10 +19,10 @@ pub struct ExcludePatterns {
 
 impl Default for ExcludePatterns {
     fn default() -> Self {
-        Self {
+        compile_patterns(Vec::new()).unwrap_or_else(|_| Self {
             patterns: Vec::new(),
-            rules: default_rules().clone(),
-        }
+            rules: Gitignore::empty(),
+        })
     }
 }
 
@@ -279,34 +278,21 @@ const NOISE: &[&str] = &[
     "Gemfile.lock",
 ];
 
-fn default_rules() -> &'static Gitignore {
-    static DEFAULT_RULES: OnceLock<Gitignore> = OnceLock::new();
-    DEFAULT_RULES
-        .get_or_init(|| compile_gitignore_with_defaults(&[]).unwrap_or_else(|_| Gitignore::empty()))
-}
-
-fn compile_gitignore_with_defaults(patterns: &[String]) -> Result<Gitignore, DomainError> {
+fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
     let mut builder = GitignoreBuilder::new("");
     for default_rule in std::iter::once(".*").chain(NOISE.iter().copied()) {
         builder
             .add_line(None, default_rule)
             .map_err(|err| invalid_pattern(default_rule, err))?;
     }
-    for pattern in patterns {
+    for pattern in &patterns {
         builder
             .add_line(None, pattern)
             .map_err(|err| invalid_pattern(pattern, err))?;
     }
-    builder
+    let rules = builder
         .build()
-        .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))
-}
-
-fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
-    if patterns.is_empty() {
-        return Ok(ExcludePatterns::default());
-    }
-    let rules = compile_gitignore_with_defaults(&patterns)?;
+        .map_err(|err| DomainError::usage(format!("invalid exclude patterns: {err}")))?;
     Ok(ExcludePatterns { patterns, rules })
 }
 

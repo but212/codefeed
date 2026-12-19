@@ -146,13 +146,13 @@ impl GitlabNamespace {
 pub struct Subpath(String);
 
 impl Subpath {
-    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`)
-    /// and reducing internal `..` segments within the subpath root.
+    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, reduces to empty, is absolute
-    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or escapes the root via `..`.
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
+    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
+    /// segments.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let raw = value.into();
         if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
@@ -164,14 +164,13 @@ impl Subpath {
         let mut segments = Vec::new();
         for seg in raw.split('/') {
             if seg == ".." {
-                if segments.pop().is_none() {
-                    return Err(DomainError::invalid_source("invalid --path subpath"));
-                }
-            } else if !seg.is_empty() && seg != "." {
+                return Err(DomainError::invalid_source("invalid --path subpath"));
+            }
+            if !seg.is_empty() && seg != "." {
                 segments.push(seg);
             }
         }
-        if segments.is_empty() {
+        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
             return Err(DomainError::invalid_source("invalid --path subpath"));
         }
         let normalized_len =
@@ -461,36 +460,35 @@ impl Source {
     /// Returns [`DomainError::InvalidSource`] if `reference` is [`Some`] when called on a [`Source::Local`] variant,
     /// or if the reference string is empty, only whitespace, `.`, or `..`.
     pub fn with_reference(self, reference: Option<impl Into<String>>) -> Result<Self, DomainError> {
-        if matches!(self, Self::Local(_)) {
-            return if reference.is_some() {
-                Err(DomainError::invalid_source(
-                    "--ref is only valid for remote sources",
-                ))
-            } else {
-                Ok(self)
-            };
-        }
-        let reference = reference.map(GitRef::new).transpose()?;
-        Ok(match self {
-            Self::Local(_) => unreachable!(),
-            Self::Github { owner, repo, .. } => Self::Github {
+        let parse_ref = |r: Option<_>| r.map(GitRef::new).transpose();
+        match self {
+            Self::Local(_) => {
+                if reference.is_some() {
+                    Err(DomainError::invalid_source(
+                        "--ref is only valid for remote sources",
+                    ))
+                } else {
+                    Ok(self)
+                }
+            }
+            Self::Github { owner, repo, .. } => Ok(Self::Github {
                 owner,
                 repo,
-                reference,
-            },
+                reference: parse_ref(reference)?,
+            }),
             Self::Gitlab {
                 namespace, repo, ..
-            } => Self::Gitlab {
+            } => Ok(Self::Gitlab {
                 namespace,
                 repo,
-                reference,
-            },
-            Self::Codeberg { owner, repo, .. } => Self::Codeberg {
+                reference: parse_ref(reference)?,
+            }),
+            Self::Codeberg { owner, repo, .. } => Ok(Self::Codeberg {
                 owner,
                 repo,
-                reference,
-            },
-        })
+                reference: parse_ref(reference)?,
+            }),
+        }
     }
 }
 
@@ -930,10 +928,7 @@ mod tests {
         assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
         assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
         assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
-        assert_eq!(&*Subpath::new("crates/../core").unwrap(), "core");
-        assert_eq!(&*Subpath::new("a/b/../c/./d/..").unwrap(), "a/c");
         assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
-        assert_eq!(&*Subpath::new("   ").unwrap(), "   ");
         assert_eq!(
             Subpath::new("a/b/c")
                 .unwrap()
@@ -947,10 +942,12 @@ mod tests {
 
         for rejected in [
             "",
+            "   ",
             "/",
             ".",
             "./.",
             "..",
+            "crates/../core",
             "crates/..",
             "a/../../b",
             "/crates/core",

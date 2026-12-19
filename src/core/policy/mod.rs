@@ -87,6 +87,11 @@ pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 pub(crate) const REMOTE_ERROR_BODY_BYTES: u64 = 4 * 1024;
 /// Maximum bytes read from a remote repository metadata JSON response (e.g. `default_branch` lookup).
 pub(crate) const REMOTE_METADATA_BODY_BYTES: u64 = 64 * 1024;
+/// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
+/// sender, which bounds the file bodies held at once to this value plus two.
+pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;
+/// Maximum local read workers. Fewer available cores use fewer workers.
+pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
 
 /// Maximum duration in seconds allowed for whole-archive Tarball transfer.
 pub(crate) const ARCHIVE_MAX_SECS: u64 = 300;
@@ -121,6 +126,8 @@ const _: () = {
     assert!(ARCHIVE_PAX_GLOBAL_BYTES >= ("NN comment=".len() + 64 + 1) as u64);
     assert!(MAX_DIR_ENTRIES > 0);
     assert!(ARCHIVE_MAX_DECOMPRESSED_BYTES >= MAX_OUTPUT_SIZE);
+    assert!(LOCAL_CHANNEL_CAPACITY > 0);
+    assert!(MAX_LOCAL_WORKERS > 0);
     assert!(MAX_FILE_SIZE as usize as u64 == MAX_FILE_SIZE);
     assert!(MAX_OUTPUT_SIZE as usize as u64 == MAX_OUTPUT_SIZE);
     assert!(ARCHIVE_MAX_HEADER_BYTES as usize as u64 == ARCHIVE_MAX_HEADER_BYTES);

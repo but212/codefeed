@@ -10,32 +10,33 @@ use std::borrow::Cow;
 
 use crate::core::policy::{ExcludePatterns, Limits, REMOTE_METADATA_BODY_BYTES};
 use crate::core::remote::{
-    RemoteProvider, codeberg_tarball_url, github_tarball_url, gitlab_tarball_url,
+    RemoteTarget, codeberg_tarball_url, github_tarball_url, gitlab_tarball_url,
     parse_default_branch, repo_metadata_url, repository_url,
 };
 use crate::core::selector::CollectionResult;
-use crate::core::source::{RepoName, Subpath};
+use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
 pub(super) fn collect(
     api_base: &str,
-    (provider, owner, repo): (RemoteProvider, &str, &RepoName),
+    target: RemoteTarget<'_>,
     reference: Option<&str>,
     subpath: Option<&Subpath>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<CollectionResult, IngestError> {
-    let (url, effective_ref): (String, Option<Cow<'_, str>>) = match provider {
-        RemoteProvider::Github => (
+    let provider = target.provider();
+    let (url, effective_ref): (String, Option<Cow<'_, str>>) = match target {
+        RemoteTarget::Github { owner, repo } => (
             github_tarball_url(api_base, owner, repo, reference),
             reference.map(Cow::Borrowed),
         ),
-        RemoteProvider::Gitlab => (
-            gitlab_tarball_url(api_base, owner, repo, reference, subpath),
+        RemoteTarget::Gitlab { namespace, repo } => (
+            gitlab_tarball_url(api_base, namespace, repo, reference, subpath),
             reference.map(Cow::Borrowed),
         ),
-        RemoteProvider::Codeberg => {
+        RemoteTarget::Codeberg { owner, repo } => {
             let effective = match reference {
                 Some(r) => Cow::Borrowed(r),
                 None => {
@@ -50,7 +51,7 @@ pub(super) fn collect(
         }
     };
     let reader = client::stream_url(provider, &url)?;
-    let label = repository_url(provider, owner, repo);
+    let label = repository_url(target);
     archive::collect(
         reader,
         label,
@@ -97,9 +98,13 @@ mod tests {
 
         let owner = RepoOwner::new("test-owner").unwrap();
         let repo = RepoName::new("test-repo").unwrap();
+        let target = RemoteTarget::Github {
+            owner: &owner,
+            repo: &repo,
+        };
         let basic = collect(
             &server.url(""),
-            (RemoteProvider::Github, &owner, &repo),
+            target,
             Some("main"),
             None,
             &ExcludePatterns::default(),
@@ -118,7 +123,7 @@ mod tests {
         let exclude = ExcludePatterns::new(["*.log"]).expect("valid exclude");
         let with_pax = collect(
             &server.url(""),
-            (RemoteProvider::Github, &owner, &repo),
+            target,
             Some("feature/x"),
             None,
             &exclude,
@@ -134,7 +139,7 @@ mod tests {
 
         let Err(api_err) = collect(
             &server.url(""),
-            (RemoteProvider::Github, &owner, &repo),
+            target,
             None,
             None,
             &ExcludePatterns::default(),
@@ -146,7 +151,7 @@ mod tests {
 
         let Err(http_err) = collect(
             &server.url(""),
-            (RemoteProvider::Github, &owner, &repo),
+            target,
             None,
             None,
             &ExcludePatterns::default(),
@@ -186,7 +191,10 @@ mod tests {
         let gl_repo = RepoName::new("my-proj").unwrap();
         let gl_res = collect(
             &gl_server.url(""),
-            (RemoteProvider::Gitlab, &gl_ns, &gl_repo),
+            RemoteTarget::Gitlab {
+                namespace: &gl_ns,
+                repo: &gl_repo,
+            },
             Some("main"),
             None,
             &exclude,
@@ -226,9 +234,13 @@ mod tests {
         let owner = RepoOwner::new("forge").unwrap();
         let repo = RepoName::new("app").unwrap();
 
+        let target = RemoteTarget::Codeberg {
+            owner: &owner,
+            repo: &repo,
+        };
         let explicit = collect(
             &cb_server.url(""),
-            (RemoteProvider::Codeberg, &owner, &repo),
+            target,
             Some("v1.0"),
             None,
             &ExcludePatterns::default(),
@@ -240,7 +252,7 @@ mod tests {
 
         let default_ref = collect(
             &cb_server.url(""),
-            (RemoteProvider::Codeberg, &owner, &repo),
+            target,
             None,
             None,
             &ExcludePatterns::default(),

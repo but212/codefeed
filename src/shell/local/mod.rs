@@ -18,22 +18,11 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 
 use crate::core::path::Candidate;
-use crate::core::policy::{ExcludePatterns, Limits};
+use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
 use crate::core::selector::{CollectionResult, Selector};
 use crate::core::source::{Subpath, local_repository_name};
 use crate::shell::error::IngestError;
 use crate::shell::local::walk::{Walk, validate_root};
-
-/// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
-/// sender, which bounds the file bodies held at once to this value plus two.
-const LOCAL_CHANNEL_CAPACITY: usize = 64;
-/// Maximum local read workers. Fewer available cores use fewer workers.
-const MAX_LOCAL_WORKERS: usize = 12;
-
-const _: () = {
-    assert!(LOCAL_CHANNEL_CAPACITY > 0);
-    assert!(MAX_LOCAL_WORKERS > 0);
-};
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
