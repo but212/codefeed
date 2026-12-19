@@ -80,6 +80,14 @@ impl RemoteProvider {
             Self::Codeberg => "codeberg.org",
         }
     }
+
+    /// Resolves a host name (case-insensitively) to its supported [`RemoteProvider`].
+    #[must_use]
+    pub(crate) fn from_web_host(host: &str) -> Option<Self> {
+        [Self::Github, Self::Gitlab, Self::Codeberg]
+            .into_iter()
+            .find(|provider| host.eq_ignore_ascii_case(provider.web_host()))
+    }
 }
 
 /// Borrowed target repository coordinates enforcing provider-specific identifier types.
@@ -99,7 +107,7 @@ pub(crate) enum RemoteTarget<'a> {
     },
 }
 
-impl<'a> RemoteTarget<'a> {
+impl RemoteTarget<'_> {
     /// Hosting provider corresponding to this target.
     #[must_use]
     pub(crate) const fn provider(self) -> RemoteProvider {
@@ -107,15 +115,6 @@ impl<'a> RemoteTarget<'a> {
             Self::Github { .. } => RemoteProvider::Github,
             Self::Gitlab { .. } => RemoteProvider::Gitlab,
             Self::Codeberg { .. } => RemoteProvider::Codeberg,
-        }
-    }
-
-    /// Owner or namespace string paired with repository name.
-    #[must_use]
-    pub(crate) fn coordinates(self) -> (&'a str, &'a RepoName) {
-        match self {
-            Self::Github { owner, repo } | Self::Codeberg { owner, repo } => (owner, repo),
-            Self::Gitlab { namespace, repo } => (namespace, repo),
         }
     }
 }
@@ -147,7 +146,12 @@ pub(crate) fn format_bearer_token(raw: &str) -> Option<Zeroizing<String>> {
 /// Canonical public web URL for a repository, used as the digest label for remote sources.
 #[must_use]
 pub(crate) fn repository_url(target: RemoteTarget<'_>) -> String {
-    let (owner, repo) = target.coordinates();
+    let (owner, repo): (&str, &RepoName) = match target {
+        RemoteTarget::Github { owner, repo } | RemoteTarget::Codeberg { owner, repo } => {
+            (owner, repo)
+        }
+        RemoteTarget::Gitlab { namespace, repo } => (namespace, repo),
+    };
     format!("https://{}/{owner}/{repo}", target.provider().web_host())
 }
 
@@ -179,10 +183,7 @@ pub(crate) fn github_tarball_url(
     repo: &RepoName,
     reference: Option<&str>,
 ) -> String {
-    let mut url = format!("{base}/repos/");
-    push_percent_encoded(&mut url, owner);
-    url.push('/');
-    push_percent_encoded(&mut url, repo);
+    let mut url = repo_metadata_url(base, owner, repo);
     url.push_str("/tarball");
 
     if let Some(reference) = reference {

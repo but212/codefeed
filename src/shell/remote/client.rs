@@ -6,10 +6,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ureq::config::RedirectAuthHeaders;
-use ureq::http::{HeaderValue, Response};
+use ureq::http::HeaderValue;
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::typestate::WithoutBody;
-use ureq::{Agent, Body, RequestBuilder};
+use ureq::{Agent, RequestBuilder};
 use zeroize::Zeroizing;
 
 use crate::core::error::{DomainError, ErrorDetail};
@@ -48,9 +48,7 @@ pub(super) fn fetch_bytes(
     let reader = stream_url(provider, url)?;
     let mut buf = Vec::new();
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    reader
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
+    crate::shell::read_capped(reader, max_bytes, &mut buf)
         .map_err(|err| IngestError::Http(ErrorDetail::new(err.to_string())))?;
     if buf.len() > cap {
         return Err(
@@ -85,16 +83,67 @@ pub(super) fn stream_url(
                 }
                 return Ok(resp.into_body().into_reader());
             }
-            result => Attempt::from_result(result),
+            Ok(resp) => {
+                let headers = resp.headers();
+                let rate_limit = RateLimitHeaders::from_response(
+                    |name| headers.get(name).map(HeaderValue::as_bytes),
+                    unix_now_secs(),
+                );
+                Ok((resp, rate_limit))
+            }
+            Err(err) => Err(err),
+        };
+        let outcome = match &attempt {
+            Ok((resp, rate_limit)) => RequestOutcome::HttpStatus {
+                status: resp.status().as_u16(),
+                rate_limit: *rate_limit,
+            },
+            Err(err) => RequestOutcome::TransportError {
+                retryable: is_retryable_transport(err),
+            },
         };
 
-        if let Some(delay) = next_retry_delay(attempt_count, &attempt.outcome()) {
+        if let Some(delay) = next_retry_delay(attempt_count, &outcome) {
             attempt_count += 1;
-            attempt.warn(provider, attempt_count, url, delay);
+            let message = match &attempt {
+                Ok((resp, _)) => retry_warning(
+                    provider,
+                    format_args!("HTTP status {}", resp.status().as_u16()),
+                    attempt_count,
+                    url,
+                    delay,
+                ),
+                Err(err) => retry_warning(
+                    provider,
+                    format_args!("transport error: {err}"),
+                    attempt_count,
+                    url,
+                    delay,
+                ),
+            };
+            write_stderr_line(&message);
             drop(attempt);
             thread::sleep(delay);
         } else {
-            return Err(attempt.into_error(provider, policy.auth()));
+            return Err(match attempt {
+                Ok((resp, rate_limit)) => {
+                    let status = resp.status();
+                    let mut body_bytes = Zeroizing::new(Vec::new());
+                    let _ = resp
+                        .into_body()
+                        .into_reader()
+                        .take(REMOTE_ERROR_BODY_BYTES)
+                        .read_to_end(&mut body_bytes);
+                    IngestError::Api(Box::new(api_error(
+                        provider,
+                        status.as_u16(),
+                        &body_bytes,
+                        rate_limit.retry_after(),
+                        policy.auth(),
+                    )))
+                }
+                Err(err) => IngestError::Http(ErrorDetail::new(err.to_string())),
+            });
         }
     }
 }
@@ -141,94 +190,6 @@ impl RequestPolicy {
             }
         }
         request
-    }
-}
-
-enum Attempt {
-    Status {
-        response: Response<Body>,
-        rate_limit: RateLimitHeaders,
-    },
-    Transport(ureq::Error),
-}
-
-impl Attempt {
-    /// Wraps a call that did not succeed: `Ok` is a non-2xx response, `Err` a transport failure.
-    fn from_result(result: Result<Response<Body>, ureq::Error>) -> Self {
-        match result {
-            Ok(response) => {
-                let headers = response.headers();
-                let rate_limit = RateLimitHeaders::from_response(
-                    |name| headers.get(name).map(HeaderValue::as_bytes),
-                    unix_now_secs(),
-                );
-                Self::Status {
-                    response,
-                    rate_limit,
-                }
-            }
-            Err(error) => Self::Transport(error),
-        }
-    }
-
-    fn outcome(&self) -> RequestOutcome {
-        match self {
-            Self::Status {
-                response,
-                rate_limit,
-            } => RequestOutcome::HttpStatus {
-                status: response.status().as_u16(),
-                rate_limit: *rate_limit,
-            },
-            Self::Transport(error) => RequestOutcome::TransportError {
-                retryable: is_retryable_transport(error),
-            },
-        }
-    }
-
-    fn warn(&self, provider: RemoteProvider, count: u32, url: &str, delay: Duration) {
-        let message = match self {
-            Self::Status { response, .. } => retry_warning(
-                provider,
-                format_args!("HTTP status {}", response.status().as_u16()),
-                count,
-                url,
-                delay,
-            ),
-            Self::Transport(error) => retry_warning(
-                provider,
-                format_args!("transport error: {error}"),
-                count,
-                url,
-                delay,
-            ),
-        };
-        write_stderr_line(&message);
-    }
-
-    fn into_error(self, provider: RemoteProvider, auth: Auth) -> IngestError {
-        match self {
-            Self::Status {
-                response,
-                rate_limit,
-            } => {
-                let status = response.status();
-                let mut body_bytes = Zeroizing::new(Vec::new());
-                let _ = response
-                    .into_body()
-                    .into_reader()
-                    .take(REMOTE_ERROR_BODY_BYTES)
-                    .read_to_end(&mut body_bytes);
-                IngestError::Api(Box::new(api_error(
-                    provider,
-                    status.as_u16(),
-                    &body_bytes,
-                    rate_limit.retry_after(),
-                    auth,
-                )))
-            }
-            Self::Transport(error) => IngestError::Http(ErrorDetail::new(error.to_string())),
-        }
     }
 }
 

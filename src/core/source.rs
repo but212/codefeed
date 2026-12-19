@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use crate::core::error::DomainError;
+use crate::core::remote::RemoteProvider;
 
 macro_rules! impl_str_newtype {
     ($($ty:ident),+ $(,)?) => {
@@ -266,39 +267,38 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
         }
         None => authority,
     };
-    let is_github = host.eq_ignore_ascii_case("github.com");
-    let is_gitlab = host.eq_ignore_ascii_case("gitlab.com");
-    let is_codeberg = host.eq_ignore_ascii_case("codeberg.org");
-    if !is_github && !is_gitlab && !is_codeberg {
+    let Some(provider) = RemoteProvider::from_web_host(host) else {
         return Err(DomainError::unsupported_source(
             "only https://github.com/<owner>/<repo>, https://gitlab.com/<namespace>/<repo>, and https://codeberg.org/<owner>/<repo> are supported",
         ));
-    }
+    };
     if rest.contains(['?', '#']) {
         return Err(DomainError::invalid_source(
             "repository URLs cannot contain a query or fragment",
         ));
     }
 
-    if is_github || is_codeberg {
-        let mut parts = rest.split('/').filter(|part| !part.is_empty());
-        let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next())
-        else {
-            let expected = if is_github {
-                "expected https://github.com/<owner>/<repo>"
-            } else {
-                "expected https://codeberg.org/<owner>/<repo>"
+    match provider {
+        RemoteProvider::Github | RemoteProvider::Codeberg => {
+            let mut parts = rest.split('/').filter(|part| !part.is_empty());
+            let (Some(owner), Some(repo_segment), None) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(DomainError::invalid_source(format!(
+                    "expected https://{}/<owner>/<repo>",
+                    provider.web_host()
+                )));
             };
-            return Err(DomainError::invalid_source(expected));
-        };
-        let repo = repo_segment
-            .strip_suffix(GIT_URL_SUFFIX)
-            .unwrap_or(repo_segment);
-        return if is_github {
-            Source::github(owner, repo, None)
-        } else {
-            Source::codeberg(owner, repo, None)
-        };
+            let repo = repo_segment
+                .strip_suffix(GIT_URL_SUFFIX)
+                .unwrap_or(repo_segment);
+            return if provider == RemoteProvider::Github {
+                Source::github(owner, repo, None)
+            } else {
+                Source::codeberg(owner, repo, None)
+            };
+        }
+        RemoteProvider::Gitlab => {}
     }
 
     let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();

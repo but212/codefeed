@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::core::config::DigestFormat;
 use crate::core::error::DomainError;
 use crate::core::policy::ASCII_BYTES_PER_TOKEN;
-use crate::core::selector::{CollectionResult, SortedFiles};
+use crate::core::selector::{CollectionResult, SortedFiles, output_too_large_error};
 
 /// Rendered digest: the bytes to deliver and their token estimate.
 #[derive(Debug)]
@@ -112,7 +112,7 @@ pub(crate) fn render_collection(
     let buf = BoundedBuffer::with_capacity(capacity, max_output_size);
     render_digest(buf, collection, format)
         .map(BoundedBuffer::finish)
-        .ok_or_else(|| collection.files.output_too_large_error(max_output_size))
+        .ok_or_else(|| output_too_large_error(max_output_size, collection.files.iter()))
 }
 
 const REPOSITORY_PREFIX: &str = "Repository: ";

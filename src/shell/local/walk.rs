@@ -4,7 +4,7 @@
 //! both validate the file and compile its rules. No later step reads it again.
 
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 #[cfg(windows)]
 use std::path::Component;
 use std::path::{Path, PathBuf};
@@ -246,8 +246,7 @@ fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> 
     let capacity = usize::try_from(meta.len().min(max_file_size)).unwrap_or(0);
     let file = fs::File::open(&gitignore).map_err(|err| IngestError::io_at(&gitignore, &err))?;
     let mut bytes = Vec::with_capacity(capacity);
-    file.take(max_file_size.saturating_add(1))
-        .read_to_end(&mut bytes)
+    crate::shell::read_capped(file, max_file_size, &mut bytes)
         .map_err(|err| IngestError::io_at(&gitignore, &err))?;
     if (bytes.len() as u64) > max_file_size {
         return Err(IngestError::sanitized_io(

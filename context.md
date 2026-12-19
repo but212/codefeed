@@ -94,10 +94,10 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 
 - `archive.rs`: Tar entry path normalization and PAX revision parsing.
 - `cli.rs`: CLI argument parsing, help, and version text.
-- `config.rs`: `RunConfig`, `OutputTarget`, `output_file_name`, `DigestFormat`, and `IngestReport`.
+- `config.rs`: `RunConfig`, `OutputTarget`, `DigestFormat`, and `IngestReport`.
 - `error.rs`: Domain errors, `ErrorDetail`, and `sanitize_single_line`.
 - `remote/`: GitHub/GitLab/Codeberg API/tarball URL helpers and `RemoteProvider` (`mod.rs`), `parse_default_branch` (`metadata.rs`), retry policy, rate-limit header parsing, and `RemoteApiError` (`retry.rs`).
-- `path.rs`: `NormalizedPath`, `Candidate`, `AdmittedDir`, and segment classification.
+- `path.rs`: `NormalizedPath`, `Candidate`, `AdmittedDir`, `output_file_name`, and segment classification.
 - `policy/`: `Limits`, limit constants, exclusions, user exclude patterns, and `.gitignore` compilation.
 - `render.rs`: Text/XML formatting, escaping, tree rendering, output budget, and token estimation.
 - `selector.rs`: Candidate settlement, budget accounting, `CollectionResult`, and arena-backed `SortedFiles`.
@@ -106,7 +106,7 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 ### Shell (`src/shell/`)
 
 - `mod.rs`: `ingest` pipeline orchestration.
-- `stdio.rs`: Standard error diagnostic output (`write_stderr_line`).
+- `stdio.rs`: Standard output and error line helpers (`write_stdout_line`, `write_stderr_line`).
 - `cli.rs`: CLI orchestration, stream selection, stdout/stderr reporting, and exit codes.
 - `error.rs`: `IngestError` and sanitized I/O error constructors.
 - `local/`: Local walk (`walk.rs`), `.gitignore` loading, and ordered producer/worker pipeline (`mod.rs`).

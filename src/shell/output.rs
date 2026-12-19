@@ -6,23 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::config::{OutputTarget, output_file_name};
+use crate::core::config::OutputTarget;
+use crate::core::path::output_file_name;
 use crate::shell::error::IngestError;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Output target resolved against the filesystem. Only [`resolve_output_target`] constructs it,
-/// so collection and delivery never receive an unresolved request.
+/// Output target resolved against the filesystem (`None` = stdout, `Some(path)` = canonical file).
+/// Only [`resolve_output_target`] constructs it, so collection and delivery never receive an
+/// unresolved request.
 #[derive(Debug)]
-pub(super) struct ResolvedOutput(OutputTarget);
+pub(super) struct ResolvedOutput(Option<PathBuf>);
 
 impl ResolvedOutput {
     /// Canonical file path to exclude from the local walk, if any.
     pub(super) fn file(&self) -> Option<&Path> {
-        match &self.0 {
-            OutputTarget::File(path) => Some(path.as_path()),
-            OutputTarget::Stdout => None,
-        }
+        self.0.as_deref()
     }
 }
 
@@ -37,7 +36,7 @@ fn parent_dir(path: &Path) -> &Path {
 /// file target becomes the canonical path the digest is written to.
 pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOutput, IngestError> {
     match target {
-        OutputTarget::Stdout => Ok(ResolvedOutput(OutputTarget::Stdout)),
+        OutputTarget::Stdout => Ok(ResolvedOutput(None)),
         OutputTarget::File(path) => {
             let file_name = output_file_name(path)?;
             let parent = parent_dir(path);
@@ -70,7 +69,7 @@ pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOut
             {
                 resolved = canonical;
             }
-            Ok(ResolvedOutput(OutputTarget::File(resolved)))
+            Ok(ResolvedOutput(Some(resolved)))
         }
     }
 }
@@ -81,8 +80,8 @@ pub(super) fn resolve_output_target(target: &OutputTarget) -> Result<ResolvedOut
 /// stdout target streams the buffer directly.
 pub(super) fn deliver(resolved_target: &ResolvedOutput, bytes: &[u8]) -> Result<(), IngestError> {
     match &resolved_target.0 {
-        OutputTarget::File(path) => write_atomic(path, bytes),
-        OutputTarget::Stdout => {
+        Some(path) => write_atomic(path, bytes),
+        None => {
             let stdout = io::stdout();
             render_stdout_to(&mut stdout.lock(), bytes)
         }

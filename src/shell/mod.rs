@@ -1,5 +1,7 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
+use std::io::{self, Read};
+
 use crate::core::config::{IngestReport, RunConfig};
 use crate::core::remote::RemoteTarget;
 use crate::core::render::render_collection;
@@ -14,6 +16,18 @@ mod remote;
 mod stdio;
 #[cfg(test)]
 mod testing;
+
+/// Reads up to `max_bytes.saturating_add(1)` bytes from `reader` into `buf`.
+///
+/// The extra sentinel byte lets callers distinguish an exact-limit payload from an overrun without
+/// reading the rest of the stream.
+pub(in crate::shell) fn read_capped(
+    reader: impl Read,
+    max_bytes: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<usize> {
+    reader.take(max_bytes.saturating_add(1)).read_to_end(buf)
+}
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///

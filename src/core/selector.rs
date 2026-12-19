@@ -97,11 +97,6 @@ impl SortedFiles {
     pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = FileRecord<'_>> {
         iter_records(&self.spans, &self.path_arena, &self.content_arena)
     }
-
-    #[must_use]
-    pub(crate) fn output_too_large_error(&self, max_output_size: u64) -> DomainError {
-        output_too_large_error(max_output_size, self.iter())
-    }
 }
 
 fn iter_records<'a>(
@@ -115,7 +110,8 @@ fn iter_records<'a>(
     })
 }
 
-fn output_too_large_error<'a>(
+#[must_use]
+pub(crate) fn output_too_large_error<'a>(
     max_output_size: u64,
     files: impl IntoIterator<Item = FileRecord<'a>>,
 ) -> DomainError {
@@ -730,7 +726,7 @@ mod tests {
         assert_eq!(files.path_at(1), "m/file.rs");
         assert_eq!(files.path_at(2), "z/file.rs");
 
-        let err = files.output_too_large_error(MAX_OUTPUT_SIZE);
+        let err = output_too_large_error(MAX_OUTPUT_SIZE, files.iter());
         assert!(matches!(
             &err,
             DomainError::OutputTooLarge(details) if details.limit == MAX_OUTPUT_SIZE

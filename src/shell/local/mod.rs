@@ -11,7 +11,7 @@
 mod walk;
 
 use std::fs;
-use std::io::{self, Read as _};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -178,10 +178,7 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
         Err(err) => return Err(IngestError::io_at(entry_path, &err)),
     };
     let mut buf = Vec::with_capacity(capacity);
-    match file
-        .take(max_file_size.saturating_add(1))
-        .read_to_end(&mut buf)
-    {
+    match crate::shell::read_capped(file, max_file_size, &mut buf) {
         Ok(_) => Ok(ReadOutcome::Bytes(buf)),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
         Err(err) => Err(IngestError::io_at(entry_path, &err)),

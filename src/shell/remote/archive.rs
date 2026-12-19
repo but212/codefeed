@@ -73,10 +73,12 @@ pub(in crate::shell) fn collect<R: Read>(
                         let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            (&mut entry)
-                                .take(limits.max_file_size.saturating_add(1))
-                                .read_to_end(&mut content_scratch)
-                                .map_err(|err| meter.stream_error(&err))?;
+                            crate::shell::read_capped(
+                                &mut entry,
+                                limits.max_file_size,
+                                &mut content_scratch,
+                            )
+                            .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
                         selector = pending.settle(bytes)?;
@@ -189,7 +191,7 @@ impl StreamMeter {
         }
     }
 
-    /// Arms `ARCHIVE_MAX_HEADER_BYTES` for the duration of `f` and disarms it on exit.
+    /// Arms `ARCHIVE_MAX_HEADER_BYTES` for the duration of `f` and disarms it on exit, even on panic.
     fn with_header_budget<T>(&self, f: impl FnOnce() -> T) -> T {
         struct Disarm<'a>(&'a StreamMeter);
         impl Drop for Disarm<'_> {
@@ -342,6 +344,16 @@ mod tests {
             "exact ARCHIVE_MAX_DECOMPRESSED_BYTES fits"
         );
         assert_eq!(budget.record(1), Err(Overrun::Decompressed));
+    }
+
+    #[test]
+    fn header_budget_disarms_on_panic() {
+        let meter = StreamMeter::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            meter.with_header_budget(|| panic!("boom"));
+        }));
+        // The Drop guard must disarm on unwind too, so later reads are unmetered by the header.
+        assert_eq!(meter.active(), Ok((None, 0)));
     }
 
     fn gnu_header(kind: EntryType, name: &[u8], size: u64, mode: u32) -> tar::Header {

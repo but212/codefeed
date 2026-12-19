@@ -1,6 +1,8 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
+use std::ffi::OsStr;
 use std::ops::Deref;
+use std::path::{self, Path};
 use std::str;
 
 use memchr::memchr;
@@ -34,6 +36,29 @@ pub(crate) enum Candidate<B = ()> {
     Unstorable,
 }
 
+/// Extracts the terminal filename for [`crate::core::config::OutputTarget::File`], rejecting
+/// directory-suffixed paths (`out/`, `out/.`) or paths without a filename component.
+pub(crate) fn output_file_name(path: &Path) -> Result<&OsStr, DomainError> {
+    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let trimmed = bytes
+        .strip_suffix(b".")
+        .filter(|prefix| {
+            prefix
+                .last()
+                .is_some_and(|&b| path::is_separator(char::from(b)))
+        })
+        .unwrap_or(bytes);
+    let has_dir_syntax = trimmed
+        .last()
+        .is_some_and(|&b| path::is_separator(char::from(b)));
+
+    (!has_dir_syntax)
+        .then(|| path.file_name())
+        .flatten()
+        .ok_or_else(|| DomainError::usage("output path has no filename"))
+}
+
 /// A directory whose ancestors passed structural and exclusion checks.
 ///
 /// Built only by [`AdmittedDir::root`] and [`admit_dir`]; leaf depth (`<= max_path_depth`) is
@@ -41,19 +66,8 @@ pub(crate) enum Candidate<B = ()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedDir {
     depth: usize,
-    path: DirPath,
-}
-
-const _: () = assert!(size_of::<AdmittedDir>() <= 4 * size_of::<usize>());
-
-/// Directory path representation: unified when valid UTF-8 without `\` within `MAX_PATH_BYTES`,
-/// diverging only on `\`, invalid UTF-8, or path budget overflow.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DirPath {
-    /// Stores `"a/b/"` (or `""` at root); `match_prefix` is `&s[..s.len().saturating_sub(1)]`.
-    Unified(String),
-    /// Diverged `(match_prefix, output)` pair, boxed so `AdmittedDir` stays within 4 words.
-    Diverged(Box<(String, Option<String>)>),
+    match_prefix: String,
+    output_prefix: Option<String>,
 }
 
 /// Extends an output prefix with directory segment `name`, returning `None` on invalid UTF-8
@@ -74,7 +88,8 @@ impl AdmittedDir {
     pub(crate) const fn root() -> Self {
         Self {
             depth: 0,
-            path: DirPath::Unified(String::new()),
+            match_prefix: String::new(),
+            output_prefix: Some(String::new()),
         }
     }
 
@@ -86,17 +101,11 @@ impl AdmittedDir {
     }
 
     fn match_prefix(&self) -> &str {
-        match &self.path {
-            DirPath::Unified(s) => &s[..s.len().saturating_sub(1)],
-            DirPath::Diverged(pair) => &pair.0,
-        }
+        &self.match_prefix
     }
 
     fn output_prefix(&self) -> Option<&str> {
-        match &self.path {
-            DirPath::Unified(s) => Some(s),
-            DirPath::Diverged(pair) => pair.1.as_deref(),
-        }
+        self.output_prefix.as_deref()
     }
 }
 
@@ -117,37 +126,12 @@ pub(crate) fn admit_dir(
     if !is_valid_segment(name) {
         return None;
     }
-    let path = match dir.path {
-        DirPath::Unified(mut s) => {
-            if let Ok(segment) = str::from_utf8(name)
-                && !segment.contains('\\')
-                && s.len() + segment.len() < MAX_PATH_BYTES
-            {
-                s.push_str(segment);
-                if exclude.is_dir_ignored(&s) {
-                    return None;
-                }
-                s.push('/');
-                DirPath::Unified(s)
-            } else {
-                let mut match_prefix = s.clone();
-                if match_prefix.ends_with('/') {
-                    match_prefix.pop();
-                }
-                let match_prefix = exclude.advance(match_prefix, name)?;
-                let output = advance_output_prefix(Some(s), name);
-                DirPath::Diverged(Box::new((match_prefix, output)))
-            }
-        }
-        DirPath::Diverged(mut pair) => {
-            pair.0 = exclude.advance(pair.0, name)?;
-            pair.1 = advance_output_prefix(pair.1, name);
-            DirPath::Diverged(pair)
-        }
-    };
+    let match_prefix = exclude.advance(dir.match_prefix, name)?;
+    let output_prefix = advance_output_prefix(dir.output_prefix, name);
     Some(AdmittedDir {
         depth: dir.depth + 1,
-        path,
+        match_prefix,
+        output_prefix,
     })
 }
 

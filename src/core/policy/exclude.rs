@@ -123,12 +123,6 @@ impl ExcludePatterns {
         (!self.rules.matched(&next, true).is_ignore()).then_some(next)
     }
 
-    /// Returns `true` if already-normalized directory path `path` is excluded.
-    #[must_use]
-    pub(crate) fn is_dir_ignored(&self, path: &str) -> bool {
-        self.rules.matched(path, true).is_ignore()
-    }
-
     /// Returns `true` if leaf file `segment` directly under `parent_prefix` is excluded by
     /// default or user patterns.
     #[must_use]
