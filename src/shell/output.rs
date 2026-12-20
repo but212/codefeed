@@ -1,18 +1,51 @@
 //! Output delivery: target resolution, atomic file replacement, and stdout streaming.
 
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::core::config::OutputTarget;
+use crate::core::error::DomainError;
 #[cfg(unix)]
 use crate::core::error::sanitize_single_line;
-use crate::core::path::{output_parent_dir, split_output_path};
 use crate::shell::error::IngestError;
 #[cfg(unix)]
 use crate::shell::io::write_stderr_line;
+
+/// Returns the parent directory of `path`, or `.` when `path` is a bare filename.
+#[must_use]
+fn output_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Splits an output file path into `(parent_dir, file_name)`, rejecting directory-suffixed paths
+/// (`out/`, `out/.`) or paths without a filename component.
+fn split_output_path(path: &Path) -> Result<(&Path, &OsStr), IngestError> {
+    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let trimmed = bytes
+        .strip_suffix(b".")
+        .filter(|prefix| {
+            prefix
+                .last()
+                .is_some_and(|&b| path::is_separator(char::from(b)))
+        })
+        .unwrap_or(bytes);
+    let has_dir_syntax = trimmed
+        .last()
+        .is_some_and(|&b| path::is_separator(char::from(b)));
+
+    let file_name = (!has_dir_syntax)
+        .then(|| path.file_name())
+        .flatten()
+        .ok_or_else(|| IngestError::Domain(DomainError::usage("output path has no filename")))?;
+    Ok((output_parent_dir(path), file_name))
+}
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -20,20 +53,12 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Only [`resolve`] constructs it, so collection and delivery never receive an
 /// unresolved request.
 #[derive(Debug)]
-pub(super) enum ResolvedOutput {
-    /// Canonical file path written atomically and excluded from the local walk.
-    File(PathBuf),
-    /// Standard output stream.
-    Stdout,
-}
+pub(super) struct ResolvedOutput(Option<PathBuf>);
 
 impl ResolvedOutput {
     /// Canonical file path to exclude from the local walk, if any.
     pub(super) fn file(&self) -> Option<&Path> {
-        match self {
-            Self::File(path) => Some(path.as_path()),
-            Self::Stdout => None,
-        }
+        self.0.as_deref()
     }
 }
 
@@ -41,7 +66,7 @@ impl ResolvedOutput {
 /// file target becomes the canonical path the digest is written to.
 pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestError> {
     match target {
-        OutputTarget::Stdout => Ok(ResolvedOutput::Stdout),
+        OutputTarget::Stdout => Ok(ResolvedOutput(None)),
         OutputTarget::File(path) => {
             let (parent, file_name) = split_output_path(path)?;
             let canonical_parent = fs::canonicalize(parent).map_err(|e| {
@@ -73,7 +98,7 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
             {
                 resolved = canonical;
             }
-            Ok(ResolvedOutput::File(resolved))
+            Ok(ResolvedOutput(Some(resolved)))
         }
     }
 }
@@ -83,9 +108,9 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
 /// A file target is written atomically via temporary file and rename;
 /// stdout target streams the buffer directly.
 pub(super) fn deliver(resolved_target: &ResolvedOutput, bytes: &[u8]) -> Result<(), IngestError> {
-    match resolved_target {
-        ResolvedOutput::File(path) => write_atomic(path, bytes),
-        ResolvedOutput::Stdout => {
+    match &resolved_target.0 {
+        Some(path) => write_atomic(path, bytes),
+        None => {
             let stdout = io::stdout();
             render_stdout_to(&mut stdout.lock(), bytes)
         }
@@ -203,6 +228,7 @@ mod tests {
     use super::*;
 
     use crate::core::error::DomainError;
+    use crate::shell::error::IngestError;
     use crate::shell::testing::TempDirGuard;
 
     /// Writer whose every operation reports a closed pipe.

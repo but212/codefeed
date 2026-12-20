@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
-use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::Source;
+use crate::core::source::{Source, Subpath};
+
+/// Default digest output file name when `--output` is omitted.
+pub(crate) const DEFAULT_OUTPUT_FILE: &str = "digest.txt";
 
 /// Where the digest is delivered. Distinguishes a filesystem path from the
 /// standard output stream at the type level; there is no sentinel path.

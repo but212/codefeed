@@ -6,6 +6,7 @@ use std::str;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::core::error::DomainError;
+use crate::core::policy::NOISE;
 
 /// Validated user exclusion patterns, matched with `.gitignore` semantics.
 ///
@@ -118,9 +119,9 @@ impl ExcludePatterns {
     /// Returns `None` when excluded, or `Some(extended)` when admitted.
     /// Excluded directories prune all descendants (`!` cannot re-include them).
     #[must_use]
-    pub(crate) fn advance(&self, prefix: String, segment: &[u8]) -> Option<String> {
-        let next = push_match_segment(prefix, segment);
-        (!self.rules.matched(&next, true).is_ignore()).then_some(next)
+    pub(crate) fn advance(&self, mut prefix: String, segment: &[u8]) -> Option<String> {
+        push_match_segment(&mut prefix, segment);
+        (!self.rules.matched(&prefix, true).is_ignore()).then_some(prefix)
     }
 
     /// Returns `true` if leaf file `segment` directly under `parent_prefix` is excluded by
@@ -130,20 +131,8 @@ impl ExcludePatterns {
         let sep = usize::from(!parent_prefix.is_empty());
         let mut path = String::with_capacity(parent_prefix.len() + sep + segment.len());
         path.push_str(parent_prefix);
-        let path = push_match_segment(path, segment);
+        push_match_segment(&mut path, segment);
         self.rules.matched(&path, false).is_ignore()
-    }
-}
-
-/// Compiled `.gitignore` rules for a single directory, hiding the `ignore` crate type.
-#[derive(Debug, Clone)]
-pub(crate) struct IgnoreRules(Gitignore);
-
-impl IgnoreRules {
-    /// Returns an empty rule set that matches nothing.
-    #[must_use]
-    pub(crate) fn empty() -> Self {
-        Self(Gitignore::empty())
     }
 }
 
@@ -151,7 +140,7 @@ impl IgnoreRules {
 ///
 /// Invalid UTF-8, unsupported POSIX named character classes, invalid globs (except unclosed `[`,
 /// which Git treats as literal/non-matching), and rule-set compilation failures return an error.
-pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<IgnoreRules, String> {
+pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, String> {
     let text = str::from_utf8(bytes).map_err(|err| err.to_string())?;
     // Matches `ignore::gitignore`: every leading BOM on the first line is stripped.
     let text = text.trim_start_matches('\u{feff}');
@@ -164,22 +153,19 @@ pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<IgnoreRules,
             .add_line(None, trim_rule_end(line))
             .map_err(|err| format!("line {}: {err}", index + 1))?;
     }
-    builder
-        .build()
-        .map(IgnoreRules)
-        .map_err(|err| err.to_string())
+    builder.build().map_err(|err| err.to_string())
 }
 
 /// Returns `true` when the closest `.gitignore` layer in `innermost_first` matching `path`
 /// excludes it. A `!` rule in a closer layer re-includes the path.
 #[must_use]
 pub(crate) fn is_ignored_by_layers<'a>(
-    innermost_first: impl Iterator<Item = &'a IgnoreRules>,
+    innermost_first: impl Iterator<Item = &'a Gitignore>,
     path: &Path,
     is_dir: bool,
 ) -> bool {
     innermost_first
-        .map(|rules| rules.0.matched(path, is_dir))
+        .map(|rules| rules.matched(path, is_dir))
         .find(|found| !found.is_none())
         .is_some_and(|found| found.is_ignore())
 }
@@ -211,8 +197,7 @@ fn trim_rule_end(pattern: &str) -> &str {
 ///
 /// A `\` inside a segment is matched as U+FFFD on every platform, so it is never a separator and never
 /// matches a `\` in a pattern. Invalid UTF-8 is matched by its lossy form.
-#[must_use]
-fn push_match_segment(mut prefix: String, segment: &[u8]) -> String {
+fn push_match_segment(prefix: &mut String, segment: &[u8]) {
     if !prefix.is_empty() {
         prefix.push('/');
     }
@@ -227,7 +212,6 @@ fn push_match_segment(mut prefix: String, segment: &[u8]) -> String {
                 .map(|c| if c == '\\' { '\u{FFFD}' } else { c }),
         );
     }
-    prefix
 }
 
 const UNSUPPORTED_POSIX_CLASS: &str = "POSIX character classes in globs are not supported";
@@ -286,21 +270,6 @@ fn has_posix_class(pattern: &str) -> bool {
     false
 }
 
-/// Conventional lockfiles excluded by default unless re-included via `--exclude '!<name>'`.
-const NOISE: &[&str] = &[
-    "Cargo.lock",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "bun.lock",
-    "bun.lockb",
-    "go.sum",
-    "poetry.lock",
-    "Pipfile.lock",
-    "composer.lock",
-    "Gemfile.lock",
-];
-
 fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
     let mut builder = GitignoreBuilder::new("");
     for default_rule in std::iter::once(".*").chain(NOISE.iter().copied()) {
@@ -328,7 +297,6 @@ fn invalid_pattern(pattern: &str, reason: impl std::fmt::Display) -> DomainError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::ErrorDetail;
     use crate::core::path::{AdmittedDir, admit_dir, classify_segments};
     use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
 
@@ -395,7 +363,7 @@ mod tests {
             assert!(!rendered.contains('\x1b'), "ESC leaked: {rendered:?}");
             let expected = format!(
                 "invalid value '{}' for '--exclude <PATTERN>': ",
-                ErrorDetail::new(pattern)
+                crate::core::error::sanitize_single_line(pattern)
             );
             assert!(
                 matches!(&err, DomainError::Usage(msg) if msg.starts_with(&expected)),
@@ -614,7 +582,10 @@ mod tests {
         ));
 
         let err = compile_gitignore(dir, b"ok\n\xff\n").expect_err("non-UTF-8 line is rejected");
-        assert_eq!(err, "invalid utf-8 sequence of 1 bytes from index 3");
+        assert_eq!(
+            err.to_string(),
+            "invalid utf-8 sequence of 1 bytes from index 3"
+        );
 
         for rules in [
             b"/config[[:digit:]].txt\n".as_slice(),
@@ -624,7 +595,10 @@ mod tests {
         ] {
             let posix_err =
                 compile_gitignore(dir, rules).expect_err("POSIX character class is rejected");
-            assert!(posix_err.contains("POSIX character classes"), "{posix_err}");
+            assert!(
+                posix_err.to_string().contains("POSIX character classes"),
+                "{posix_err}"
+            );
         }
         assert!(compile_gitignore(dir, b"# /config[[:digit:]].txt\n").is_ok());
 
@@ -745,7 +719,8 @@ mod tests {
                 } else {
                     ExcludePatterns::new(["*.log", "/root.txt", "sub/*.tmp", "*\u{FFFD}*"]).unwrap()
                 };
-                let path = push_match_segment(prefix.to_string(), &segment);
+                let mut path = prefix.to_string();
+                push_match_segment(&mut path, &segment);
                 prop_assert_eq!(
                     set.excludes_leaf(prefix, &segment),
                     set.rules.matched(&path, false).is_ignore()

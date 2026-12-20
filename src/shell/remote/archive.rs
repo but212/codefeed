@@ -1,22 +1,141 @@
-//! Tarball archive streaming ingestion and entry admission; the `I-05` stream budget lives in
-//! [`super::meter`].
+//! Tarball archive streaming ingestion, entry admission, and the `I-05` stream budget.
 
+use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 
 use flate2::bufread::MultiGzDecoder;
-use tar::{Archive, EntryType};
+use tar::{Archive, Entry, EntryType};
 
-use crate::core::error::DomainError;
-use crate::core::path::Subpath;
+use crate::core::path::Candidate;
 use crate::core::policy::{ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits};
-use crate::core::remote::archive::{TarEntry, TarEntryKind, classify_tar_entry, parse_pax_comment};
+use crate::core::remote::archive::{
+    MeterState, Overrun, TarEntry, TarEntryKind, classify_tar_entry, parse_pax_comment,
+};
 use crate::core::selector::{Collection, Selector};
+use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
-use crate::shell::remote::meter::{Metered, StreamMeter, drain_entry};
 
 /// Capacity in bytes for buffering incoming archive decompression streams.
 const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Byte meters on the decompressed stream. The header budget (I-05) is scoped to each `Entries::next`
+/// call via [`StreamMeter::with_header_budget`], so only the reads tar makes for headers and
+/// extension bodies count against it. The total counts physical reads and reconstructed sparse holes.
+struct StreamMeter {
+    state: Cell<MeterState>,
+}
+
+impl StreamMeter {
+    /// Creates an unmetered stream meter.
+    #[must_use]
+    const fn new() -> Self {
+        Self {
+            state: Cell::new(MeterState::new()),
+        }
+    }
+
+    /// Arms `MAX_ARCHIVE_HEADER_BYTES` for the duration of `f` and disarms it on exit, even on panic.
+    fn with_header_budget<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Disarm<'a>(&'a StreamMeter);
+        impl Drop for Disarm<'_> {
+            fn drop(&mut self) {
+                self.0.state.set(self.0.state.get().disarm_header());
+            }
+        }
+        self.state.set(self.state.get().arm_header());
+        let _disarm = Disarm(self);
+        f()
+    }
+
+    /// Decompressed bytes and reconstructed sparse holes charged so far.
+    fn total(&self) -> Result<u64, IngestError> {
+        self.state
+            .get()
+            .total()
+            .map_err(|overrun| IngestError::Domain(overrun.into_domain_error()))
+    }
+
+    /// Maps a failure while streaming the archive to a run error. A limit overrun is a policy violation
+    /// (for a header, the entry's path is never parsed, so it cannot be counted as skipped). Any other
+    /// `io::Error` here comes from the network body, gzip, or tar decoding, so it never surfaces as a
+    /// filesystem error.
+    fn stream_error(&self, err: &io::Error) -> IngestError {
+        self.state.get().overrun().map_or_else(
+            || IngestError::http(err.to_string()),
+            |overrun| IngestError::Domain(overrun.into_domain_error()),
+        )
+    }
+
+    /// Largest read allowed now, applying the armed header budget and the stream total.
+    fn read_limit(&self, requested: usize) -> Result<usize, Overrun> {
+        let (next, result) = self.state.get().read_limit(requested);
+        self.state.set(next);
+        result
+    }
+
+    /// Accounts for physical bytes read or sparse holes reconstructed.
+    fn record(&self, read: u64) -> Result<(), Overrun> {
+        let (next, result) = self.state.get().record(read);
+        self.state.set(next);
+        result
+    }
+
+    /// Checks whether a sparse entry of logical `size` fits within remaining decompressed budget.
+    fn check_sparse(&self, size: u64) -> Result<(), IngestError> {
+        let (next, result) = self.state.get().check_sparse(size);
+        self.state.set(next);
+        result.map_err(|overrun| IngestError::Domain(overrun.into_domain_error()))
+    }
+}
+
+/// Reader that applies a [`StreamMeter`] to the decompressed stream.
+struct Metered<'a, R> {
+    inner: R,
+    meter: &'a StreamMeter,
+}
+
+impl<'a, R> Metered<'a, R> {
+    /// Wraps `inner` so every read is capped and charged against `meter`.
+    #[must_use]
+    const fn new(inner: R, meter: &'a StreamMeter) -> Self {
+        Self { inner, meter }
+    }
+}
+
+impl<R: Read> Read for Metered<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let cap = self
+            .meter
+            .read_limit(buf.len())
+            .map_err(|overrun| io::Error::other(overrun.message()))?;
+        let read = self.inner.read(&mut buf[..cap])?;
+        self.meter
+            .record(read as u64)
+            .map_err(|overrun| io::Error::other(overrun.message()))?;
+        Ok(read)
+    }
+}
+
+/// Discards the unread body. Sparse holes count toward the stream budget even though tar generates
+/// them without reading the underlying stream. Sparse entries are never read before this call.
+fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(), IngestError> {
+    let sparse = entry.header().entry_type() == EntryType::GNUSparse;
+    let before = meter.total()?;
+    if sparse {
+        meter.check_sparse(entry.size())?;
+    }
+    let drained =
+        io::copy(entry, &mut io::sink()).map_err(|err: io::Error| meter.stream_error(&err))?;
+    if sparse {
+        // Physical data was already charged by Metered; charge only the synthesized holes.
+        let physical = meter.total()? - before;
+        meter
+            .record(drained - physical)
+            .map_err(|overrun| overrun.into_domain_error())?;
+    }
+    Ok(())
+}
 
 /// Collects files from a tarball reader into a [`Collection`].
 ///
@@ -57,7 +176,14 @@ pub(super) fn collect<R: Read>(
             }
             entry_type => {
                 // Skip non-regular entries (and directories/symlinks without `--path`) before path decoding.
-                let kind = TarEntryKind::from_entry_type(entry_type, subpath);
+                let kind = match (entry_type, subpath) {
+                    (EntryType::Regular | EntryType::Continuous, _) => {
+                        Some(TarEntryKind::Regular(subpath))
+                    }
+                    (EntryType::Directory, Some(subpath)) => Some(TarEntryKind::Directory(subpath)),
+                    (EntryType::Symlink, Some(subpath)) => Some(TarEntryKind::Symlink(subpath)),
+                    _ => None,
+                };
                 if let Some(kind) = kind {
                     match classify_tar_entry(
                         &entry.path_bytes(),
@@ -65,13 +191,13 @@ pub(super) fn collect<R: Read>(
                         exclude,
                         limits.max_path_depth,
                     )? {
-                        TarEntry::Unstorable => {
+                        TarEntry::Candidate(Candidate::Unstorable) => {
                             saw_subpath = true;
                             selector = selector.admit_unstorable();
                         }
-                        TarEntry::Valid(path) => {
+                        TarEntry::Candidate(Candidate::Valid(path)) => {
                             saw_subpath = true;
-                            let pending = selector.admit_file(path)?;
+                            let pending = selector.admit(path)?;
                             let bytes = if entry.size() > limits.max_file_size {
                                 None
                             } else {
@@ -79,9 +205,11 @@ pub(super) fn collect<R: Read>(
                                     .map_err(|err| meter.stream_error(&err))?;
                                 Some(content_scratch.as_slice())
                             };
-                            selector = pending.settle(bytes)?;
+                            selector = pending.observe(bytes)?;
                         }
-                        TarEntry::SubpathPresent => saw_subpath = true,
+                        TarEntry::SubpathPresent => {
+                            saw_subpath = true;
+                        }
                         TarEntry::Outside => {}
                     }
                 }
@@ -94,7 +222,9 @@ pub(super) fn collect<R: Read>(
     io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(|err| meter.stream_error(&err))?;
 
     if subpath.is_some() && !saw_subpath {
-        return Err(DomainError::invalid_source("subpath not found in repository").into());
+        return Err(IngestError::invalid_source(
+            "subpath not found in repository",
+        ));
     }
 
     let revision = parsed_revision.or_else(|| default_reference.map(str::to_string));
@@ -104,6 +234,7 @@ pub(super) fn collect<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::error::DomainError;
 
     use crate::core::policy::{
         MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE,
@@ -170,12 +301,12 @@ mod tests {
         );
         assert_eq!(result.label, "https://github.com/but212/codefeed");
 
-        let paths: Vec<&str> = result.files.iter().map(|f| f.path).collect();
+        let paths: Vec<&str> = result.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["Cargo.toml", "src/main.rs"]);
 
         // Cargo.lock is ignored (neither candidate nor skipped)
         // image.png is binary (contains NUL byte -> skipped = 1)
-        assert_eq!(result.skipped, 1);
+        assert_eq!(result.skipped(), 1);
 
         let named_pax = gzip_tarball(&[(
             "repo-root/pax_global_header",
@@ -185,8 +316,8 @@ mod tests {
         let named_result =
             collect_default(named_pax.as_slice(), "https://github.com/owner/repo", None)
                 .expect("collection should succeed");
-        assert_eq!(named_result.files.len(), 1);
-        let first = named_result.files.iter().next().unwrap();
+        assert_eq!(named_result.len(), 1);
+        let first = named_result.iter().next().unwrap();
         assert_eq!(first.path, "pax_global_header");
         assert_eq!(first.content, "hello content");
         assert_eq!(named_result.revision, None);
@@ -201,9 +332,10 @@ mod tests {
             None,
         )
         .expect("collection should succeed");
-        assert_eq!(hidden_result.files.len(), 0);
+        assert_eq!(hidden_result.len(), 0);
         assert_eq!(
-            hidden_result.skipped, 0,
+            hidden_result.skipped(),
+            0,
             "hidden entries must never be accounted as candidates or skipped"
         );
 
@@ -221,7 +353,7 @@ mod tests {
             trailing_result.revision.as_deref(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
         );
-        assert_eq!(trailing_result.files.len(), 1);
+        assert_eq!(trailing_result.len(), 1);
     }
 
     #[test]
@@ -246,11 +378,11 @@ mod tests {
         )
         .expect("collection should succeed");
 
-        let files: Vec<_> = result.files.iter().collect();
+        let files: Vec<_> = result.iter().collect();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "exact.txt");
         assert_eq!(files[0].content.len(), MAX_FILE_SIZE_USIZE);
-        assert_eq!(result.skipped, 1);
+        assert_eq!(result.skipped(), 1);
 
         let pax_over = gzip_archive(|tar| {
             let mut pax_header = tar::Header::new_gnu();
@@ -278,8 +410,8 @@ mod tests {
         )
         .expect("collection should succeed");
 
-        assert_eq!(pax_result.files.len(), 0);
-        assert_eq!(pax_result.skipped, 1);
+        assert_eq!(pax_result.len(), 0);
+        assert_eq!(pax_result.skipped(), 1);
     }
 
     fn append_regular<W: io::Write>(
@@ -312,14 +444,14 @@ mod tests {
         };
         let distinct = raw_paths(&[b"repo/src/\xff/a", b"repo/src/\xff/b"]);
         let result = collect_default(distinct.as_slice(), "test", None).unwrap();
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 2);
+        assert_eq!(result.len(), 0);
+        assert_eq!(result.skipped(), 2);
 
         // Unstorable paths are counted as skipped without participating in duplicate path checks.
         let duplicate = raw_paths(&[b"r1/src/\xff/file", b"r2//src/./\xff/file"]);
         let result = collect_default(duplicate.as_slice(), "test", None).unwrap();
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 2);
+        assert_eq!(result.len(), 0);
+        assert_eq!(result.skipped(), 2);
     }
 
     #[test]
@@ -341,8 +473,8 @@ mod tests {
         let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
             .expect("collection should succeed");
 
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 0);
+        assert_eq!(result.len(), 0);
+        assert_eq!(result.skipped(), 0);
     }
 
     #[test]
@@ -367,8 +499,8 @@ mod tests {
             let result = collect_default(gzip, "test", None);
             if hole < MAX_ARCHIVE_BYTES {
                 let collection = result.unwrap();
-                assert_eq!(collection.skipped, 0);
-                let files: Vec<_> = collection.files.iter().collect();
+                assert_eq!(collection.skipped(), 0);
+                let files: Vec<_> = collection.iter().collect();
                 assert_eq!(files.len(), 1);
                 assert_eq!((files[0].path, files[0].content), ("keep.txt", "ok"));
             } else {
@@ -448,13 +580,9 @@ mod tests {
             let bytes = gzip_members(&[&raw[..split], &raw[split..]]);
             let collection = collect_default(bytes.as_slice(), "label", None)
                 .unwrap_or_else(|error| panic!("split {split}: {error}"));
-            let files: Vec<_> = collection
-                .files
-                .iter()
-                .map(|f| (f.path, f.content))
-                .collect();
+            let files: Vec<_> = collection.iter().map(|f| (f.path, f.content)).collect();
             assert_eq!(files, expected, "split {split}");
-            assert_eq!(collection.skipped, 0);
+            assert_eq!(collection.skipped(), 0);
         }
     }
 
@@ -481,8 +609,10 @@ mod tests {
         );
         let result = collect_default(first.chain(later), "label", None);
         assert!(
-            matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
-                if message.contains("MAX_ARCHIVE_BYTES")),
+            matches!(
+                &result,
+                Err(IngestError::Domain(DomainError::InvalidMetadata(message))) if message.contains("MAX_ARCHIVE_BYTES")
+            ),
             "{result:?}"
         );
     }
@@ -498,7 +628,7 @@ mod tests {
         let intact = encoder.finish().unwrap();
         let full =
             collect_default(intact.as_slice(), "label", None).expect("intact stream collects");
-        assert_eq!(full.files.iter().next().unwrap().content, "hello");
+        assert_eq!(full.iter().next().unwrap().content, "hello");
 
         let payload = intact.windows(5).position(|w| w == b"hello").unwrap();
         let mut bad_payload = intact.clone();
@@ -568,9 +698,9 @@ mod tests {
         let result = collect_default(mock_data.as_slice(), "https://github.com/owner/repo", None)
             .expect("collection should succeed");
 
-        let paths: Vec<&str> = result.files.iter().map(|f| f.path).collect();
+        let paths: Vec<&str> = result.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["src/main.rs"]);
-        assert_eq!(result.skipped, 1);
+        assert_eq!(result.skipped(), 1);
 
         let deep_path = format!(
             "repo-root/{}/file.txt",
@@ -685,8 +815,8 @@ mod tests {
         let at_limit = single_entry_stream(0);
         let result = collect_default(at_limit, "label", None)
             .expect("a stream of exactly the limit is accepted");
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 1);
+        assert_eq!(result.len(), 0);
+        assert_eq!(result.skipped(), 1);
 
         let beyond_limit = single_entry_stream(1);
         let err = collect_default(beyond_limit, "label", None).unwrap_err();
@@ -709,12 +839,14 @@ mod tests {
             if accepted {
                 let collection =
                     result.expect("trailing bytes within the stream budget are accepted");
-                assert_eq!(collection.files.len(), 0);
-                assert_eq!(collection.skipped, 0);
+                assert_eq!(collection.len(), 0);
+                assert_eq!(collection.skipped(), 0);
             } else {
                 assert!(
-                    matches!(&result, Err(IngestError::Domain(DomainError::InvalidMetadata(message)))
-                        if message.contains("MAX_ARCHIVE_BYTES")),
+                    matches!(
+                        &result,
+                        Err(IngestError::Domain(DomainError::InvalidMetadata(message))) if message.contains("MAX_ARCHIVE_BYTES")
+                    ),
                     "length {length}: {result:?}"
                 );
             }
@@ -750,14 +882,14 @@ mod tests {
         let subpath = Subpath::new("crates/core").unwrap();
         let ex = ExcludePatterns::new(["*.log"]).unwrap();
         let ok = collect_subpath(gz.as_slice(), &subpath, &ex).expect("subpath exists");
-        let paths: Vec<_> = ok.files.iter().map(|f| f.path).collect();
+        let paths: Vec<_> = ok.iter().map(|f| f.path).collect();
         assert_eq!(paths, ["src/lib.rs"]);
 
         // Directory exists (has entries) but all are excluded -> empty digest succeeds.
         let ex_all = ExcludePatterns::new(["*"]).unwrap();
         let empty = collect_subpath(gz.as_slice(), &subpath, &ex_all)
             .expect("filtered-empty subpath succeeds");
-        assert_eq!(empty.files.len(), 0);
+        assert_eq!(empty.len(), 0);
 
         // Missing subpath -> fails.
         let missing = Subpath::new("crates/missing").unwrap();
@@ -788,5 +920,36 @@ mod tests {
                 && err.to_string().contains("not a directory"),
             "unexpected error: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+
+    use crate::core::error::DomainError;
+    use crate::core::policy::MAX_ARCHIVE_HEADER_BYTES;
+
+    #[test]
+    fn stream_meter_maps_wrapped_overrun_to_invalid_metadata() {
+        let meter = StreamMeter::new();
+        let cap = meter.read_limit(usize::MAX).unwrap();
+        assert_eq!(meter.record(cap as u64), Err(Overrun::Decompressed));
+        assert!(matches!(
+            meter.stream_error(&io::Error::other("wrapped")),
+            IngestError::Domain(DomainError::InvalidMetadata(_))
+        ));
+    }
+
+    #[test]
+    fn header_budget_disarms_on_panic() {
+        let meter = StreamMeter::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            meter.with_header_budget(|| panic!("boom"));
+        }));
+        // The Drop guard must disarm on unwind too, so later reads are unmetered by the header.
+        let over_header = usize::try_from(MAX_ARCHIVE_HEADER_BYTES).unwrap() + 1;
+        assert_eq!(meter.total().unwrap(), 0);
+        assert_eq!(meter.read_limit(over_header), Ok(over_header));
     }
 }

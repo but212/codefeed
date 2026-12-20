@@ -3,11 +3,11 @@
 use std::str;
 
 use memchr::memchr;
-use tar::EntryType;
 
 use crate::core::error::DomainError;
-use crate::core::path::{Candidate, NormalizedPath, Subpath, classify_segments};
+use crate::core::path::{Candidate, classify_segments};
 use crate::core::policy::{ExcludePatterns, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES};
+use crate::core::source::Subpath;
 
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
@@ -25,7 +25,7 @@ pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// Tar entry kind and `--path` scope relevant to path classification and subpath probing.
+/// Archive entry kind and `--path` scope relevant to path classification and subpath probing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TarEntryKind<'a> {
     Regular(Option<&'a Subpath>),
@@ -33,33 +33,15 @@ pub(crate) enum TarEntryKind<'a> {
     Symlink(&'a Subpath),
 }
 
-impl<'a> TarEntryKind<'a> {
-    /// Maps a raw tar entry type to a classification kind under optional `--path` scoping.
-    ///
-    /// Regular and continuous entries are always classified; directories and symlinks are only
-    /// relevant when probing a subpath.
-    #[must_use]
-    pub(crate) const fn from_entry_type(
-        entry_type: EntryType,
-        subpath: Option<&'a Subpath>,
-    ) -> Option<Self> {
-        match (entry_type, subpath) {
-            (EntryType::Regular | EntryType::Continuous, _) => Some(Self::Regular(subpath)),
-            (EntryType::Directory, Some(subpath)) => Some(Self::Directory(subpath)),
-            (EntryType::Symlink, Some(subpath)) => Some(Self::Symlink(subpath)),
-            _ => None,
-        }
-    }
-}
-
 /// Outcome of normalizing and classifying one tar entry path.
+///
+/// Only the 4 valid outcomes are representable: a [`Candidate`](Self::Candidate) always proves the
+/// `--path` scope exists when scoping is active.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TarEntry {
-    /// Entry is a valid storable candidate file (inside `subpath` when present).
-    Valid(NormalizedPath),
-    /// Entry is a candidate file whose path cannot be stored (non-UTF-8 or over `MAX_PATH_BYTES`).
-    Unstorable,
-    /// Entry is an ignored/excluded file or directory beneath/at `subpath`, proving it exists.
+    /// Entry is a candidate file (`Valid` or `Unstorable`) inside `subpath` when present.
+    Candidate(Candidate),
+    /// Entry is an ignored/excluded file or directory at/beneath `subpath`, proving it exists.
     SubpathPresent,
     /// Entry is ignored, outside `subpath`, or the archive/subpath root itself.
     Outside,
@@ -183,8 +165,7 @@ pub(crate) fn classify_tar_entry(
     };
     Ok(
         match classify_segments(segments.iter().copied(), exclude, max_path_depth)? {
-            Some(Candidate::Valid(path)) => TarEntry::Valid(path),
-            Some(Candidate::Unstorable) => TarEntry::Unstorable,
+            Some(candidate) => TarEntry::Candidate(candidate),
             None => on_ignored,
         },
     )
@@ -226,8 +207,9 @@ const HEADER_BUDGET_U32: u32 = {
     MAX_ARCHIVE_HEADER_BYTES as u32
 };
 
+/// Active metering state (`total <= MAX_ARCHIVE_BYTES`) or a latched overrun (I-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeterStateInner {
+pub(crate) enum MeterState {
     /// Active stream metering within configured budgets.
     Active {
         /// Bytes left for the armed call, or `None` while disarmed (unmetered).
@@ -239,71 +221,67 @@ enum MeterStateInner {
     Overrun(Overrun),
 }
 
-/// Active metering state (`total <= MAX_ARCHIVE_BYTES`) or a latched overrun (I-05).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MeterState(MeterStateInner);
-
 const _: () = assert!(size_of::<MeterState>() == 16);
 
 impl MeterState {
     /// Creates an initial disarmed metering state with zero charged bytes.
     #[must_use]
     pub(crate) const fn new() -> Self {
-        Self(MeterStateInner::Active {
+        Self::Active {
             header_remaining: None,
             total: 0,
-        })
+        }
     }
 
     /// Arms `MAX_ARCHIVE_HEADER_BYTES` while active; latched overruns remain unchanged.
     #[must_use]
     pub(crate) const fn arm_header(self) -> Self {
-        match self.0 {
-            MeterStateInner::Active { total, .. } => Self(MeterStateInner::Active {
+        match self {
+            Self::Active { total, .. } => Self::Active {
                 header_remaining: Some(HEADER_BUDGET_U32),
                 total,
-            }),
-            MeterStateInner::Overrun(_) => self,
+            },
+            Self::Overrun(_) => self,
         }
     }
 
     /// Disarms the header budget while active; latched overruns remain unchanged.
     #[must_use]
     pub(crate) const fn disarm_header(self) -> Self {
-        match self.0 {
-            MeterStateInner::Active { total, .. } => Self(MeterStateInner::Active {
+        match self {
+            Self::Active { total, .. } => Self::Active {
                 header_remaining: None,
                 total,
-            }),
-            MeterStateInner::Overrun(_) => self,
+            },
+            Self::Overrun(_) => self,
         }
     }
 
     /// Returns the latched [`Overrun`], if any.
     #[must_use]
     pub(crate) const fn overrun(self) -> Option<Overrun> {
-        match self.0 {
-            MeterStateInner::Overrun(overrun) => Some(overrun),
-            MeterStateInner::Active { .. } => None,
+        match self {
+            Self::Overrun(overrun) => Some(overrun),
+            Self::Active { .. } => None,
         }
     }
 
     /// Returns active `(header_remaining, total)` or the latched [`Overrun`].
     const fn active(self) -> Result<(Option<u32>, u64), Overrun> {
-        match self.0 {
-            MeterStateInner::Active {
+        match self {
+            Self::Active {
                 header_remaining,
                 total,
             } => Ok((header_remaining, total)),
-            MeterStateInner::Overrun(overrun) => Err(overrun),
+            Self::Overrun(overrun) => Err(overrun),
         }
     }
 
     /// Decompressed bytes and reconstructed sparse holes charged so far.
     pub(crate) const fn total(self) -> Result<u64, Overrun> {
-        match self.0 {
-            MeterStateInner::Active { total, .. } => Ok(total),
-            MeterStateInner::Overrun(overrun) => Err(overrun),
+        match self {
+            Self::Active { total, .. } => Ok(total),
+            Self::Overrun(overrun) => Err(overrun),
         }
     }
 
@@ -317,10 +295,7 @@ impl MeterState {
         let total_cap = (MAX_ARCHIVE_BYTES - total) + 1;
         let cap = match header_remaining {
             Some(0) if requested > 0 => {
-                return (
-                    Self(MeterStateInner::Overrun(Overrun::Header)),
-                    Err(Overrun::Header),
-                );
+                return (Self::Overrun(Overrun::Header), Err(Overrun::Header));
             }
             Some(remaining) => u64::from(remaining).min(total_cap),
             None => total_cap,
@@ -341,7 +316,7 @@ impl MeterState {
         };
         if read > MAX_ARCHIVE_BYTES - total {
             return (
-                Self(MeterStateInner::Overrun(Overrun::Decompressed)),
+                Self::Overrun(Overrun::Decompressed),
                 Err(Overrun::Decompressed),
             );
         }
@@ -361,10 +336,10 @@ impl MeterState {
             None => None,
         };
         (
-            Self(MeterStateInner::Active {
+            Self::Active {
                 header_remaining: next_header,
                 total: total + read,
-            }),
+            },
             Ok(()),
         )
     }
@@ -377,7 +352,7 @@ impl MeterState {
         };
         if size > MAX_ARCHIVE_BYTES - total {
             return (
-                Self(MeterStateInner::Overrun(Overrun::Decompressed)),
+                Self::Overrun(Overrun::Decompressed),
                 Err(Overrun::Decompressed),
             );
         }
@@ -442,7 +417,7 @@ mod tests {
 
     #[test]
     fn normalizes_archive_entry_path_correctly() {
-        let valid = |p: &str| TarEntry::Valid(normalized_path(p));
+        let valid = |p: &str| TarEntry::Candidate(Candidate::Valid(normalized_path(p)));
         let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
         let exclude_cases: [(&[u8], TarEntry); 4] = [
             (b"repo-root/build/x.txt", TarEntry::Outside),
@@ -482,7 +457,10 @@ mod tests {
             // Classification itself is pinned by `path::classification_corpus_is_stable`; one
             // ignored and one unstorable row show that the archive delegates to it.
             (b"repo-root/Cargo.lock", TarEntry::Outside),
-            (b"repo-root/\xff\xfe", TarEntry::Unstorable),
+            (
+                b"repo-root/\xff\xfe",
+                TarEntry::Candidate(Candidate::Unstorable),
+            ),
             // Free-group `..` cancellation within archive root
             (b"repo-root/src/../main.rs", valid("main.rs")),
             (b"repo-root/.hidden/../etc/passwd", valid("etc/passwd")),
@@ -552,7 +530,7 @@ mod tests {
                 TarEntryKind::Regular(Some(&subpath))
             )
             .unwrap(),
-            TarEntry::Valid(normalized_path("src/lib.rs"))
+            TarEntry::Candidate(Candidate::Valid(normalized_path("src/lib.rs")))
         );
         assert_eq!(
             classify(
@@ -640,49 +618,5 @@ mod tests {
         assert_eq!(budget.check_sparse(0).1, Ok(()));
         assert_eq!(budget.check_sparse(1).1, Err(Overrun::Decompressed));
         assert_eq!(budget.record(1).1, Err(Overrun::Decompressed));
-    }
-
-    #[test]
-    fn maps_tar_entry_types_to_kinds() {
-        let sub = Subpath::new("crates/core").unwrap();
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Regular, None),
-            Some(TarEntryKind::Regular(None))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Continuous, None),
-            Some(TarEntryKind::Regular(None))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Regular, Some(&sub)),
-            Some(TarEntryKind::Regular(Some(_)))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Directory, Some(&sub)),
-            Some(TarEntryKind::Directory(_))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Symlink, Some(&sub)),
-            Some(TarEntryKind::Symlink(_))
-        ));
-        for entry_type in [
-            EntryType::Directory,
-            EntryType::Symlink,
-            EntryType::Link,
-            EntryType::Char,
-            EntryType::Block,
-            EntryType::Fifo,
-            EntryType::XHeader,
-            EntryType::XGlobalHeader,
-            EntryType::GNUSparse,
-            EntryType::GNULongName,
-            EntryType::GNULongLink,
-        ] {
-            assert_eq!(
-                TarEntryKind::from_entry_type(entry_type, None),
-                None,
-                "{entry_type:?}"
-            );
-        }
     }
 }

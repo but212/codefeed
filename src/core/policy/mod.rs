@@ -5,7 +5,22 @@ use memchr::memrchr;
 mod exclude;
 
 pub use exclude::ExcludePatterns;
-pub(crate) use exclude::{IgnoreRules, compile_gitignore, is_ignored_by_layers};
+pub(crate) use exclude::{compile_gitignore, is_ignored_by_layers};
+
+/// Conventional lockfiles excluded by default unless re-included via `--exclude '!<name>'`.
+pub(super) const NOISE: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "go.sum",
+    "poetry.lock",
+    "Pipfile.lock",
+    "composer.lock",
+    "Gemfile.lock",
+];
 
 /// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
 ///

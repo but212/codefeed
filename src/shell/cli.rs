@@ -2,11 +2,12 @@
 
 use std::ffi::OsString;
 use std::fmt::Display;
+use std::io::Write as _;
 
 use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
 use crate::core::config::OutputTarget;
-use crate::shell::ingest;
-use crate::shell::io::{write_stderr_line, write_stdout_line};
+use crate::shell::io::write_stderr_line;
+use crate::shell::pipeline::ingest;
 
 /// Executes the command-line interface entry point.
 ///
@@ -24,11 +25,11 @@ where
 
     let config = match action {
         CliAction::Help => {
-            write_stdout_line(HELP);
+            let _ = writeln!(std::io::stdout().lock(), "{HELP}");
             return 0;
         }
         CliAction::Version => {
-            write_stdout_line(VERSION);
+            let _ = writeln!(std::io::stdout().lock(), "{VERSION}");
             return 0;
         }
         CliAction::Run(config) => config,
@@ -40,7 +41,9 @@ where
     };
     let message = completion_message(&report);
     match &report.output {
-        OutputTarget::File(_) => write_stdout_line(&message),
+        OutputTarget::File(_) => {
+            let _ = writeln!(std::io::stdout().lock(), "{message}");
+        }
         OutputTarget::Stdout => write_stderr_line(&message),
     }
     0

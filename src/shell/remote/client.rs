@@ -11,11 +11,10 @@ use ureq::http::HeaderValue;
 use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
-use crate::core::error::{DomainError, ErrorDetail};
 use crate::core::policy::REMOTE_ERROR_BODY_BYTES;
 use crate::core::remote::{
-    RateLimitHeaders, RequestOutcome, RequestPolicy, api_error, is_api_url, is_html_content_type,
-    next_retry_delay, resolve_token_with, retry_warning, token_env_vars,
+    RateLimitHeaders, RequestAuth, RequestOutcome, api_error, is_api_url, is_html_content_type,
+    next_retry_delay, resolve_token_with, retry_warning,
 };
 use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
@@ -47,22 +46,20 @@ fn build_agent() -> Agent {
 }
 
 /// Downloads up to `max_bytes` from `url` using the same retry and origin policy as [`stream_url`].
+/// Returns `Ok(None)` when the response body exceeds `max_bytes`.
 pub(super) fn fetch_bytes(
     provider: RemoteProvider,
     url: &str,
     max_bytes: u64,
-) -> Result<Vec<u8>, IngestError> {
+) -> Result<Option<Vec<u8>>, IngestError> {
     let reader = stream_url(provider, url)?;
     let mut buf = Vec::new();
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-    read_capped(reader, max_bytes, &mut buf)
-        .map_err(|err| IngestError::Http(ErrorDetail::new(err.to_string())))?;
+    read_capped(reader, max_bytes, &mut buf).map_err(|err| IngestError::http(err.to_string()))?;
     if buf.len() > cap {
-        return Err(
-            DomainError::invalid_metadata("remote repository metadata exceeds size limit").into(),
-        );
+        return Ok(None);
     }
-    Ok(buf)
+    Ok(Some(buf))
 }
 
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
@@ -72,16 +69,20 @@ pub(super) fn stream_url(
 ) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
     let mut attempt_count = 0_u32;
-    let token = if is_api_url(provider, url) {
-        resolve_token_with(token_env_vars(provider), |k| env::var(k).ok())
+    let api_origin = is_api_url(provider, url);
+    let token = if api_origin {
+        resolve_token_with(provider.token_env_vars(), |k| {
+            env::var(k).ok().map(Zeroizing::new)
+        })
     } else {
         None
     };
-    let policy = RequestPolicy::new(provider, url, token);
+    let auth = RequestAuth::new(api_origin, token.as_deref().map(String::as_str));
+    let headers = auth.headers(provider);
     loop {
         let mut req = agent.get(url);
-        for (name, value) in policy.headers() {
-            req = req.header(name, value);
+        for (name, value) in &headers {
+            req = req.header(*name, *value);
         }
         let attempt = match req.call() {
             Ok(resp) if resp.status().is_success() => {
@@ -90,10 +91,10 @@ pub(super) fn stream_url(
                     .get("content-type")
                     .and_then(|v| v.to_str().ok());
                 if is_html_content_type(content_type) {
-                    return Err(IngestError::Http(ErrorDetail::new(format!(
+                    return Err(IngestError::http(format!(
                         "{} returned an HTML page instead of expected content (authentication may be required)",
                         provider.label()
-                    ))));
+                    )));
                 }
                 return Ok(resp.into_body().into_reader());
             }
@@ -153,10 +154,10 @@ pub(super) fn stream_url(
                         status.as_u16(),
                         &body_bytes,
                         rate_limit.retry_after(),
-                        policy.auth(),
+                        auth.is_authenticated(),
                     )))
                 }
-                Err(err) => IngestError::Http(ErrorDetail::new(err.to_string())),
+                Err(err) => IngestError::http(err.to_string()),
             });
         }
     }
@@ -298,7 +299,7 @@ mod tests {
         // (case, response, status, exact message): a 4xx is terminal, with or without remaining quota.
         let token_hint = format!(
             "(set {} to authenticate or increase rate limits)",
-            token_env_vars(RemoteProvider::Github).join(" or ")
+            RemoteProvider::Github.token_env_vars().join(" or ")
         );
         let cases = [
             (

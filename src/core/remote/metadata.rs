@@ -7,10 +7,6 @@ fn trim_json_whitespace_start(input: &str) -> &str {
     input.trim_start_matches([' ', '\t', '\r', '\n'])
 }
 
-fn trim_json_whitespace(input: &str) -> &str {
-    input.trim_matches([' ', '\t', '\r', '\n'])
-}
-
 /// Extracts and validates the top-level `"default_branch"` string from a repository JSON response.
 ///
 /// # Errors
@@ -53,7 +49,7 @@ pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> 
         if let Some(next) = rest.strip_prefix(',') {
             rest = trim_json_whitespace_start(next);
         } else if let Some(after_obj) = rest.strip_prefix('}') {
-            if !trim_json_whitespace(after_obj).is_empty() {
+            if !trim_json_whitespace_start(after_obj).is_empty() {
                 return Err(invalid());
             }
             return found.ok_or_else(|| {

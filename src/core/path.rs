@@ -1,9 +1,6 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
-use std::ffi::OsStr;
-use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::Deref;
-use std::path::{self, Path};
 use std::str;
 
 use memchr::memchr;
@@ -35,80 +32,6 @@ pub(crate) enum Candidate {
     /// Path that is not hidden/ignored but cannot be stored, because it is non-UTF-8 or longer
     /// than `MAX_PATH_BYTES`. Counted as skipped without occupying storable candidate slots.
     Unstorable,
-}
-
-/// Validated relative directory subpath for structural root scoping (`I-07`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Subpath(String);
-
-impl Subpath {
-    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
-    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
-    /// segments.
-    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
-        let raw = value.into();
-        if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
-        {
-            return Err(DomainError::invalid_source(
-                "--path must be a relative slash-separated path without control characters",
-            ));
-        }
-        let mut segments = Vec::new();
-        for seg in raw.split('/') {
-            if seg == ".." {
-                return Err(DomainError::invalid_source("invalid --path subpath"));
-            }
-            if !seg.is_empty() && seg != "." {
-                segments.push(seg);
-            }
-        }
-        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
-            return Err(DomainError::invalid_source("invalid --path subpath"));
-        }
-        let normalized_len =
-            segments.iter().map(|seg| seg.len()).sum::<usize>() + segments.len() - 1;
-        if normalized_len == raw.len() {
-            Ok(Self(raw))
-        } else {
-            Ok(Self(segments.join("/")))
-        }
-    }
-
-    /// Validates that every subpath segment is a single normal path component on Windows
-    /// (rejecting drive prefixes such as `C:`).
-    #[cfg(windows)]
-    pub(crate) fn validate_local(&self) -> Result<(), DomainError> {
-        for segment in self.split('/') {
-            let mut components = std::path::Path::new(segment).components();
-            if !matches!(
-                (components.next(), components.next()),
-                (Some(std::path::Component::Normal(_)), None)
-            ) {
-                return Err(DomainError::invalid_source(format!(
-                    "invalid --path subpath: {self}"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Deref for Subpath {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Display for Subpath {
-    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        f.write_str(&self.0)
-    }
 }
 
 /// A directory whose ancestors passed structural and exclusion checks.
@@ -240,42 +163,11 @@ pub(crate) fn classify_segments<'a>(
     Ok(None)
 }
 
-/// Returns the parent directory of `path`, or `.` when `path` is a bare filename.
-#[must_use]
-pub(crate) fn output_parent_dir(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-/// Splits an output file path into `(parent_dir, file_name)`, rejecting directory-suffixed paths
-/// (`out/`, `out/.`) or paths without a filename component.
-pub(crate) fn split_output_path(path: &Path) -> Result<(&Path, &OsStr), DomainError> {
-    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let trimmed = bytes
-        .strip_suffix(b".")
-        .filter(|prefix| {
-            prefix
-                .last()
-                .is_some_and(|&b| path::is_separator(char::from(b)))
-        })
-        .unwrap_or(bytes);
-    let has_dir_syntax = trimmed
-        .last()
-        .is_some_and(|&b| path::is_separator(char::from(b)));
-
-    let file_name = (!has_dir_syntax)
-        .then(|| path.file_name())
-        .flatten()
-        .ok_or_else(|| DomainError::usage("output path has no filename"))?;
-    Ok((output_parent_dir(path), file_name))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::policy::MAX_PATH_DEPTH;
+    use crate::core::source::Subpath;
 
     /// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
     fn classify_path_segments(

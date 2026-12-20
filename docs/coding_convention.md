@@ -32,7 +32,8 @@ Referentially transparent and pure: no I/O, clock, environment, network, `crate:
 
 1. `Display::fmt(&self, f: &mut Formatter<'_>)`.
 2. Local `let mut` variables and owned value parameters (`mut self`, `mut val`).
-3. Internal dependency buffers unobservable through APIs (e.g. `ignore::gitignore::Gitignore` inside opaque `IgnoreRules` in `policy/exclude.rs`).
+3. Internal dependency buffers unobservable through APIs.
+4. `&mut` parameters on private functions confined to a single `src/core/` module.
 
 ### 3.2 `src/shell/` (Imperative Shell)
 
@@ -42,7 +43,7 @@ Encapsulates all I/O and process boundaries. Drives candidate traversal, worker 
 
 Parse untrusted input at the boundary into valid-by-construction types (enums/newtypes over sentinels, linear typestates, closed value transitions, immutable invariant wrappers).
 
-- **`#[must_use]`:** Required on phase types (`Selector`, `Collection`, `RenderedDigest`, `BoundedBuffer`, `SortedFiles`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
+- **`#[must_use]`:** Required on phase types (`Selector`, `Collection`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
 - **Limit Relations:** Enforce via `const _: () = { assert!(...); };`.
 
 ### 3.4 Cohesion and Coupling

@@ -2,15 +2,13 @@
 
 mod archive;
 mod client;
-mod meter;
 
 use std::borrow::Cow;
 
-use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits, REMOTE_METADATA_BODY_BYTES};
-use crate::core::remote::{ArchivePlan, archive_plan, parse_default_branch};
+use crate::core::remote::{FetchPlan, codeberg_archive_url, parse_default_branch};
 use crate::core::selector::Collection;
-use crate::core::source::RemoteSource;
+use crate::core::source::{RemoteSource, Subpath};
 use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
@@ -22,15 +20,23 @@ pub(super) fn collect(
     limits: Limits,
 ) -> Result<Collection, IngestError> {
     let provider = target.provider();
-    let reference = target.reference();
+    let reference = target.reference.as_deref();
     let (url, effective_ref): (String, Option<Cow<'_, str>>) =
-        match archive_plan(target, api_base, subpath) {
-            ArchivePlan::Direct { url } => (url, reference.map(Cow::Borrowed)),
-            ArchivePlan::FetchDefaultBranch(plan) => {
+        match FetchPlan::for_source(target, api_base, subpath) {
+            FetchPlan::Archive(url) => (url, reference.map(Cow::Borrowed)),
+            FetchPlan::ResolveDefaultBranch {
+                metadata_url,
+                owner,
+            } => {
                 let bytes =
-                    client::fetch_bytes(provider, &plan.metadata_url, REMOTE_METADATA_BODY_BYTES)?;
+                    client::fetch_bytes(provider, &metadata_url, REMOTE_METADATA_BODY_BYTES)?
+                        .ok_or_else(|| {
+                            IngestError::invalid_metadata(
+                                "remote repository metadata exceeds size limit",
+                            )
+                        })?;
                 let branch = (*parse_default_branch(&bytes)?).to_owned();
-                let url = plan.archive_url(&branch);
+                let url = codeberg_archive_url(api_base, owner, &target.repo, &branch);
                 (url, Some(Cow::Owned(branch)))
             }
         };
@@ -54,7 +60,7 @@ mod tests {
 
     #[test]
     fn collect_handles_remote_tarball_errors_and_stream_drops() {
-        use crate::core::source::{GitRef, RepoName, RepoOwner};
+        use crate::core::source::{GitRef, RemoteHost, UrlSegment};
 
         let gz_basic = gzip_tarball(&[("repo-root/file.txt", b"hello github", EntryType::Regular)]);
         let gz_pax = gzip_tarball(&[
@@ -80,10 +86,10 @@ mod tests {
             }
         });
 
-        let owner = RepoOwner::new("test-owner").unwrap();
-        let repo = RepoName::new("test-repo").unwrap();
-        let gh = |reference: Option<&str>| RemoteSource::Github {
-            owner: owner.clone(),
+        let owner = UrlSegment::repo_owner("test-owner").unwrap();
+        let repo = UrlSegment::repo_name("test-repo").unwrap();
+        let gh = |reference: Option<&str>| RemoteSource {
+            host: RemoteHost::Github(owner.clone()),
             repo: repo.clone(),
             reference: reference.map(|r| GitRef::new(r).unwrap()),
         };
@@ -91,11 +97,7 @@ mod tests {
             .expect("github collection succeeds");
         assert_eq!(basic.label, "https://github.com/test-owner/test-repo");
         assert_eq!(basic.revision.as_deref(), Some("main"));
-        let basic_files: Vec<_> = basic
-            .files
-            .iter()
-            .map(|file| (file.path, file.content))
-            .collect();
+        let basic_files: Vec<_> = basic.iter().map(|file| (file.path, file.content)).collect();
         assert_eq!(basic_files, [("file.txt", "hello github")]);
 
         let exclude = ExcludePatterns::new(["*.log"]).expect("valid exclude");
@@ -105,7 +107,7 @@ mod tests {
             with_pax.revision.as_deref(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
         );
-        let pax_files: Vec<_> = with_pax.files.iter().map(|file| file.path).collect();
+        let pax_files: Vec<_> = with_pax.iter().map(|file| file.path).collect();
         assert_eq!(pax_files, ["src/main.rs"]);
 
         let Err(api_err) = collect_remote(&server, &gh(None), &ExcludePatterns::default()) else {
@@ -130,7 +132,7 @@ mod tests {
 
     #[test]
     fn collect_handles_gitlab_tarball() {
-        use crate::core::source::{GitRef, GitlabNamespace, RepoName};
+        use crate::core::source::{GitRef, GitlabNamespace, RemoteHost, UrlSegment};
 
         let gz_pax_gl = gzip_tarball(&[
             (
@@ -145,9 +147,9 @@ mod tests {
         let gl_server =
             MockServer::spawn(1, move |_index, _req, _port| tarball_response(&gz_pax_gl));
         let gl_ns = GitlabNamespace::new("group/sub").unwrap();
-        let gl_repo = RepoName::new("my-proj").unwrap();
-        let gl_target = RemoteSource::Gitlab {
-            namespace: gl_ns,
+        let gl_repo = UrlSegment::repo_name("my-proj").unwrap();
+        let gl_target = RemoteSource {
+            host: RemoteHost::Gitlab(gl_ns),
             repo: gl_repo,
             reference: Some(GitRef::new("main").unwrap()),
         };
@@ -167,7 +169,7 @@ mod tests {
 
     #[test]
     fn collect_handles_codeberg_with_explicit_and_default_ref() {
-        use crate::core::source::{GitRef, RepoName, RepoOwner};
+        use crate::core::source::{GitRef, RemoteHost, UrlSegment};
 
         let gz_cb = gzip_tarball(&[(
             "repo-trunk/src/lib.rs",
@@ -182,13 +184,13 @@ mod tests {
             ),
             _ => tarball_response(&gz_cb),
         });
-        let owner = RepoOwner::new("forge").unwrap();
-        let repo = RepoName::new("app").unwrap();
+        let owner = UrlSegment::repo_owner("forge").unwrap();
+        let repo = UrlSegment::repo_name("app").unwrap();
 
         let explicit = collect_remote(
             &cb_server,
-            &RemoteSource::Codeberg {
-                owner: owner.clone(),
+            &RemoteSource {
+                host: RemoteHost::Codeberg(owner.clone()),
                 repo: repo.clone(),
                 reference: Some(GitRef::new("v1.0").unwrap()),
             },
@@ -200,8 +202,8 @@ mod tests {
 
         let default_ref = collect_remote(
             &cb_server,
-            &RemoteSource::Codeberg {
-                owner,
+            &RemoteSource {
+                host: RemoteHost::Codeberg(owner),
                 repo,
                 reference: None,
             },

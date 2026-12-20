@@ -1,14 +1,12 @@
 //! Pure HTTP retry, rate-limit state machine, and API error formatting.
 
 use std::fmt::{Display, Formatter, Result, Write as _};
-use std::num::IntErrorKind;
 use std::time::{Duration, UNIX_EPOCH};
 
 use httpdate::parse_http_date;
 
 use crate::core::error::sanitize_single_line;
 use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RETRY_INITIAL_DELAY_MS};
-use crate::core::remote::token_env_vars;
 use crate::core::source::RemoteProvider;
 
 /// Non-success remote API response. `Display` renders the message without the error-kind prefix.
@@ -44,16 +42,6 @@ impl Display for RemoteApiError {
 
 impl std::error::Error for RemoteApiError {}
 
-/// Whether the remote API request carried a token. A redirect target never receives it
-/// (`RedirectAuthHeaders::Never`), so an error from one is classified by the API request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Auth {
-    /// No token was sent.
-    Anonymous,
-    /// A token was sent to the provider's API origin.
-    Token,
-}
-
 /// Error for a non-success response. The message names `status`, so the code is the only source.
 /// The token hint appears only for an anonymous 403 or 429: a token that was sent is not the fix.
 #[must_use]
@@ -62,15 +50,15 @@ pub(crate) fn api_error(
     status: u16,
     body: &[u8],
     retry_after: Option<Duration>,
-    auth: Auth,
+    authenticated: bool,
 ) -> RemoteApiError {
     let detail = sanitize_single_line(String::from_utf8_lossy(body));
     let mut message = format!("HTTP {status}: {detail}");
     if let Some(d) = retry_after {
         let _ = write!(message, " (retry available in {}s)", d.as_secs());
     }
-    if auth == Auth::Anonymous && matches!(status, 429 | 403) {
-        let vars = token_env_vars(provider).join(" or ");
+    if !authenticated && matches!(status, 429 | 403) {
+        let vars = provider.token_env_vars().join(" or ");
         let _ = write!(
             message,
             " (set {vars} to authenticate or increase rate limits)"
@@ -142,11 +130,7 @@ fn parse_saturating_u64(value: &str) -> Option<u64> {
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    match trimmed.parse::<u64>() {
-        Ok(n) => Some(n),
-        Err(e) if *e.kind() == IntErrorKind::PosOverflow => Some(u64::MAX),
-        Err(_) => None,
-    }
+    Some(trimmed.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 /// Resolves a Unix epoch timestamp in seconds against `now_secs`; due or past timestamps wait 0.
@@ -262,7 +246,7 @@ mod tests {
             400,
             b"error\twith\nnewlines\r\nand\x1b[31mANSI\x07bell\x7fdel\x80c1",
             None,
-            Auth::Anonymous,
+            false,
         );
         assert_eq!(
             err.to_string(),
@@ -275,14 +259,7 @@ mod tests {
             (Duration::from_millis(1000), 1),
         ] {
             assert_eq!(
-                api_error(
-                    RemoteProvider::Github,
-                    404,
-                    b"x",
-                    Some(retry),
-                    Auth::Anonymous
-                )
-                .to_string(),
+                api_error(RemoteProvider::Github, 404, b"x", Some(retry), false).to_string(),
                 format!("HTTP 404: x (retry available in {expected_secs}s)"),
                 "retry {retry:?}"
             );
@@ -291,43 +268,46 @@ mod tests {
 
     #[test]
     fn api_error_message_is_exact_for_every_http_status_code_and_auth() {
-        let expected_message =
-            |provider: RemoteProvider, status: u16, auth: Auth, detail: &str, retry: &str| {
-                let token_hint = match provider {
-                    RemoteProvider::Github => {
-                        "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)"
-                    }
-                    RemoteProvider::Gitlab => {
-                        "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
-                    }
-                    RemoteProvider::Codeberg => {
-                        "(set CODEBERG_TOKEN to authenticate or increase rate limits)"
-                    }
-                };
-                if auth == Auth::Anonymous && matches!(status, 403 | 429) {
-                    format!("HTTP {status}: {detail}{retry} {token_hint}")
-                } else {
-                    format!("HTTP {status}: {detail}{retry}")
+        let expected_message = |provider: RemoteProvider,
+                                status: u16,
+                                authenticated: bool,
+                                detail: &str,
+                                retry: &str| {
+            let token_hint = match provider {
+                RemoteProvider::Github => {
+                    "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)"
+                }
+                RemoteProvider::Gitlab => {
+                    "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
+                }
+                RemoteProvider::Codeberg => {
+                    "(set CODEBERG_TOKEN to authenticate or increase rate limits)"
                 }
             };
+            if !authenticated && matches!(status, 403 | 429) {
+                format!("HTTP {status}: {detail}{retry} {token_hint}")
+            } else {
+                format!("HTTP {status}: {detail}{retry}")
+            }
+        };
         for provider in [
             RemoteProvider::Github,
             RemoteProvider::Gitlab,
             RemoteProvider::Codeberg,
         ] {
-            for auth in [Auth::Anonymous, Auth::Token] {
+            for authenticated in [false, true] {
                 for status in 100..=599_u16 {
-                    let err = api_error(provider, status, b"x", None, auth);
+                    let err = api_error(provider, status, b"x", None, authenticated);
                     assert_eq!(err.status(), status);
                     assert_eq!(
                         err.retry_after(),
                         None,
-                        "{provider:?} status {status} {auth:?}"
+                        "{provider:?} status {status} {authenticated}"
                     );
                     assert_eq!(
                         err.to_string(),
-                        expected_message(provider, status, auth, "x", ""),
-                        "{provider:?} status {status} {auth:?}"
+                        expected_message(provider, status, authenticated, "x", ""),
+                        "{provider:?} status {status} {authenticated}"
                     );
 
                     let err = api_error(
@@ -335,13 +315,19 @@ mod tests {
                         status,
                         b"x",
                         Some(Duration::from_millis(1900)),
-                        auth,
+                        authenticated,
                     );
                     assert_eq!(err.retry_after(), Some(Duration::from_millis(1900)));
                     assert_eq!(
                         err.to_string(),
-                        expected_message(provider, status, auth, "x", " (retry available in 1s)"),
-                        "{provider:?} status {status} {auth:?} with retry"
+                        expected_message(
+                            provider,
+                            status,
+                            authenticated,
+                            "x",
+                            " (retry available in 1s)"
+                        ),
+                        "{provider:?} status {status} {authenticated} with retry"
                     );
                 }
             }

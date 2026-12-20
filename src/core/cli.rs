@@ -1,11 +1,12 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
+use crate::core::config::{
+    DEFAULT_OUTPUT_FILE, DigestFormat, IngestReport, OutputTarget, RunConfig,
+};
 use crate::core::error::{DomainError, sanitize_single_line};
-use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::Source;
+use crate::core::source::{Source, Subpath};
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...";
 
@@ -111,7 +112,7 @@ impl Parsed {
         let output = match self.output {
             Some(val) if val == STDOUT_ARG => OutputTarget::Stdout,
             Some(val) => OutputTarget::File(val.into()),
-            None => OutputTarget::File(PathBuf::from("digest.txt")),
+            None => OutputTarget::File(PathBuf::from(DEFAULT_OUTPUT_FILE)),
         };
         Ok(CliAction::Run(Box::new(RunConfig {
             source,
@@ -752,7 +753,7 @@ mod tests {
         ]);
         assert!(matches!(
             config.source,
-            Source::Remote(crate::core::source::RemoteSource::Github {
+            Source::Remote(crate::core::source::RemoteSource {
                 reference: Some(ref r),
                 ..
             }) if &**r == "main"

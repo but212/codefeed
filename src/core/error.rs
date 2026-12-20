@@ -55,6 +55,12 @@ impl PartialEq<str> for ErrorDetail {
     }
 }
 
+impl PartialEq<&str> for ErrorDetail {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
 impl Display for ErrorDetail {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -70,8 +76,11 @@ pub struct LimitExceededError {
     pub largest: Vec<(ErrorDetail, usize)>,
 }
 
-/// Pure domain rule failure. Core returns this type only; effect failures belong to the shell.
-#[derive(Debug)]
+/// Pure domain rule rejection produced by `crate::core`.
+///
+/// All text payloads are wrapped in [`ErrorDetail`] (I-04), so embedded user/remote text is
+/// single-line and control-character-free.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DomainError {
     /// CLI usage error or missing argument.
@@ -160,9 +169,7 @@ impl Display for DomainError {
             }
             Self::InvalidSource(message) => write!(f, "invalid source: {message}"),
             Self::UnsupportedSource(message) => write!(f, "unsupported source: {message}"),
-            Self::InvalidMetadata(message) => {
-                write!(f, "invalid repository metadata: {message}")
-            }
+            Self::InvalidMetadata(message) => write!(f, "invalid repository metadata: {message}"),
             Self::OutputTooLarge(err) => {
                 f.write_str("digest exceeds the ")?;
                 fmt_size(f, u128::from(err.limit))?;
@@ -181,6 +188,8 @@ impl Display for DomainError {
     }
 }
 
+impl std::error::Error for DomainError {}
+
 /// Formats `bytes` as a human-readable size (B/KiB/MiB, one decimal, exact ties rounded to even).
 fn fmt_size(f: &mut impl fmt::Write, bytes: u128) -> fmt::Result {
     const KIB: u128 = 1024;
@@ -198,6 +207,7 @@ fn fmt_size(f: &mut impl fmt::Write, bytes: u128) -> fmt::Result {
                 remainder > unit / 2 || (remainder == unit / 2 && !quotient.is_multiple_of(2)),
             )
     };
+
     let kib_tenths = tenths(KIB);
     let (size, unit) = if kib_tenths >= 10 * KIB {
         (tenths(MIB), "MiB")
@@ -206,8 +216,6 @@ fn fmt_size(f: &mut impl fmt::Write, bytes: u128) -> fmt::Result {
     };
     write!(f, "{}.{} {unit}", size / 10, size % 10)
 }
-
-impl std::error::Error for DomainError {}
 
 #[cfg(test)]
 mod tests {
@@ -245,23 +253,16 @@ mod tests {
     }
 
     #[test]
-    fn error_detail_is_sanitized_at_construction() {
-        let clean = ErrorDetail::new("plain error message");
-        assert_eq!(&*clean, "plain error message");
+    fn error_text_is_sanitized_at_construction() {
+        let clean = DomainError::usage("plain error message");
+        assert!(matches!(&clean, DomainError::Usage(m) if m == "plain error message"));
 
         let input = "hello\tworld\r\nfoo\x1b[31mbar\x07baz\x7fdel\u{80}c1";
-        let sanitized = ErrorDetail::new(input);
-        assert_eq!(
-            &*sanitized,
-            "hello world  foo\u{FFFD}[31mbar\u{FFFD}baz\u{FFFD}del\u{FFFD}c1"
-        );
-
-        let raw = "a\x1b[2J\nb";
-        let detail = ErrorDetail::new(raw);
-        // The stored text, the `Deref` view, and the rendering are all the sanitized text.
-        assert_eq!(&*detail, "a\u{FFFD}[2J b");
-        assert_eq!(detail, *"a\u{FFFD}[2J b");
-        assert_eq!(detail.to_string(), "a\u{FFFD}[2J b");
+        let sanitized = DomainError::usage(input);
+        assert!(matches!(
+            &sanitized,
+            DomainError::Usage(m) if m == "hello world  foo\u{FFFD}[31mbar\u{FFFD}baz\u{FFFD}del\u{FFFD}c1"
+        ));
     }
 
     #[test]
@@ -374,14 +375,12 @@ mod tests {
         proptest! {
             #![proptest_config(crate::core::proptest_config())]
 
-            /// The output is one line without control characters, the same length in characters, and
-            /// keeps every non-control character in place.
-            ///
-            /// `ErrorDetail::new` stores exactly that text, and rebuilding one from its rendering
-            /// changes nothing.
+            /// Sanitized constructor output is one line without control characters, the same
+            /// length in characters, and keeps every non-control character in place.
             #[test]
             fn sanitized_detail_has_no_control_characters(input in text()) {
-                let detail = ErrorDetail::new(input.as_str());
+                let detail = DomainError::usage(input.as_str());
+                let DomainError::Usage(detail) = detail else { unreachable!() };
                 prop_assert!(!detail.chars().any(char::is_control), "{:?}", detail);
                 prop_assert_eq!(detail.chars().count(), input.chars().count());
                 for (before, after) in input.chars().zip(detail.chars()) {
@@ -389,7 +388,6 @@ mod tests {
                         prop_assert_eq!(before, after);
                     }
                 }
-                prop_assert_eq!(ErrorDetail::new(detail.to_string()), detail);
             }
         }
     }

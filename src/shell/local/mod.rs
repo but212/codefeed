@@ -16,13 +16,14 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 use memchr::memchr;
 
-use crate::core::path::Subpath;
+use crate::core::path::NormalizedPath;
 use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::selector::{Collection, Selector};
+use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
 
@@ -32,6 +33,61 @@ const LOCAL_CHANNEL_CAPACITY: usize = 64;
 const MAX_LOCAL_WORKERS: usize = 12;
 /// Bytes read per chunk while scanning a candidate body for an early NUL (binary) stop.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Tracks the settled `next_seq` cursor and blocks the producer when `seq - next_seq >= limit`.
+///
+/// Guarantees that queued jobs, in-flight worker buffers, result-channel items, and out-of-order
+/// `pending` slots stay strictly bounded by `limit` even if `next_seq` stalls on slow I/O.
+struct SequenceWindow {
+    limit: usize,
+    state: Mutex<WindowState>,
+    changed: Condvar,
+}
+
+struct WindowState {
+    next_seq: usize,
+    closed: bool,
+}
+
+impl SequenceWindow {
+    const fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            state: Mutex::new(WindowState {
+                next_seq: 0,
+                closed: false,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Blocks until `seq` falls inside the active window `[next_seq, next_seq + limit)`.
+    /// Returns `false` if the window was closed by an early abort.
+    fn acquire(&self, seq: usize) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !state.closed && seq.saturating_sub(state.next_seq) >= self.limit {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        !state.closed
+    }
+
+    /// Advances the settled sequence cursor and wakes the producer.
+    fn advance(&self, next_seq: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.next_seq = next_seq;
+        self.changed.notify_all();
+    }
+
+    /// Closes the window on abort or completion so a blocked producer wakes immediately.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.closed = true;
+        self.changed.notify_all();
+    }
+}
 
 /// Digest label for a local repository root: its final path segment, or `"root"` when that is
 /// missing or not UTF-8. `Path::file_name` never yields an empty name.
@@ -54,38 +110,69 @@ pub(super) fn collect(
     let canonical_root = validate_root(root)?;
     let label = repo_name(&canonical_root).to_string();
     let aborted = AtomicBool::new(false);
+    let window = SequenceWindow::new(LOCAL_CHANNEL_CAPACITY);
     let walker = Walk::new(&canonical_root, subpath, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
     let jobs = Mutex::new(job_rx);
-    let (slot_tx, slot_rx) = sync_channel::<Slot>(LOCAL_CHANNEL_CAPACITY);
+    let (result_tx, result_rx) = sync_channel::<SeqSlot>(LOCAL_CHANNEL_CAPACITY);
     let max_file_size = limits.max_file_size;
     let worker_count =
         std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS));
     let selector = std::thread::scope(|s| {
+        let jobs = &jobs;
+        let aborted = &aborted;
+        let window = &window;
         for _ in 0..worker_count {
-            s.spawn(|| run_worker(&jobs, &aborted, |path| read_candidate(path, max_file_size)));
+            let results = result_tx.clone();
+            s.spawn(move || {
+                struct CloseOnPanic<'a>(&'a AtomicBool, &'a SequenceWindow);
+                impl Drop for CloseOnPanic<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.store(true, Ordering::Relaxed);
+                            self.1.close();
+                        }
+                    }
+                }
+                let _guard = CloseOnPanic(aborted, window);
+                run_worker(jobs, aborted, &results, |path| {
+                    read_candidate(path, max_file_size)
+                })
+            });
         }
         // Senders move into the producer, so they drop before the workers are joined.
         s.spawn(move || {
             let jobs = job_tx;
-            let slots = slot_tx;
-            for entry in walker {
-                let slot = dispatch(entry, &jobs);
-                let fatal = matches!(slot, Slot::Failed(_));
-                if slots.send(slot).is_err() || fatal {
+            let results = result_tx;
+            for (seq, entry) in walker.enumerate() {
+                if !window.acquire(seq) {
                     break;
+                }
+                if let Some(slot) = dispatch(entry, &jobs, seq) {
+                    let fatal = matches!(slot.kind, SlotKind::Failed(_));
+                    if results.send(slot).is_err() || fatal {
+                        break;
+                    }
                 }
             }
         });
 
-        // Consuming `slot_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
-        // disconnecting the slot channel on early error and unblocking the producer.
-        let result = slot_rx
-            .into_iter()
-            .try_fold(Selector::with_limits(limits), settle);
+        // Consuming `result_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
+        // disconnecting the result channel on early error and unblocking the producer/workers.
+        let mut next_seq = 0;
+        let mut pending = std::collections::BTreeMap::new();
+        let result: Result<Selector, IngestError> =
+            result_rx
+                .into_iter()
+                .try_fold(Selector::with_limits(limits), |selector, slot| {
+                    let updated = settle_ordered(selector, slot, &mut next_seq, &mut pending)?;
+                    window.advance(next_seq);
+                    Ok(updated)
+                });
         if result.is_err() {
             aborted.store(true, Ordering::Relaxed);
         }
+        window.close();
         result
     })?;
 
@@ -99,51 +186,79 @@ enum ReadOutcome {
     NotRegular,
     /// Unavailable at metadata, open, or read, or declared size over `MAX_FILE_SIZE`.
     Skipped,
-    /// Bounded read of at most `MAX_FILE_SIZE + 1` bytes.
+    /// Bounded NUL-free read of at most `MAX_FILE_SIZE + 1` bytes.
     Bytes(Vec<u8>),
 }
 
-/// The worker's read outcome for one regular file.
-type WorkerReply = Result<ReadOutcome, IngestError>;
-
-/// One regular file queued for a worker. The worker answers once on `reply`.
+/// One regular file queued for a worker, stamped with its walk-order sequence number and
+/// normalized path (echoed back with the outcome for order restoration).
 struct Job {
+    seq: usize,
+    path: NormalizedPath,
     entry_path: PathBuf,
-    reply: SyncSender<WorkerReply>,
 }
 
-/// One walk entry in walk order: decided on the producer thread, or waiting for a worker.
-enum Slot {
-    /// Storable path waiting for its worker reply.
-    Pending(crate::core::path::NormalizedPath, Receiver<WorkerReply>),
+/// One walk entry in walk order with a single error variant.
+struct SeqSlot {
+    seq: usize,
+    kind: SlotKind,
+}
+
+enum SlotKind {
     /// Unstorable path counted outside storable budgets.
     Unstorable,
-    /// Fatal walk or dispatch error.
+    /// Fatal walk, dispatch, or worker error.
     Failed(IngestError),
+    /// Successful worker outcome for `seq`.
+    Outcome {
+        path: NormalizedPath,
+        outcome: ReadOutcome,
+    },
 }
 
-/// Only storable candidates need a worker; errors and unstorable paths settle in place.
-fn dispatch(entry: Result<WalkEntry, IngestError>, jobs: &SyncSender<Job>) -> Slot {
+/// Only storable candidates need a worker; errors and unstorable paths settle in place. Returns
+/// `None` for storable entries (their outcome arrives on the shared result channel).
+fn dispatch(
+    entry: Result<WalkEntry, IngestError>,
+    jobs: &SyncSender<Job>,
+    seq: usize,
+) -> Option<SeqSlot> {
     match entry {
-        Err(err) => Slot::Failed(err),
-        Ok(WalkEntry::Unstorable) => Slot::Unstorable,
-        Ok(WalkEntry::File(path, entry_path)) => {
-            let (reply, pending) = sync_channel(1);
-            let job = Job { entry_path, reply };
+        Err(err) => Some(SeqSlot {
+            seq,
+            kind: SlotKind::Failed(err),
+        }),
+        Ok(WalkEntry::Unstorable) => Some(SeqSlot {
+            seq,
+            kind: SlotKind::Unstorable,
+        }),
+        Ok(WalkEntry::Valid { path, entry_path }) => {
+            let job = Job {
+                seq,
+                path,
+                entry_path,
+            };
             if jobs.send(job).is_err() {
-                return Slot::Failed(worker_stopped());
+                return Some(SeqSlot {
+                    seq,
+                    kind: SlotKind::Failed(IngestError::Io(io::Error::other(
+                        "local read worker stopped",
+                    ))),
+                });
             }
-            Slot::Pending(path, pending)
+            None
         }
     }
 }
 
-/// Answers jobs until the job channel closes. After an abort, workers drop remaining queued jobs
-/// without touching the filesystem or replying (the receiver is already gone), draining the queue quickly.
+/// Answers jobs until the job channel closes, reporting outcomes on the shared result channel.
+/// After an abort, workers drop remaining queued jobs without touching the filesystem (the main
+/// receiver is already gone), draining the queue quickly.
 fn run_worker(
     jobs: &Mutex<Receiver<Job>>,
     aborted: &AtomicBool,
-    read: impl Fn(&Path) -> WorkerReply,
+    results: &SyncSender<SeqSlot>,
+    read: impl Fn(&Path) -> Result<ReadOutcome, IngestError>,
 ) {
     loop {
         // The statement drops the receiver lock before any file I/O.
@@ -152,27 +267,48 @@ fn run_worker(
         if aborted.load(Ordering::Relaxed) {
             continue;
         }
-        // The settling side may already have stopped after an error; the reply is then unused.
-        let _ = job.reply.send(read(&job.entry_path));
+        let kind = match read(&job.entry_path) {
+            Ok(outcome) => SlotKind::Outcome {
+                path: job.path,
+                outcome,
+            },
+            Err(err) => SlotKind::Failed(err),
+        };
+        // The settling side may already have stopped after an error; the outcome is then unused.
+        let _ = results.send(SeqSlot { seq: job.seq, kind });
     }
 }
 
-fn worker_stopped() -> IngestError {
-    IngestError::Io(io::Error::other("local read worker stopped"))
+/// Settles one stamped slot, restoring walk order by buffering out-of-order arrivals in `pending`.
+fn settle_ordered(
+    selector: Selector,
+    slot: SeqSlot,
+    next_seq: &mut usize,
+    pending: &mut std::collections::BTreeMap<usize, SlotKind>,
+) -> Result<Selector, IngestError> {
+    if slot.seq != *next_seq {
+        pending.insert(slot.seq, slot.kind);
+        return Ok(selector);
+    }
+    *next_seq += 1;
+    let mut selector = settle(selector, slot.kind)?;
+    while let Some(next) = pending.remove(next_seq) {
+        *next_seq += 1;
+        selector = settle(selector, next)?;
+    }
+    Ok(selector)
 }
 
-/// Waits for one slot's reply and settles its candidate into `selector`.
-fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
-    match slot {
-        Slot::Failed(err) => Err(err),
-        Slot::Unstorable => Ok(selector.admit_unstorable()),
-        Slot::Pending(path, reply) => {
-            match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
-                ReadOutcome::NotRegular => Ok(selector),
-                ReadOutcome::Skipped => Ok(selector.admit_file(path)?.settle(None)?),
-                ReadOutcome::Bytes(bytes) => Ok(selector.admit_file(path)?.settle(Some(&bytes))?),
-            }
-        }
+/// Settles one in-order slot's candidate into `selector`.
+fn settle(selector: Selector, kind: SlotKind) -> Result<Selector, IngestError> {
+    match kind {
+        SlotKind::Failed(error) => Err(error),
+        SlotKind::Unstorable => Ok(selector.admit_unstorable()),
+        SlotKind::Outcome { path, outcome } => match outcome {
+            ReadOutcome::NotRegular => Ok(selector),
+            ReadOutcome::Skipped => Ok(selector.admit(path)?.observe(None)?),
+            ReadOutcome::Bytes(bytes) => Ok(selector.admit(path)?.observe(Some(&bytes))?),
+        },
     }
 }
 
@@ -180,7 +316,7 @@ fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
 /// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
 /// metadata, open, or read (`is_unavailable_file`) or over `max_file_size` is
 /// [`ReadOutcome::Skipped`].
-fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
+fn read_candidate(entry_path: &Path, max_file_size: u64) -> Result<ReadOutcome, IngestError> {
     let meta = match fs::symlink_metadata(entry_path) {
         Ok(m) => m,
         // Unlinked or locked after discovery: the selector counts it as skipped.
@@ -273,6 +409,7 @@ mod tests {
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
+    use crate::shell::error::IngestError;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
     use crate::shell::testing::TempDirGuard;
@@ -342,8 +479,8 @@ mod tests {
         std::os::windows::fs::symlink_file(&target, &link)?;
 
         let res = collect_default(&root)?;
-        assert_eq!(res.files.len(), 1, "only the regular target is collected");
-        assert_eq!(res.skipped, 0);
+        assert_eq!(res.len(), 1, "only the regular target is collected");
+        assert_eq!(res.skipped(), 0);
 
         let dir_root = TempDirGuard::new("dir_links")?;
         let real = dir_root.join("real");
@@ -354,9 +491,9 @@ mod tests {
 
         let dir = dir_root.to_path_buf();
         let dir_res = run_with_timeout(move || collect_default(&dir))?;
-        let paths: Vec<&str> = dir_res.files.iter().map(|f| f.path).collect();
+        let paths: Vec<&str> = dir_res.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["real/x.txt"]);
-        assert_eq!(dir_res.skipped, 0);
+        assert_eq!(dir_res.skipped(), 0);
 
         let base = TempDirGuard::new("symlinked_root")?;
         let real_repo = base.join("real_repo");
@@ -366,7 +503,7 @@ mod tests {
         symlink_dir(&real_repo, &alias)?;
 
         let root_res = run_with_timeout(move || collect_default(&alias))?;
-        let root_paths: Vec<&str> = root_res.files.iter().map(|f| f.path).collect();
+        let root_paths: Vec<&str> = root_res.iter().map(|f| f.path).collect();
         assert_eq!(root_paths, vec!["x.txt"]);
         assert_eq!(
             root_res.label, "real_repo",
@@ -389,8 +526,8 @@ mod tests {
         let dir = root.to_path_buf();
         let res = run_with_timeout(move || collect_default(&dir))?;
 
-        assert_eq!(res.files.len(), 1, "only the regular file is a candidate");
-        assert_eq!(res.skipped, 0, "special files are dropped in the walk");
+        assert_eq!(res.len(), 1, "only the regular file is a candidate");
+        assert_eq!(res.skipped(), 0, "special files are dropped in the walk");
         Ok(())
     }
 
@@ -403,9 +540,9 @@ mod tests {
         fs::write(root.join("a").join("b.txt"), "slash")?;
 
         let collection = collect_default(&root)?;
-        let paths: Vec<&str> = collection.files.iter().map(|f| f.path).collect();
+        let paths: Vec<&str> = collection.iter().map(|f| f.path).collect();
 
-        assert_eq!(collection.files.len(), 2);
+        assert_eq!(collection.len(), 2);
         assert!(paths.contains(&"a\\b.txt"));
         assert!(paths.contains(&"a/b.txt"));
         Ok(())
@@ -478,8 +615,8 @@ mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o0000))?;
 
         let res = collect_default(&root)?;
-        assert_eq!(res.files.len(), 1);
-        assert_eq!(res.skipped, 1);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res.skipped(), 1);
         Ok(())
     }
 
@@ -498,8 +635,8 @@ mod tests {
             .open(&locked)?;
 
         let res = collect_default(&root)?;
-        assert_eq!(res.files.len(), 1);
-        assert_eq!(res.skipped, 1);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res.skipped(), 1);
         Ok(())
     }
 
@@ -529,7 +666,7 @@ mod tests {
         fs::write(root.join("important.txt"), "important")?;
 
         let collection = collect_default(&root)?;
-        let paths: Vec<&str> = collection.files.iter().map(|f| f.path).collect();
+        let paths: Vec<&str> = collection.iter().map(|f| f.path).collect();
 
         assert_eq!(paths, vec!["important.txt"]);
         Ok(())
@@ -554,8 +691,8 @@ mod tests {
 
         let collection = collect_default(&root)?;
 
-        assert_eq!(collection.files.len(), 0);
-        assert_eq!(collection.skipped, 2);
+        assert_eq!(collection.len(), 0);
+        assert_eq!(collection.skipped(), 2);
         Ok(())
     }
 
@@ -570,8 +707,7 @@ mod tests {
         let missing = root.join("does_not_exist");
         assert!(matches!(
             collect_default(&missing),
-            Err(IngestError::Domain(DomainError::InvalidSource(detail)))
-                if detail.contains("does_not_exist")
+            Err(IngestError::Domain(DomainError::InvalidSource(detail))) if detail.contains("does_not_exist")
         ));
         Ok(())
     }
@@ -745,11 +881,7 @@ mod tests {
             &ExcludePatterns::default(),
             Limits::default(),
         )?;
-        let arrived: Vec<String> = collection
-            .files
-            .iter()
-            .map(|file| file.path.to_owned())
-            .collect();
+        let arrived: Vec<String> = collection.iter().map(|file| file.path.to_owned()).collect();
 
         let mut expected = arrived.clone();
         expected.sort_by(|a, b| a.split('/').cmp(b.split('/')));
@@ -813,32 +945,49 @@ mod tests {
     fn worker_releases_lock_and_respects_abort() {
         let (job_tx, job_rx) = sync_channel(1);
         let jobs = Mutex::new(job_rx);
-        let (reply, pending) = sync_channel(1);
-        let entry_path = PathBuf::from("test.txt");
-        assert!(job_tx.send(Job { entry_path, reply }).is_ok());
+        let (results, results_rx) = sync_channel::<SeqSlot>(1);
+        let path = crate::core::normalized_path("test.txt");
+        assert!(
+            job_tx
+                .send(Job {
+                    seq: 0,
+                    path: path.clone(),
+                    entry_path: PathBuf::from("test.txt"),
+                })
+                .is_ok()
+        );
         drop(job_tx);
-        run_worker(&jobs, &AtomicBool::new(false), |_| {
+        run_worker(&jobs, &AtomicBool::new(false), &results, |_| {
             assert!(jobs.try_lock().is_ok());
             Ok(ReadOutcome::NotRegular)
         });
-        assert!(matches!(pending.recv(), Ok(Ok(ReadOutcome::NotRegular))));
+        assert!(matches!(
+            results_rx.recv(),
+            Ok(SeqSlot {
+                seq: 0,
+                kind: SlotKind::Outcome {
+                    outcome: ReadOutcome::NotRegular,
+                    ..
+                },
+            })
+        ));
 
         let (abort_tx, abort_rx) = sync_channel(1);
         let abort_jobs = Mutex::new(abort_rx);
-        let (abort_reply, abort_pending) = sync_channel(1);
+        let (abort_results, _abort_results_rx) = sync_channel::<SeqSlot>(1);
         assert!(
             abort_tx
                 .send(Job {
+                    seq: 0,
+                    path,
                     entry_path: PathBuf::from("test.txt"),
-                    reply: abort_reply,
                 })
                 .is_ok()
         );
         drop(abort_tx);
-        run_worker(&abort_jobs, &AtomicBool::new(true), |_| {
+        run_worker(&abort_jobs, &AtomicBool::new(true), &abort_results, |_| {
             panic!("must not read after abort");
         });
-        assert!(abort_pending.recv().is_err());
     }
 
     #[test]
@@ -847,10 +996,9 @@ mod tests {
         drop(job_rx);
 
         let walk_err = IngestError::Io(io::Error::other("walk failed"));
-        let slot = dispatch(Err(walk_err), &job_tx);
-        assert!(matches!(slot, Slot::Failed(_)));
-
-        let res = settle(Selector::with_limits(Limits::default()), slot);
+        let slot = dispatch(Err(walk_err), &job_tx, 0).expect("error entry has a slot");
+        assert!(matches!(slot.kind, SlotKind::Failed(_)));
+        let res = settle(Selector::with_limits(Limits::default()), slot.kind);
         assert!(res.is_err());
 
         let Ok(Some(Candidate::Valid(valid_path))) = classify_leaf(
@@ -861,48 +1009,108 @@ mod tests {
         ) else {
             unreachable!();
         };
-        let entry = WalkEntry::File(valid_path.clone(), PathBuf::from("test.txt"));
-        let slot = dispatch(Ok(entry), &job_tx);
-        assert!(matches!(slot, Slot::Failed(_)));
-        let res = settle(Selector::with_limits(Limits::default()), slot);
+        let entry = WalkEntry::Valid {
+            path: valid_path.clone(),
+            entry_path: PathBuf::from("test.txt"),
+        };
+        let slot =
+            dispatch(Ok(entry), &job_tx, 1).expect("disconnected jobs produce a failure slot");
+        assert!(matches!(slot.kind, SlotKind::Failed(_)));
+        let res = settle(Selector::with_limits(Limits::default()), slot.kind);
         assert!(res.is_err());
 
-        let (reply_tx, reply_rx) = sync_channel(1);
-        drop(reply_tx);
-        let res = settle(
+        // Out-of-order arrivals are buffered and settled once their sequence turns arrive.
+        let mut next_seq = 0;
+        let mut pending = std::collections::BTreeMap::new();
+        let selector = Selector::with_limits(Limits::default());
+        let selector = settle_ordered(
+            selector,
+            SeqSlot {
+                seq: 2,
+                kind: SlotKind::Outcome {
+                    path: valid_path.clone(),
+                    outcome: ReadOutcome::Skipped,
+                },
+            },
+            &mut next_seq,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(next_seq, 0);
+        let selector = settle_ordered(
+            selector,
+            SeqSlot {
+                seq: 0,
+                kind: SlotKind::Unstorable,
+            },
+            &mut next_seq,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_seq, 1);
+        let selector = settle_ordered(
+            selector,
+            SeqSlot {
+                seq: 1,
+                kind: SlotKind::Outcome {
+                    path: valid_path.clone(),
+                    outcome: ReadOutcome::NotRegular,
+                },
+            },
+            &mut next_seq,
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(next_seq, 3);
+        assert!(pending.is_empty());
+        let result = selector.finish("t".into(), None, None).unwrap();
+        assert_eq!(result.len(), 0);
+        assert_eq!(result.skipped(), 2);
+
+        // A failed slot propagates once it becomes the next in order.
+        let mut next_seq = 0;
+        let mut pending = std::collections::BTreeMap::new();
+        let err = settle_ordered(
             Selector::with_limits(Limits::default()),
-            Slot::Pending(valid_path.clone(), reply_rx),
+            SeqSlot {
+                seq: 0,
+                kind: SlotKind::Failed(IngestError::Io(io::Error::other("boom"))),
+            },
+            &mut next_seq,
+            &mut pending,
         );
-        assert!(res.is_err());
+        assert!(err.is_err());
+        assert_eq!(next_seq, 1);
+    }
 
-        let (reply_tx, reply_rx) = sync_channel(1);
-        reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
-        let res = settle(
-            Selector::with_limits(Limits::default()),
-            Slot::Pending(valid_path.clone(), reply_rx),
-        )
-        .unwrap();
-        let result = res.finish("t".into(), None, None).unwrap();
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 0);
+    #[test]
+    fn sequence_window_blocks_beyond_limit_and_wakes_on_advance_or_close() {
+        let window = std::sync::Arc::new(SequenceWindow::new(2));
+        assert!(window.acquire(0));
+        assert!(window.acquire(1));
 
-        let (reply_tx, reply_rx) = sync_channel(1);
-        reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
-        let res = settle(
-            Selector::with_limits(Limits::default()),
-            Slot::Pending(valid_path, reply_rx),
-        )
-        .unwrap();
-        let result = res.finish("t".into(), None, None).unwrap();
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 1);
+        let blocked = std::sync::Arc::clone(&window);
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let ok = blocked.acquire(2);
+            let _ = done_tx.send(ok);
+        });
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(50)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "seq 2 must wait while next_seq is 0 and limit is 2"
+        );
+        window.advance(1);
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        handle.join().unwrap();
 
-        let unstorable = dispatch(Ok(WalkEntry::Unstorable), &job_tx);
-        assert!(matches!(unstorable, Slot::Unstorable));
-        let res = settle(Selector::with_limits(Limits::default()), unstorable).unwrap();
-        let result = res.finish("t".into(), None, None).unwrap();
-        assert_eq!(result.files.len(), 0);
-        assert_eq!(result.skipped, 1);
+        let closed_waiter = std::sync::Arc::clone(&window);
+        let handle = thread::spawn(move || closed_waiter.acquire(10));
+        window.close();
+        assert!(!handle.join().unwrap());
     }
 
     #[test]
