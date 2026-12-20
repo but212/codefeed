@@ -2,11 +2,13 @@
 
 pub(crate) mod archive;
 mod metadata;
+mod provider;
 mod retry;
 
 use std::fmt::Write as _;
 
 pub(crate) use metadata::parse_default_branch;
+pub(crate) use provider::{api_base_url, token_env_vars};
 pub use retry::RemoteApiError;
 pub(crate) use retry::{
     Auth, RateLimitHeaders, RequestOutcome, api_error, next_retry_delay, retry_warning,
@@ -15,60 +17,8 @@ pub(crate) use retry::{
 use zeroize::Zeroizing;
 
 use crate::core::path::Subpath;
+use crate::core::remote::provider::protocol;
 use crate::core::source::{GitlabNamespace, RemoteProvider, RemoteSource, RepoName, RepoOwner};
-
-const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
-const CODEBERG_TOKEN_ENV_VARS: [&str; 1] = ["CODEBERG_TOKEN"];
-
-const GITHUB_API_BASE_URL: &str = "https://api.github.com";
-const GITHUB_API_VERSION: &str = "2022-11-28";
-const GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-const CODEBERG_API_BASE_URL: &str = "https://codeberg.org/api/v1";
-
-struct ProviderProtocol {
-    token_env_vars: &'static [&'static str],
-    api_base_url: &'static str,
-    api_headers: &'static [(&'static str, &'static str)],
-}
-
-const GITHUB_PROTOCOL: ProviderProtocol = ProviderProtocol {
-    token_env_vars: &GITHUB_TOKEN_ENV_VARS,
-    api_base_url: GITHUB_API_BASE_URL,
-    api_headers: &[("X-Github-Api-Version", GITHUB_API_VERSION)],
-};
-
-const GITLAB_PROTOCOL: ProviderProtocol = ProviderProtocol {
-    token_env_vars: &GITLAB_TOKEN_ENV_VARS,
-    api_base_url: GITLAB_API_BASE_URL,
-    api_headers: &[],
-};
-
-const CODEBERG_PROTOCOL: ProviderProtocol = ProviderProtocol {
-    token_env_vars: &CODEBERG_TOKEN_ENV_VARS,
-    api_base_url: CODEBERG_API_BASE_URL,
-    api_headers: &[],
-};
-
-const fn protocol(provider: RemoteProvider) -> &'static ProviderProtocol {
-    match provider {
-        RemoteProvider::Github => &GITHUB_PROTOCOL,
-        RemoteProvider::Gitlab => &GITLAB_PROTOCOL,
-        RemoteProvider::Codeberg => &CODEBERG_PROTOCOL,
-    }
-}
-
-/// Environment variable names searched for a token, in priority order.
-#[must_use]
-pub(crate) const fn token_env_vars(provider: RemoteProvider) -> &'static [&'static str] {
-    protocol(provider).token_env_vars
-}
-
-/// Default API base URL for `provider`.
-#[must_use]
-pub(crate) const fn api_base_url(provider: RemoteProvider) -> &'static str {
-    protocol(provider).api_base_url
-}
 
 /// Deferred Codeberg fetch step carrying the metadata endpoint and coordinates needed to build
 /// the tarball URL once the default branch is resolved.
