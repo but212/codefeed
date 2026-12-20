@@ -6,7 +6,6 @@ use std::io::{self, BufReader, Read};
 use flate2::bufread::MultiGzDecoder;
 use tar::{Archive, EntryType};
 
-use super::meter::{Metered, StreamMeter, drain_entry};
 use crate::core::error::DomainError;
 use crate::core::path::Subpath;
 use crate::core::policy::{ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits};
@@ -14,6 +13,7 @@ use crate::core::remote::archive::{TarEntry, TarEntryKind, classify_tar_entry, p
 use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
+use crate::shell::remote::meter::{Metered, StreamMeter, drain_entry};
 
 /// Capacity in bytes for buffering incoming archive decompression streams.
 const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
