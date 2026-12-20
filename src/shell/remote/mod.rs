@@ -2,6 +2,7 @@
 
 mod archive;
 mod client;
+mod meter;
 
 use std::borrow::Cow;
 
@@ -174,7 +175,6 @@ mod tests {
             EntryType::Regular,
         )]);
         let cb_server = MockServer::spawn(3, move |index, _req, _port| match index {
-            0 => tarball_response(&gz_cb),
             1 => http_response(
                 "200 OK",
                 &[("Content-Type", "application/json")],

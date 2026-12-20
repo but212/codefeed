@@ -3,6 +3,7 @@
 use std::str;
 
 use memchr::memchr;
+use tar::EntryType;
 
 use crate::core::error::DomainError;
 use crate::core::path::{Candidate, NormalizedPath, Subpath, classify_segments};
@@ -30,6 +31,25 @@ pub(crate) enum TarEntryKind<'a> {
     Regular(Option<&'a Subpath>),
     Directory(&'a Subpath),
     Symlink(&'a Subpath),
+}
+
+impl<'a> TarEntryKind<'a> {
+    /// Maps a raw tar entry type to a classification kind under optional `--path` scoping.
+    ///
+    /// Regular and continuous entries are always classified; directories and symlinks are only
+    /// relevant when probing a subpath.
+    #[must_use]
+    pub(crate) const fn from_entry_type(
+        entry_type: EntryType,
+        subpath: Option<&'a Subpath>,
+    ) -> Option<Self> {
+        match (entry_type, subpath) {
+            (EntryType::Regular | EntryType::Continuous, _) => Some(Self::Regular(subpath)),
+            (EntryType::Directory, Some(subpath)) => Some(Self::Directory(subpath)),
+            (EntryType::Symlink, Some(subpath)) => Some(Self::Symlink(subpath)),
+            _ => None,
+        }
+    }
 }
 
 /// Outcome of normalizing and classifying one tar entry path.
@@ -620,5 +640,49 @@ mod tests {
         assert_eq!(budget.check_sparse(0).1, Ok(()));
         assert_eq!(budget.check_sparse(1).1, Err(Overrun::Decompressed));
         assert_eq!(budget.record(1).1, Err(Overrun::Decompressed));
+    }
+
+    #[test]
+    fn maps_tar_entry_types_to_kinds() {
+        let sub = Subpath::new("crates/core").unwrap();
+        assert!(matches!(
+            TarEntryKind::from_entry_type(EntryType::Regular, None),
+            Some(TarEntryKind::Regular(None))
+        ));
+        assert!(matches!(
+            TarEntryKind::from_entry_type(EntryType::Continuous, None),
+            Some(TarEntryKind::Regular(None))
+        ));
+        assert!(matches!(
+            TarEntryKind::from_entry_type(EntryType::Regular, Some(&sub)),
+            Some(TarEntryKind::Regular(Some(_)))
+        ));
+        assert!(matches!(
+            TarEntryKind::from_entry_type(EntryType::Directory, Some(&sub)),
+            Some(TarEntryKind::Directory(_))
+        ));
+        assert!(matches!(
+            TarEntryKind::from_entry_type(EntryType::Symlink, Some(&sub)),
+            Some(TarEntryKind::Symlink(_))
+        ));
+        for entry_type in [
+            EntryType::Directory,
+            EntryType::Symlink,
+            EntryType::Link,
+            EntryType::Char,
+            EntryType::Block,
+            EntryType::Fifo,
+            EntryType::XHeader,
+            EntryType::XGlobalHeader,
+            EntryType::GNUSparse,
+            EntryType::GNULongName,
+            EntryType::GNULongLink,
+        ] {
+            assert_eq!(
+                TarEntryKind::from_entry_type(entry_type, None),
+                None,
+                "{entry_type:?}"
+            );
+        }
     }
 }

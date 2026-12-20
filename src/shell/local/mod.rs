@@ -12,18 +12,26 @@ mod walk;
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 
+use memchr::memchr;
+
 use crate::core::path::Subpath;
-use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
+use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
-use crate::shell::io::read_capped;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
+
+/// Maximum messages each local pipeline channel holds before blocking its sender.
+const LOCAL_CHANNEL_CAPACITY: usize = 64;
+/// Maximum concurrent local file readers; fewer available cores use fewer workers.
+const MAX_LOCAL_WORKERS: usize = 12;
+/// Bytes read per chunk while scanning a candidate body for an early NUL (binary) stop.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Digest label for a local repository root: its final path segment, or `"root"` when that is
 /// missing or not UTF-8. `Path::file_name` never yields an empty name.
@@ -191,16 +199,46 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     }
     let capacity = usize::try_from(meta.len()).unwrap_or(0);
 
-    let file = match fs::File::open(entry_path) {
+    let mut file = match fs::File::open(entry_path) {
         Ok(f) => f,
         Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
         Err(err) => return Err(IngestError::io_at(entry_path, &err)),
     };
     let mut buf = Vec::with_capacity(capacity);
-    match read_capped(file, max_file_size, &mut buf) {
-        Ok(_) => Ok(ReadOutcome::Bytes(buf)),
+    match read_body_checked(&mut file, max_file_size, &mut buf) {
+        Ok(true) => Ok(ReadOutcome::Bytes(buf)),
+        Ok(false) => Ok(ReadOutcome::Skipped),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
         Err(err) => Err(IngestError::io_at(entry_path, &err)),
+    }
+}
+
+/// Reads at most `max_bytes + 1` bytes from `reader` into `buf`, stopping immediately at the first
+/// NUL byte. Returns `true` when the body was consumed (or the cap reached) without a NUL; `false`
+/// when a NUL was found, meaning the body is binary and should be dropped by the caller.
+///
+/// Deliberate trade-off: stopping at the first NUL means I/O errors in the unread tail are never
+/// observed, so a binary file whose tail fails to read is reported as skipped instead of aborting
+/// the run (see `context.md` § 3.2 and `CHANGELOG.md`).
+fn read_body_checked<R: io::Read>(
+    reader: R,
+    max_bytes: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let mut reader = reader.take(max_bytes.saturating_add(1));
+    // Fixed-size stack scratch avoids a per-candidate heap allocation for the read buffer.
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if memchr(0, &chunk[..n]).is_some() {
+                    return Ok(false);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -223,6 +261,7 @@ fn is_unavailable_file(err: &io::Error) -> bool {
 mod tests {
     use super::*;
 
+    use std::io::Read;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
@@ -572,6 +611,85 @@ mod tests {
         assert!(matches!(
             read_candidate(&sub, crate::core::policy::MAX_FILE_SIZE)?,
             ReadOutcome::NotRegular
+        ));
+        Ok(())
+    }
+
+    /// Counts bytes pulled from an inner reader so tests can assert short-circuit reads.
+    struct CountingReader<R> {
+        inner: R,
+        count: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.count += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_body_checked_stops_at_first_nul() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("binary_short_circuit")?;
+        let path = root.join("blob.bin");
+        // A NUL-free prefix, the first NUL, then a long tail that must never be read.
+        let prefix = 64 * 1024;
+        let mut data = vec![b'a'; prefix];
+        data.push(0);
+        data.extend(std::iter::repeat_n(b'b', 512 * 1024));
+        fs::write(&path, &data)?;
+
+        let file = fs::File::open(&path)?;
+        let mut counting = CountingReader {
+            inner: file,
+            count: 0,
+        };
+        let mut buf = Vec::new();
+        let complete =
+            read_body_checked(&mut counting, crate::core::policy::MAX_FILE_SIZE, &mut buf)?;
+        assert!(!complete, "a NUL body must be reported as binary");
+        assert!(
+            counting.count < data.len(),
+            "must not read past the first NUL (read {} of {} bytes)",
+            counting.count,
+            data.len()
+        );
+        assert!(
+            counting.count <= prefix + READ_CHUNK_BYTES,
+            "read too far: {} bytes",
+            counting.count
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_body_checked_reads_complete_text_bodies() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("text_read_full")?;
+        let path = root.join("article.txt");
+        let body = b"plain text, no NUL bytes";
+        fs::write(&path, body)?;
+        let file = fs::File::open(&path)?;
+        let mut buf = Vec::new();
+        assert!(read_body_checked(
+            file,
+            crate::core::policy::MAX_FILE_SIZE,
+            &mut buf
+        )?);
+        assert_eq!(buf, body);
+        Ok(())
+    }
+
+    #[test]
+    fn read_candidate_skips_binary_body_at_first_nul() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("binary_candidate")?;
+        let path = root.join("blob.bin");
+        let mut data = vec![b'x'; 128 * 1024];
+        data.push(0);
+        fs::write(&path, data)?;
+        assert!(matches!(
+            read_candidate(&path, crate::core::policy::MAX_FILE_SIZE),
+            Ok(ReadOutcome::Skipped)
         ));
         Ok(())
     }

@@ -158,16 +158,11 @@ fn classify_arg(arg: &OsStr) -> Arg {
     let separator = bytes.iter().position(|&byte| byte == b'=');
     let prefix = &bytes[..separator.unwrap_or(bytes.len())];
     let flag = match prefix {
-        b"-o" => Flag::Output,
-        b"--output" => Flag::Output,
-        b"-r" => Flag::Reference,
-        b"--ref" => Flag::Reference,
-        b"-p" => Flag::Subpath,
-        b"--path" => Flag::Subpath,
-        b"-f" => Flag::Format,
-        b"--format" => Flag::Format,
-        b"-x" => Flag::Exclude,
-        b"--exclude" => Flag::Exclude,
+        b"-o" | b"--output" => Flag::Output,
+        b"-r" | b"--ref" => Flag::Reference,
+        b"-p" | b"--path" => Flag::Subpath,
+        b"-f" | b"--format" => Flag::Format,
+        b"-x" | b"--exclude" => Flag::Exclude,
         _ => return Arg::Unknown,
     };
     let inline = separator.map(|sep| inline_value(arg, sep + 1));

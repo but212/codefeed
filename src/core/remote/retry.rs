@@ -651,3 +651,40 @@ mod tests {
         }
     }
 }
+
+/// Kani proof harnesses for pure retry-timing invariants. Compiled and verified only by
+/// `cargo kani` (`cfg(kani)` is set by the verifier); never built by normal `cargo build`/`test`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `retry_delay` never exceeds `MAX_RETRY_DELAY_MS` and is non-decreasing in `attempt`.
+    #[kani::proof]
+    fn retry_delay_is_bounded_and_monotonic() {
+        let attempt: u32 = kani::any();
+        let delay = retry_delay(attempt);
+        assert!(delay.as_millis() <= MAX_RETRY_DELAY_MS as u128);
+
+        let earlier: u32 = kani::any();
+        let later: u32 = kani::any();
+        kani::assume(earlier <= later);
+        assert!(retry_delay(earlier) <= retry_delay(later));
+    }
+
+    /// `wait_until` never underflows and matches saturating semantics: a due or past target waits
+    /// 0, otherwise the exact remaining seconds.
+    #[kani::proof]
+    fn wait_until_is_saturating() {
+        let target_secs: u64 = kani::any();
+        let now_secs: u64 = kani::any();
+        let delay = wait_until(target_secs, now_secs);
+        // Reference model written with branches, not `saturating_sub`, so the proof checks the
+        // implementation independently instead of restating it.
+        let expected = if target_secs > now_secs {
+            target_secs - now_secs
+        } else {
+            0
+        };
+        assert_eq!(delay.as_secs(), expected);
+    }
+}

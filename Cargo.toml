@@ -35,5 +35,8 @@ opt-level = "s"
 panic = "abort"
 strip = "symbols"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] } # Deterministic property tests for core invariants

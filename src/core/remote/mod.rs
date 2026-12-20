@@ -114,17 +114,19 @@ pub(crate) fn archive_plan<'a>(
         } => ArchivePlan::Direct {
             url: gitlab_archive_url(api_base, namespace, repo, reference, subpath),
         },
-        RemoteSource::Codeberg { owner, repo, .. } => match reference {
-            Some(reference) => ArchivePlan::Direct {
+        RemoteSource::Codeberg { owner, repo, .. } => reference.map_or_else(
+            || {
+                ArchivePlan::FetchDefaultBranch(DefaultBranchPlan {
+                    metadata_url: repo_metadata_url(api_base, owner, repo),
+                    api_base,
+                    owner,
+                    repo,
+                })
+            },
+            |reference| ArchivePlan::Direct {
                 url: codeberg_archive_url(api_base, owner, repo, reference),
             },
-            None => ArchivePlan::FetchDefaultBranch(DefaultBranchPlan {
-                metadata_url: repo_metadata_url(api_base, owner, repo),
-                api_base,
-                owner,
-                repo,
-            }),
-        },
+        ),
     }
 }
 
@@ -142,18 +144,17 @@ enum RequestPolicyInner {
 pub(crate) struct RequestPolicy(RequestPolicyInner);
 
 impl RequestPolicy {
-    /// Builds an origin-bound policy, invoking `resolve_token` only for the trusted API origin.
+    /// Builds an origin-bound policy from an already-resolved token. The token is attached only
+    /// for the trusted API origin; the shell resolves it there via [`resolve_token_with`], never
+    /// inside the core.
     #[must_use]
     pub(crate) fn new(
         provider: RemoteProvider,
         url: &str,
-        resolve_token: impl FnOnce() -> Option<Zeroizing<String>>,
+        token: Option<Zeroizing<String>>,
     ) -> Self {
         if is_api_url(provider, url) {
-            Self(RequestPolicyInner::Api {
-                provider,
-                token: resolve_token(),
-            })
+            Self(RequestPolicyInner::Api { provider, token })
         } else {
             Self(RequestPolicyInner::External)
         }
@@ -265,10 +266,19 @@ fn codeberg_archive_url(base: &str, owner: &RepoOwner, repo: &RepoName, referenc
 
 /// Returns `true` when `url` targets the trusted API origin for `provider`.
 #[must_use]
-fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
+pub(crate) fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
     let base = api_base_url(provider);
     url.strip_prefix(base)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Returns `true` when a `Content-Type` header value has media type `text/html`.
+#[must_use]
+pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|ct| {
+        let media_type = ct.split(';').next().unwrap_or(ct).trim();
+        media_type.eq_ignore_ascii_case("text/html")
+    })
 }
 
 /// Normalizes a raw token string into a `Bearer <token>` header value, returning `None` if blank.
@@ -543,48 +553,48 @@ mod tests {
             move |key: &str| map.get(key).copied().map(String::from)
         };
 
-        let gh_vars = token_env_vars(RemoteProvider::Github);
-        let gl_vars = token_env_vars(RemoteProvider::Gitlab);
-        let cb_vars = token_env_vars(RemoteProvider::Codeberg);
+        let github_vars = token_env_vars(RemoteProvider::Github);
+        let gitlab_vars = token_env_vars(RemoteProvider::Gitlab);
+        let codeberg_vars = token_env_vars(RemoteProvider::Codeberg);
 
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(gh_vars, mock_env(env)),
+            resolve_token_with(github_vars, mock_env(env)),
             Some(Zeroizing::new("Bearer token_a".into()))
         );
 
         let env = HashMap::from([("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(gh_vars, mock_env(env)),
+            resolve_token_with(github_vars, mock_env(env)),
             Some(Zeroizing::new("Bearer token_b".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "   "), ("GH_TOKEN", "valid_token")]);
         assert_eq!(
-            resolve_token_with(gh_vars, mock_env(env)),
+            resolve_token_with(github_vars, mock_env(env)),
             Some(Zeroizing::new("Bearer valid_token".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "")]);
-        assert_eq!(resolve_token_with(gh_vars, mock_env(env)), None);
+        assert_eq!(resolve_token_with(github_vars, mock_env(env)), None);
 
         let env = HashMap::new();
-        assert_eq!(resolve_token_with(gh_vars, mock_env(env)), None);
+        assert_eq!(resolve_token_with(github_vars, mock_env(env)), None);
 
-        let gl_env = HashMap::from([("GITLAB_TOKEN", "gl_a"), ("GL_TOKEN", "gl_b")]);
+        let gitlab_env = HashMap::from([("GITLAB_TOKEN", "gitlab_a"), ("GL_TOKEN", "gitlab_b")]);
         assert_eq!(
-            resolve_token_with(gl_vars, mock_env(gl_env)),
-            Some(Zeroizing::new("Bearer gl_a".into()))
+            resolve_token_with(gitlab_vars, mock_env(gitlab_env)),
+            Some(Zeroizing::new("Bearer gitlab_a".into()))
         );
-        let gl_fallback = HashMap::from([("GL_TOKEN", "gl_b")]);
+        let gitlab_fallback = HashMap::from([("GL_TOKEN", "gitlab_b")]);
         assert_eq!(
-            resolve_token_with(gl_vars, mock_env(gl_fallback)),
-            Some(Zeroizing::new("Bearer gl_b".into()))
+            resolve_token_with(gitlab_vars, mock_env(gitlab_fallback)),
+            Some(Zeroizing::new("Bearer gitlab_b".into()))
         );
 
         let cb_env = HashMap::from([("CODEBERG_TOKEN", "cb_tok")]);
         assert_eq!(
-            resolve_token_with(cb_vars, mock_env(cb_env)),
+            resolve_token_with(codeberg_vars, mock_env(cb_env)),
             Some(Zeroizing::new("Bearer cb_tok".into()))
         );
     }
@@ -597,43 +607,54 @@ mod tests {
         const NON_API_URL: &str = "https://codeload.github.com/foo/bar/tar.gz";
 
         let auth_header = Some(Zeroizing::new("Bearer test_token".to_string()));
-        let policy_with = |provider, url| RequestPolicy::new(provider, url, || auth_header.clone());
+        let policy_with = |provider, url| RequestPolicy::new(provider, url, auth_header.clone());
 
-        let gh_non_api = policy_with(RemoteProvider::Github, NON_API_URL);
-        assert_eq!(gh_non_api.auth(), Auth::Anonymous);
-        assert_eq!(gh_non_api.headers().collect::<Vec<_>>(), vec![]);
+        let github_non_api = policy_with(RemoteProvider::Github, NON_API_URL);
+        assert_eq!(github_non_api.auth(), Auth::Anonymous);
+        assert_eq!(github_non_api.headers().collect::<Vec<_>>(), vec![]);
 
-        let gh_on_gl = policy_with(RemoteProvider::Github, GL_API_URL);
-        assert_eq!(gh_on_gl.auth(), Auth::Anonymous);
-        assert_eq!(gh_on_gl.headers().collect::<Vec<_>>(), vec![]);
+        let github_on_gl = policy_with(RemoteProvider::Github, GL_API_URL);
+        assert_eq!(github_on_gl.auth(), Auth::Anonymous);
+        assert_eq!(github_on_gl.headers().collect::<Vec<_>>(), vec![]);
 
-        let gl_on_gh = policy_with(RemoteProvider::Gitlab, GH_API_URL);
-        assert_eq!(gl_on_gh.auth(), Auth::Anonymous);
-        assert_eq!(gl_on_gh.headers().collect::<Vec<_>>(), vec![]);
+        let gitlab_on_gh = policy_with(RemoteProvider::Gitlab, GH_API_URL);
+        assert_eq!(gitlab_on_gh.auth(), Auth::Anonymous);
+        assert_eq!(gitlab_on_gh.headers().collect::<Vec<_>>(), vec![]);
 
-        let gh_api = policy_with(RemoteProvider::Github, GH_API_URL);
-        assert_eq!(gh_api.auth(), Auth::Token);
+        let github_api = policy_with(RemoteProvider::Github, GH_API_URL);
+        assert_eq!(github_api.auth(), Auth::Token);
         assert_eq!(
-            gh_api.headers().collect::<Vec<_>>(),
+            github_api.headers().collect::<Vec<_>>(),
             vec![
                 ("X-Github-Api-Version", "2022-11-28"),
                 ("Authorization", "Bearer test_token"),
             ]
         );
 
-        let gl_api = policy_with(RemoteProvider::Gitlab, GL_API_URL);
-        assert_eq!(gl_api.auth(), Auth::Token);
+        let gitlab_api = policy_with(RemoteProvider::Gitlab, GL_API_URL);
+        assert_eq!(gitlab_api.auth(), Auth::Token);
         assert_eq!(
-            gl_api.headers().collect::<Vec<_>>(),
+            gitlab_api.headers().collect::<Vec<_>>(),
             vec![("Authorization", "Bearer test_token")]
         );
 
-        let gh_no_auth = RequestPolicy::new(RemoteProvider::Github, GH_API_URL, || None);
-        assert_eq!(gh_no_auth.auth(), Auth::Anonymous);
+        let github_no_auth = RequestPolicy::new(RemoteProvider::Github, GH_API_URL, None);
+        assert_eq!(github_no_auth.auth(), Auth::Anonymous);
         assert_eq!(
-            gh_no_auth.headers().collect::<Vec<_>>(),
+            github_no_auth.headers().collect::<Vec<_>>(),
             vec![("X-Github-Api-Version", "2022-11-28")]
         );
+    }
+
+    #[test]
+    fn classifies_html_content_type() {
+        assert!(is_html_content_type(Some("text/html")));
+        assert!(is_html_content_type(Some("TEXT/HTML")));
+        assert!(is_html_content_type(Some("text/html; charset=utf-8")));
+        assert!(is_html_content_type(Some(" text/html ")));
+        assert!(!is_html_content_type(Some("application/json")));
+        assert!(!is_html_content_type(Some("text/plain")));
+        assert!(!is_html_content_type(None));
     }
 
     mod properties {

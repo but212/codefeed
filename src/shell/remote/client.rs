@@ -12,16 +12,23 @@ use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
 use crate::core::error::{DomainError, ErrorDetail};
-use crate::core::policy::{MAX_ARCHIVE_SECS, REMOTE_ERROR_BODY_BYTES, REMOTE_TIMEOUT_SECS};
+use crate::core::policy::REMOTE_ERROR_BODY_BYTES;
 use crate::core::remote::{
-    RateLimitHeaders, RequestOutcome, RequestPolicy, api_error, next_retry_delay,
-    resolve_token_with, retry_warning, token_env_vars,
+    RateLimitHeaders, RequestOutcome, RequestPolicy, api_error, is_api_url, is_html_content_type,
+    next_retry_delay, resolve_token_with, retry_warning, token_env_vars,
 };
 use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
 use crate::shell::io::{read_capped, write_stderr_line};
 
 const REMOTE_USER_AGENT: &str = concat!("codefeed/", env!("CARGO_PKG_VERSION"));
+
+/// HTTP response headers timeout in seconds for remote API requests.
+const REMOTE_TIMEOUT_SECS: u64 = 30;
+/// Maximum duration in seconds allowed for whole-archive tarball transfer.
+const MAX_ARCHIVE_SECS: u64 = 300;
+
+const _: () = assert!(REMOTE_TIMEOUT_SECS <= MAX_ARCHIVE_SECS);
 
 fn build_agent() -> Agent {
     let tls = TlsConfig::builder().root_certs(RootCerts::WebPki).build();
@@ -65,9 +72,12 @@ pub(super) fn stream_url(
 ) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
     let mut attempt_count = 0_u32;
-    let policy = RequestPolicy::new(provider, url, || {
+    let token = if is_api_url(provider, url) {
         resolve_token_with(token_env_vars(provider), |k| env::var(k).ok())
-    });
+    } else {
+        None
+    };
+    let policy = RequestPolicy::new(provider, url, token);
     loop {
         let mut req = agent.get(url);
         for (name, value) in policy.headers() {
@@ -150,14 +160,6 @@ pub(super) fn stream_url(
             });
         }
     }
-}
-
-/// Returns `true` when a `Content-Type` header value has media type `text/html`.
-fn is_html_content_type(content_type: Option<&str>) -> bool {
-    content_type.is_some_and(|ct| {
-        let media_type = ct.split(';').next().unwrap_or(ct).trim();
-        media_type.eq_ignore_ascii_case("text/html")
-    })
 }
 
 const fn is_retryable_transport(error: &ureq::Error) -> bool {

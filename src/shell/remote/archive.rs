@@ -1,22 +1,22 @@
-//! Tarball archive streaming ingestion and entry admission.
+//! Tarball archive streaming ingestion and entry admission; the `I-05` stream budget lives in
+//! [`super::meter`].
 
-use std::cell::Cell;
 use std::io::{self, BufReader, Read};
 
 use flate2::bufread::MultiGzDecoder;
-use tar::{Archive, Entry, EntryType};
+use tar::{Archive, EntryType};
 
-use crate::core::error::{DomainError, ErrorDetail};
+use super::meter::{Metered, StreamMeter, drain_entry};
+use crate::core::error::DomainError;
 use crate::core::path::Subpath;
-use crate::core::policy::{
-    ARCHIVE_BUFFER_BYTES, ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits,
-};
-use crate::core::remote::archive::{
-    MeterState, Overrun, TarEntry, TarEntryKind, classify_tar_entry, parse_pax_comment,
-};
+use crate::core::policy::{ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits};
+use crate::core::remote::archive::{TarEntry, TarEntryKind, classify_tar_entry, parse_pax_comment};
 use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
+
+/// Capacity in bytes for buffering incoming archive decompression streams.
+const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Collects files from a tarball reader into a [`Collection`].
 ///
@@ -32,10 +32,10 @@ pub(super) fn collect<R: Read>(
     limits: Limits,
 ) -> Result<Collection, IngestError> {
     let meter = StreamMeter::new();
-    let mut archive = Archive::new(Metered {
-        inner: MultiGzDecoder::new(BufReader::with_capacity(ARCHIVE_BUFFER_BYTES, reader)),
-        meter: &meter,
-    });
+    let mut archive = Archive::new(Metered::new(
+        MultiGzDecoder::new(BufReader::with_capacity(ARCHIVE_BUFFER_BYTES, reader)),
+        &meter,
+    ));
     let mut entries = archive
         .entries()
         .map_err(|err: io::Error| meter.stream_error(&err))?;
@@ -56,15 +56,8 @@ pub(super) fn collect<R: Read>(
                 parsed_revision = parsed_revision.or_else(|| parse_pax_comment(&content_scratch));
             }
             entry_type => {
-                let kind = match (entry_type, subpath) {
-                    (EntryType::Regular | EntryType::Continuous, _) => {
-                        Some(TarEntryKind::Regular(subpath))
-                    }
-                    (EntryType::Directory, Some(subpath)) => Some(TarEntryKind::Directory(subpath)),
-                    (EntryType::Symlink, Some(subpath)) => Some(TarEntryKind::Symlink(subpath)),
-                    // Skip non-regular entries (and directories/symlinks without `--path`) before path decoding.
-                    _ => None,
-                };
+                // Skip non-regular entries (and directories/symlinks without `--path`) before path decoding.
+                let kind = TarEntryKind::from_entry_type(entry_type, subpath);
                 if let Some(kind) = kind {
                     match classify_tar_entry(
                         &entry.path_bytes(),
@@ -108,111 +101,6 @@ pub(super) fn collect<R: Read>(
     Ok(selector.finish(label.into(), revision, subpath.cloned())?)
 }
 
-/// Byte meters on the decompressed stream. The header budget (I-05) is scoped to each `Entries::next`
-/// call via [`StreamMeter::with_header_budget`], so only the reads tar makes for headers and
-/// extension bodies count against it. The total counts physical reads and reconstructed sparse holes.
-struct StreamMeter {
-    state: Cell<MeterState>,
-}
-
-impl StreamMeter {
-    const fn new() -> Self {
-        Self {
-            state: Cell::new(MeterState::new()),
-        }
-    }
-
-    /// Arms `MAX_ARCHIVE_HEADER_BYTES` for the duration of `f` and disarms it on exit, even on panic.
-    fn with_header_budget<T>(&self, f: impl FnOnce() -> T) -> T {
-        struct Disarm<'a>(&'a StreamMeter);
-        impl Drop for Disarm<'_> {
-            fn drop(&mut self) {
-                self.0.state.set(self.0.state.get().disarm_header());
-            }
-        }
-        self.state.set(self.state.get().arm_header());
-        let _disarm = Disarm(self);
-        f()
-    }
-
-    /// Decompressed bytes and reconstructed sparse holes charged so far.
-    fn total(&self) -> Result<u64, IngestError> {
-        self.state
-            .get()
-            .total()
-            .map_err(|overrun| overrun.into_domain_error().into())
-    }
-
-    /// Maps a failure while streaming the archive to a run error. A limit overrun is a policy violation
-    /// (for a header, the entry's path is never parsed, so it cannot be counted as skipped). Any other
-    /// `io::Error` here comes from the network body, gzip, or tar decoding, so it never surfaces as a
-    /// filesystem error.
-    fn stream_error(&self, err: &io::Error) -> IngestError {
-        match self.state.get().overrun() {
-            Some(overrun) => overrun.into_domain_error().into(),
-            None => IngestError::Http(ErrorDetail::new(err.to_string())),
-        }
-    }
-
-    fn read_limit(&self, requested: usize) -> Result<usize, Overrun> {
-        let (next, result) = self.state.get().read_limit(requested);
-        self.state.set(next);
-        result
-    }
-
-    fn record(&self, read: u64) -> Result<(), Overrun> {
-        let (next, result) = self.state.get().record(read);
-        self.state.set(next);
-        result
-    }
-
-    fn check_sparse(&self, size: u64) -> Result<(), IngestError> {
-        let (next, result) = self.state.get().check_sparse(size);
-        self.state.set(next);
-        result.map_err(|overrun| overrun.into_domain_error().into())
-    }
-}
-
-/// Reader that applies a [`StreamMeter`] to the decompressed stream.
-struct Metered<'a, R> {
-    inner: R,
-    meter: &'a StreamMeter,
-}
-
-impl<R: Read> Read for Metered<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let cap = self
-            .meter
-            .read_limit(buf.len())
-            .map_err(|overrun| io::Error::other(overrun.message()))?;
-        let read = self.inner.read(&mut buf[..cap])?;
-        self.meter
-            .record(read as u64)
-            .map_err(|overrun| io::Error::other(overrun.message()))?;
-        Ok(read)
-    }
-}
-
-/// Discards the unread body. Sparse holes count toward the stream budget even though tar generates
-/// them without reading the underlying stream. Sparse entries are never read before this call.
-fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(), IngestError> {
-    let sparse = entry.header().entry_type() == EntryType::GNUSparse;
-    let before = meter.total()?;
-    if sparse {
-        meter.check_sparse(entry.size())?;
-    }
-    let drained =
-        io::copy(entry, &mut io::sink()).map_err(|err: io::Error| meter.stream_error(&err))?;
-    if sparse {
-        // Physical data was already charged by Metered; charge only the synthesized holes.
-        let physical = meter.total()? - before;
-        meter
-            .record(drained - physical)
-            .map_err(|overrun| IngestError::from(overrun.into_domain_error()))?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,29 +109,6 @@ mod tests {
         MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE,
     };
     use crate::shell::testing::{gzip_archive, gzip_tarball};
-
-    #[test]
-    fn stream_meter_maps_wrapped_overrun_to_invalid_metadata() {
-        let meter = StreamMeter::new();
-        let cap = meter.read_limit(usize::MAX).unwrap();
-        assert_eq!(meter.record(cap as u64), Err(Overrun::Decompressed));
-        assert!(matches!(
-            meter.stream_error(&io::Error::other("wrapped")),
-            IngestError::Domain(DomainError::InvalidMetadata(_))
-        ));
-    }
-
-    #[test]
-    fn header_budget_disarms_on_panic() {
-        let meter = StreamMeter::new();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            meter.with_header_budget(|| panic!("boom"));
-        }));
-        // The Drop guard must disarm on unwind too, so later reads are unmetered by the header.
-        let over_header = usize::try_from(MAX_ARCHIVE_HEADER_BYTES).unwrap() + 1;
-        assert_eq!(meter.total().unwrap(), 0);
-        assert_eq!(meter.read_limit(over_header), Ok(over_header));
-    }
 
     fn gnu_header(kind: EntryType, name: &[u8], size: u64, mode: u32) -> tar::Header {
         let mut header = tar::Header::new_gnu();
@@ -599,10 +464,7 @@ mod tests {
         let stream = gzip_members(&[&member, &member]);
         let meter = StreamMeter::new();
         meter.with_header_budget(|| ());
-        let mut reader = Metered {
-            inner: flate2::read::MultiGzDecoder::new(stream.as_slice()),
-            meter: &meter,
-        };
+        let mut reader = Metered::new(flate2::read::MultiGzDecoder::new(stream.as_slice()), &meter);
         let total = io::copy(&mut reader, &mut io::sink()).unwrap();
         assert_eq!(total, 2048);
         let over_header = usize::try_from(MAX_ARCHIVE_HEADER_BYTES).unwrap() + 1;

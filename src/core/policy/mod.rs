@@ -77,8 +77,6 @@ pub(crate) const MAX_PATH_BYTES: usize = 4096;
 pub(crate) const MAX_DIR_ENTRIES: usize = 20_000;
 /// Maximum decompressed archive stream length, entry bodies included. Overflow fails the run.
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
-/// Capacity in bytes for buffering incoming archive decompression streams.
-pub(crate) const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
 /// Bytes one tar entry-header read may consume from the decompressed archive stream. Covers the
 /// previous entry's padding plus the GNU `L`/`K` and PAX `x` extension bodies and the header itself.
 pub(crate) const MAX_ARCHIVE_HEADER_BYTES: u64 = 64 * 1024;
@@ -88,14 +86,6 @@ pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 pub(crate) const REMOTE_ERROR_BODY_BYTES: u64 = 4 * 1024;
 /// Maximum bytes read from a remote repository metadata JSON response (e.g. `default_branch` lookup).
 pub(crate) const REMOTE_METADATA_BODY_BYTES: u64 = 64 * 1024;
-/// Capacity in messages of each local pipeline channel (jobs and slots). A full channel blocks its
-/// sender, which bounds the file bodies held at once to this value plus two.
-pub(crate) const LOCAL_CHANNEL_CAPACITY: usize = 64;
-/// Maximum local read workers. Fewer available cores use fewer workers.
-pub(crate) const MAX_LOCAL_WORKERS: usize = 12;
-
-/// Maximum duration in seconds allowed for whole-archive Tarball transfer.
-pub(crate) const MAX_ARCHIVE_SECS: u64 = 300;
 /// Maximum total HTTP request attempts.
 pub(crate) const MAX_ATTEMPTS: usize = 3;
 /// Fast byte-level token heuristic constant for English text and source code.
@@ -104,9 +94,6 @@ pub(crate) const ASCII_BYTES_PER_TOKEN: usize = 4;
 pub(crate) const RETRY_INITIAL_DELAY_MS: u64 = 250;
 /// Maximum delay cap in milliseconds for exponential backoff.
 pub(crate) const MAX_RETRY_DELAY_MS: u64 = 5_000;
-/// HTTP response headers timeout in seconds for remote API requests.
-pub(crate) const REMOTE_TIMEOUT_SECS: u64 = 30;
-
 #[expect(
     clippy::cast_possible_truncation,
     reason = "compile-time assertion specifically verifies that these limits fit in usize without truncation"
@@ -119,16 +106,12 @@ const _: () = {
     assert!(OVERFLOW_LARGEST_DIRS > 0);
     assert!(ASCII_BYTES_PER_TOKEN > 0);
     assert!(MAX_ATTEMPTS > 0);
-    assert!(REMOTE_TIMEOUT_SECS <= MAX_ARCHIVE_SECS);
-    assert!(ARCHIVE_BUFFER_BYTES > 0);
     // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.
     assert!(MAX_ARCHIVE_HEADER_BYTES >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + 1024) + 512);
     // One maximal record `NN comment=<64 hex>\n` (`parse_pax_comment` accepts 64-hex SHAs).
     assert!(ARCHIVE_PAX_GLOBAL_BYTES >= ("NN comment=".len() + 64 + 1) as u64);
     assert!(MAX_DIR_ENTRIES > 0);
     assert!(MAX_ARCHIVE_BYTES >= MAX_OUTPUT_SIZE);
-    assert!(LOCAL_CHANNEL_CAPACITY > 0);
-    assert!(MAX_LOCAL_WORKERS > 0);
     assert!(MAX_FILE_SIZE as usize as u64 == MAX_FILE_SIZE);
     assert!(MAX_OUTPUT_SIZE as usize as u64 == MAX_OUTPUT_SIZE);
     assert!(MAX_ARCHIVE_HEADER_BYTES as usize as u64 == MAX_ARCHIVE_HEADER_BYTES);
