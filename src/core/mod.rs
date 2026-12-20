@@ -29,14 +29,13 @@ pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
     .expect("within depth limit")
     .unwrap_or_else(|| panic!("expected non-ignored test path for {raw:?}"))
     {
-        path::Candidate::Valid(path, ()) => path,
+        path::Candidate::Valid(path) => path,
         other @ path::Candidate::Unstorable => {
             panic!("expected Valid test path for {raw:?}, got {other:?}")
         }
     }
 }
 
-pub(crate) mod archive;
 pub(crate) mod cli;
 pub(crate) mod config;
 pub(crate) mod error;

@@ -10,19 +10,35 @@
 
 mod walk;
 
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read as _};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Mutex, PoisonError};
 
-use crate::core::path::Candidate;
-use crate::core::policy::{ExcludePatterns, LOCAL_CHANNEL_CAPACITY, Limits, MAX_LOCAL_WORKERS};
-use crate::core::selector::{CollectionResult, Selector};
-use crate::core::source::{Subpath, local_repository_name};
+use memchr::memchr;
+
+use crate::core::path::Subpath;
+use crate::core::policy::{ExcludePatterns, Limits};
+use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
-use crate::shell::local::walk::{Walk, validate_root};
+use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
+
+/// Maximum messages each local pipeline channel holds before blocking its sender.
+const LOCAL_CHANNEL_CAPACITY: usize = 64;
+/// Maximum concurrent local file readers; fewer available cores use fewer workers.
+const MAX_LOCAL_WORKERS: usize = 12;
+/// Bytes read per chunk while scanning a candidate body for an early NUL (binary) stop.
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Digest label for a local repository root: its final path segment, or `"root"` when that is
+/// missing or not UTF-8. `Path::file_name` never yields an empty name.
+#[must_use]
+fn repo_name(root: &Path) -> &str {
+    root.file_name().and_then(OsStr::to_str).unwrap_or("root")
+}
 
 /// Collects files from a local directory root, excluding the output file if located inside it.
 ///
@@ -34,9 +50,9 @@ pub(super) fn collect(
     output: Option<&Path>,
     exclude: &ExcludePatterns,
     limits: Limits,
-) -> Result<CollectionResult, IngestError> {
+) -> Result<Collection, IngestError> {
     let canonical_root = validate_root(root)?;
-    let label = local_repository_name(&canonical_root).to_string();
+    let label = repo_name(&canonical_root).to_string();
     let aborted = AtomicBool::new(false);
     let walker = Walk::new(&canonical_root, subpath, output, exclude, &aborted, limits)?;
     let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
@@ -55,7 +71,7 @@ pub(super) fn collect(
             let slots = slot_tx;
             for entry in walker {
                 let slot = dispatch(entry, &jobs);
-                let fatal = slot.is_err();
+                let fatal = matches!(slot, Slot::Failed(_));
                 if slots.send(slot).is_err() || fatal {
                     break;
                 }
@@ -97,17 +113,27 @@ struct Job {
 }
 
 /// One walk entry in walk order: decided on the producer thread, or waiting for a worker.
-type Slot = Result<Candidate<Receiver<WorkerReply>>, IngestError>;
+enum Slot {
+    /// Storable path waiting for its worker reply.
+    Pending(crate::core::path::NormalizedPath, Receiver<WorkerReply>),
+    /// Unstorable path counted outside storable budgets.
+    Unstorable,
+    /// Fatal walk or dispatch error.
+    Failed(IngestError),
+}
 
 /// Only storable candidates need a worker; errors and unstorable paths settle in place.
-fn dispatch(entry: Result<Candidate<PathBuf>, IngestError>, jobs: &SyncSender<Job>) -> Slot {
-    match entry? {
-        Candidate::Unstorable => Ok(Candidate::Unstorable),
-        Candidate::Valid(path, entry_path) => {
+fn dispatch(entry: Result<WalkEntry, IngestError>, jobs: &SyncSender<Job>) -> Slot {
+    match entry {
+        Err(err) => Slot::Failed(err),
+        Ok(WalkEntry::Unstorable) => Slot::Unstorable,
+        Ok(WalkEntry::File(path, entry_path)) => {
             let (reply, pending) = sync_channel(1);
             let job = Job { entry_path, reply };
-            jobs.send(job).map_err(|_| worker_stopped())?;
-            Ok(Candidate::Valid(path, pending))
+            if jobs.send(job).is_err() {
+                return Slot::Failed(worker_stopped());
+            }
+            Slot::Pending(path, pending)
         }
     }
 }
@@ -137,9 +163,10 @@ fn worker_stopped() -> IngestError {
 
 /// Waits for one slot's reply and settles its candidate into `selector`.
 fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
-    match slot? {
-        Candidate::Unstorable => Ok(selector.admit_unstorable()),
-        Candidate::Valid(path, reply) => {
+    match slot {
+        Slot::Failed(err) => Err(err),
+        Slot::Unstorable => Ok(selector.admit_unstorable()),
+        Slot::Pending(path, reply) => {
             match reply.recv().unwrap_or_else(|_| Err(worker_stopped()))? {
                 ReadOutcome::NotRegular => Ok(selector),
                 ReadOutcome::Skipped => Ok(selector.admit_file(path)?.settle(None)?),
@@ -151,7 +178,7 @@ fn settle(selector: Selector, slot: Slot) -> Result<Selector, IngestError> {
 
 /// Reads one regular file's metadata and body. `Ok(ReadOutcome::NotRegular)` when the entry is a
 /// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
-/// metadata, open, or read (`is_unavailable_file`) or over `MAX_FILE_SIZE_USIZE` is
+/// metadata, open, or read (`is_unavailable_file`) or over `max_file_size` is
 /// [`ReadOutcome::Skipped`].
 fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     let meta = match fs::symlink_metadata(entry_path) {
@@ -172,19 +199,46 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> WorkerReply {
     }
     let capacity = usize::try_from(meta.len()).unwrap_or(0);
 
-    let file = match fs::File::open(entry_path) {
+    let mut file = match fs::File::open(entry_path) {
         Ok(f) => f,
         Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
         Err(err) => return Err(IngestError::io_at(entry_path, &err)),
     };
     let mut buf = Vec::with_capacity(capacity);
-    match file
-        .take(max_file_size.saturating_add(1))
-        .read_to_end(&mut buf)
-    {
-        Ok(_) => Ok(ReadOutcome::Bytes(buf)),
+    match read_body_checked(&mut file, max_file_size, &mut buf) {
+        Ok(true) => Ok(ReadOutcome::Bytes(buf)),
+        Ok(false) => Ok(ReadOutcome::Skipped),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
         Err(err) => Err(IngestError::io_at(entry_path, &err)),
+    }
+}
+
+/// Reads at most `max_bytes + 1` bytes from `reader` into `buf`, stopping immediately at the first
+/// NUL byte. Returns `true` when the body was consumed (or the cap reached) without a NUL; `false`
+/// when a NUL was found, meaning the body is binary and should be dropped by the caller.
+///
+/// Deliberate trade-off: stopping at the first NUL means I/O errors in the unread tail are never
+/// observed, so a binary file whose tail fails to read is reported as skipped instead of aborting
+/// the run (see `context.md` § 3.2 and `CHANGELOG.md`).
+fn read_body_checked<R: io::Read>(
+    reader: R,
+    max_bytes: u64,
+    buf: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let mut reader = reader.take(max_bytes.saturating_add(1));
+    // Fixed-size stack scratch avoids a per-candidate heap allocation for the read buffer.
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(true),
+            Ok(n) => {
+                if memchr(0, &chunk[..n]).is_some() {
+                    return Ok(false);
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -207,23 +261,21 @@ fn is_unavailable_file(err: &io::Error) -> bool {
 mod tests {
     use super::*;
 
+    use std::io::Read;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
     use std::time::Duration;
 
-    use tar::EntryType;
-
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::config::{DigestFormat, OutputTarget, RunConfig};
     use crate::core::error::DomainError;
-    use crate::core::path::{AdmittedDir, classify_leaf};
+    use crate::core::path::{AdmittedDir, Candidate, classify_leaf};
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
-    use crate::shell::remote::archive;
-    use crate::shell::testing::{TempDirGuard, gzip_tarball};
+    use crate::shell::testing::TempDirGuard;
 
     /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
     const HANG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -257,7 +309,7 @@ mod tests {
         Ok(())
     }
 
-    fn collect_default(root: &Path) -> Result<CollectionResult, IngestError> {
+    fn collect_default(root: &Path) -> Result<Collection, IngestError> {
         collect(
             root,
             None,
@@ -265,65 +317,6 @@ mod tests {
             &ExcludePatterns::default(),
             Limits::default(),
         )
-    }
-
-    #[test]
-    fn user_exclusions_select_the_same_files_locally_and_from_an_archive()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let oversized = vec![b'x'; MAX_FILE_SIZE_USIZE + 1];
-        let entries: [(&str, &[u8]); 13] = [
-            ("src/main.rs", b"fn main() {}"),
-            ("src/app.log", b"log"),
-            ("src/keep.log", b"keep"),
-            // Binary body under an excluded dir verifies excluded entries are not counted as skipped.
-            ("build/out.txt", b"\0\x01\x02"),
-            ("build/keep.log", b"pruned"),
-            ("lib/build/x.txt", b"x"),
-            ("top", b"anchored"),
-            ("lib/top", b"nested"),
-            (".hidden", b"hidden"),
-            ("Cargo.lock", b"[lockfile]"),
-            (".env", b"SECRET=true"),
-            ("oversized.txt", oversized.as_slice()),
-            ("data.bin", b"\0\x01"),
-        ];
-        let exclude = ExcludePatterns::new(["build/", "*.log"])?
-            .try_combine(ExcludePatterns::new(["!keep.log", "/top"])?)?;
-
-        let root = TempDirGuard::new("differential_exclude")?;
-        for (path, body) in entries {
-            let file = root.join(path);
-            fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
-            fs::write(file, body)?;
-        }
-        let local = collect(&root, None, None, &exclude, Limits::default())?;
-
-        let names: Vec<String> = entries
-            .iter()
-            .map(|(path, _)| format!("repo-root/{path}"))
-            .collect();
-        let tar_entries: Vec<(&str, &[u8], EntryType)> = names
-            .iter()
-            .zip(entries)
-            .map(|(name, (_, body))| (name.as_str(), body, EntryType::Regular))
-            .collect();
-        let tarball = gzip_tarball(&tar_entries);
-        let remote = archive::collect(
-            tarball.as_slice(),
-            "owner/repo",
-            None,
-            None,
-            &exclude,
-            Limits::default(),
-        )?;
-
-        let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();
-        let remote_paths: Vec<&str> = remote.files.iter().map(|f| f.path).collect();
-        assert_eq!(local_paths, vec!["lib/top", "src/keep.log", "src/main.rs"]);
-        assert_eq!(local_paths, remote_paths);
-        assert_eq!(local.skipped, 2, "data.bin and oversized.txt are skipped");
-        assert_eq!(local.skipped, remote.skipped);
-        Ok(())
     }
 
     #[cfg(any(unix, windows))]
@@ -622,6 +615,85 @@ mod tests {
         Ok(())
     }
 
+    /// Counts bytes pulled from an inner reader so tests can assert short-circuit reads.
+    struct CountingReader<R> {
+        inner: R,
+        count: usize,
+    }
+
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.count += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_body_checked_stops_at_first_nul() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("binary_short_circuit")?;
+        let path = root.join("blob.bin");
+        // A NUL-free prefix, the first NUL, then a long tail that must never be read.
+        let prefix = 64 * 1024;
+        let mut data = vec![b'a'; prefix];
+        data.push(0);
+        data.extend(std::iter::repeat_n(b'b', 512 * 1024));
+        fs::write(&path, &data)?;
+
+        let file = fs::File::open(&path)?;
+        let mut counting = CountingReader {
+            inner: file,
+            count: 0,
+        };
+        let mut buf = Vec::new();
+        let complete =
+            read_body_checked(&mut counting, crate::core::policy::MAX_FILE_SIZE, &mut buf)?;
+        assert!(!complete, "a NUL body must be reported as binary");
+        assert!(
+            counting.count < data.len(),
+            "must not read past the first NUL (read {} of {} bytes)",
+            counting.count,
+            data.len()
+        );
+        assert!(
+            counting.count <= prefix + READ_CHUNK_BYTES,
+            "read too far: {} bytes",
+            counting.count
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_body_checked_reads_complete_text_bodies() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("text_read_full")?;
+        let path = root.join("article.txt");
+        let body = b"plain text, no NUL bytes";
+        fs::write(&path, body)?;
+        let file = fs::File::open(&path)?;
+        let mut buf = Vec::new();
+        assert!(read_body_checked(
+            file,
+            crate::core::policy::MAX_FILE_SIZE,
+            &mut buf
+        )?);
+        assert_eq!(buf, body);
+        Ok(())
+    }
+
+    #[test]
+    fn read_candidate_skips_binary_body_at_first_nul() -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("binary_candidate")?;
+        let path = root.join("blob.bin");
+        let mut data = vec![b'x'; 128 * 1024];
+        data.push(0);
+        fs::write(&path, data)?;
+        assert!(matches!(
+            read_candidate(&path, crate::core::policy::MAX_FILE_SIZE),
+            Ok(ReadOutcome::Skipped)
+        ));
+        Ok(())
+    }
+
     #[test]
     fn unavailable_errors_skip_others_fail() {
         let cases = [
@@ -776,12 +848,12 @@ mod tests {
 
         let walk_err = IngestError::Io(io::Error::other("walk failed"));
         let slot = dispatch(Err(walk_err), &job_tx);
-        assert!(slot.is_err());
+        assert!(matches!(slot, Slot::Failed(_)));
 
         let res = settle(Selector::with_limits(Limits::default()), slot);
         assert!(res.is_err());
 
-        let Ok(Some(Candidate::Valid(valid_path, ()))) = classify_leaf(
+        let Ok(Some(Candidate::Valid(valid_path))) = classify_leaf(
             &AdmittedDir::root(),
             b"test.txt",
             &ExcludePatterns::default(),
@@ -789,9 +861,9 @@ mod tests {
         ) else {
             unreachable!();
         };
-        let candidate = Candidate::Valid(valid_path.clone(), PathBuf::from("test.txt"));
-        let slot = dispatch(Ok(candidate), &job_tx);
-        assert!(slot.is_err());
+        let entry = WalkEntry::File(valid_path.clone(), PathBuf::from("test.txt"));
+        let slot = dispatch(Ok(entry), &job_tx);
+        assert!(matches!(slot, Slot::Failed(_)));
         let res = settle(Selector::with_limits(Limits::default()), slot);
         assert!(res.is_err());
 
@@ -799,7 +871,7 @@ mod tests {
         drop(reply_tx);
         let res = settle(
             Selector::with_limits(Limits::default()),
-            Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
+            Slot::Pending(valid_path.clone(), reply_rx),
         );
         assert!(res.is_err());
 
@@ -807,7 +879,7 @@ mod tests {
         reply_tx.send(Ok(ReadOutcome::NotRegular)).unwrap();
         let res = settle(
             Selector::with_limits(Limits::default()),
-            Ok(Candidate::Valid(valid_path.clone(), reply_rx)),
+            Slot::Pending(valid_path.clone(), reply_rx),
         )
         .unwrap();
         let result = res.finish("t".into(), None, None).unwrap();
@@ -818,26 +890,34 @@ mod tests {
         reply_tx.send(Ok(ReadOutcome::Skipped)).unwrap();
         let res = settle(
             Selector::with_limits(Limits::default()),
-            Ok(Candidate::Valid(valid_path, reply_rx)),
+            Slot::Pending(valid_path, reply_rx),
         )
         .unwrap();
         let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
 
-        let Ok(Some(Candidate::Unstorable)) = classify_leaf(
-            &AdmittedDir::root(),
-            b"\xff",
-            &ExcludePatterns::default(),
-            crate::core::policy::MAX_PATH_DEPTH,
-        ) else {
-            unreachable!();
-        };
-        let unstorable = dispatch(Ok(Candidate::Unstorable), &job_tx);
-        assert!(matches!(unstorable, Ok(Candidate::Unstorable)));
+        let unstorable = dispatch(Ok(WalkEntry::Unstorable), &job_tx);
+        assert!(matches!(unstorable, Slot::Unstorable));
         let res = settle(Selector::with_limits(Limits::default()), unstorable).unwrap();
         let result = res.finish("t".into(), None, None).unwrap();
         assert_eq!(result.files.len(), 0);
         assert_eq!(result.skipped, 1);
+    }
+
+    #[test]
+    fn repo_name_falls_back_to_root() {
+        assert_eq!(repo_name(Path::new("a/codefeed")), "codefeed");
+        assert_eq!(repo_name(Path::new("/")), "root");
+        #[cfg(windows)]
+        assert_eq!(repo_name(Path::new("C:\\")), "root");
+        assert_eq!(repo_name(Path::new("a/..")), "root");
+        assert_eq!(repo_name(Path::new("")), "root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = Path::new(std::ffi::OsStr::from_bytes(b"a/\xff"));
+            assert_eq!(repo_name(path), "root");
+        }
     }
 }

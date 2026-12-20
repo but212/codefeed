@@ -1,17 +1,12 @@
 //! CLI execution: argument parsing, output formatting, and exit code mapping.
 
+use std::ffi::OsString;
 use std::fmt::Display;
-use std::io::{self, Write as _};
 
 use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
 use crate::core::config::OutputTarget;
 use crate::shell::ingest;
-use crate::shell::stdio::write_stderr_line;
-
-/// Writes one line to stdout. A closed stdout is not an error, so the failure is dropped.
-fn write_stdout_line(line: impl Display) {
-    let _ = writeln!(io::stdout().lock(), "{line}");
-}
+use crate::shell::io::{write_stderr_line, write_stdout_line};
 
 /// Executes the command-line interface entry point.
 ///
@@ -20,7 +15,7 @@ fn write_stdout_line(line: impl Display) {
 pub fn run_cli<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
-    T: Into<std::ffi::OsString>,
+    T: Into<OsString>,
 {
     let action = match parse(args) {
         Ok(action) => action,

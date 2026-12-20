@@ -1,17 +1,17 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
 use crate::core::config::{IngestReport, RunConfig};
-use crate::core::remote::RemoteTarget;
-use crate::core::render::render_collection;
+use crate::core::remote::api_base_url;
+use crate::core::render;
 use crate::core::source::Source;
 use crate::shell::error::IngestError;
 
 pub(crate) mod cli;
 pub(crate) mod error;
+mod io;
 mod local;
 mod output;
 mod remote;
-mod stdio;
 #[cfg(test)]
 mod testing;
 
@@ -32,20 +32,9 @@ fn ingest_from(
     config: &RunConfig,
     remote_api_base: Option<&str>,
 ) -> Result<IngestReport, IngestError> {
-    let resolved_output = output::resolve_output_target(&config.output)?;
+    let resolved_output = output::resolve(&config.output)?;
 
     let subpath = config.subpath.as_ref();
-    let collect_remote = |target: RemoteTarget<'_>, reference: Option<&str>| {
-        let base = remote_api_base.unwrap_or_else(|| target.provider().api_base_url());
-        remote::collect(
-            base,
-            target,
-            reference,
-            subpath,
-            &config.exclude,
-            config.limits,
-        )
-    };
     let collection = match &config.source {
         Source::Local(path) => local::collect(
             path,
@@ -54,29 +43,15 @@ fn ingest_from(
             &config.exclude,
             config.limits,
         )?,
-        Source::Github {
-            owner,
-            repo,
-            reference,
-        } => collect_remote(RemoteTarget::Github { owner, repo }, reference.as_deref())?,
-        Source::Gitlab {
-            namespace,
-            repo,
-            reference,
-        } => collect_remote(
-            RemoteTarget::Gitlab { namespace, repo },
-            reference.as_deref(),
-        )?,
-        Source::Codeberg {
-            owner,
-            repo,
-            reference,
-        } => collect_remote(RemoteTarget::Codeberg { owner, repo }, reference.as_deref())?,
+        Source::Remote(remote_source) => {
+            let base = remote_api_base.unwrap_or_else(|| api_base_url(remote_source.provider()));
+            remote::collect(base, remote_source, subpath, &config.exclude, config.limits)?
+        }
     };
 
     let included_files = collection.files.len();
     let skipped_files = collection.skipped;
-    let rendered = render_collection(&collection, config.format, config.limits.max_output_size)?;
+    let rendered = render::collection(&collection, config.format, config.limits.max_output_size)?;
     output::deliver(&resolved_output, &rendered.bytes)?;
 
     Ok(IngestReport {
@@ -99,9 +74,71 @@ mod tests {
 
     use crate::core::config::{DigestFormat, OutputTarget};
     use crate::core::error::{DomainError, ErrorDetail};
-    use crate::core::remote::{Auth, RemoteProvider, api_error};
-    use crate::core::source::GitRef;
+    use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE_USIZE};
+    use crate::core::remote::{Auth, api_error};
+    use crate::core::source::{GitRef, RemoteProvider, RepoName, RepoOwner};
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
+
+    #[test]
+    fn user_exclusions_select_the_same_files_locally_and_from_an_archive()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let oversized = vec![b'x'; MAX_FILE_SIZE_USIZE + 1];
+        let entries: [(&str, &[u8]); 13] = [
+            ("src/main.rs", b"fn main() {}"),
+            ("src/app.log", b"log"),
+            ("src/keep.log", b"keep"),
+            // Binary body under an excluded dir verifies excluded entries are not counted as skipped.
+            ("build/out.txt", b"\0\x01\x02"),
+            ("build/keep.log", b"pruned"),
+            ("lib/build/x.txt", b"x"),
+            ("top", b"anchored"),
+            ("lib/top", b"nested"),
+            (".hidden", b"hidden"),
+            ("Cargo.lock", b"[lockfile]"),
+            (".env", b"SECRET=true"),
+            ("oversized.txt", oversized.as_slice()),
+            ("data.bin", b"\0\x01"),
+        ];
+        let exclude = ExcludePatterns::new(["build/", "*.log"])?
+            .try_combine(ExcludePatterns::new(["!keep.log", "/top"])?)?;
+
+        let root = TempDirGuard::new("differential_exclude")?;
+        for (path, body) in entries {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().ok_or("entry has a parent")?)?;
+            fs::write(file, body)?;
+        }
+        let local = local::collect(&root, None, None, &exclude, Limits::default())?;
+
+        let names: Vec<String> = entries
+            .iter()
+            .map(|(path, _)| format!("repo-root/{path}"))
+            .collect();
+        let tar_entries: Vec<(&str, &[u8], EntryType)> = names
+            .iter()
+            .zip(entries)
+            .map(|(name, (_, body))| (name.as_str(), body, EntryType::Regular))
+            .collect();
+        let tarball = gzip_tarball(&tar_entries);
+        let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&tarball));
+        let owner = RepoOwner::new("owner")?;
+        let repo = RepoName::new("repo")?;
+        let target = crate::core::source::RemoteSource::Github {
+            owner,
+            repo,
+            reference: None,
+        };
+        let remote = remote::collect(&server.url(""), &target, None, &exclude, Limits::default())?;
+        server.join();
+
+        let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();
+        let remote_paths: Vec<&str> = remote.files.iter().map(|f| f.path).collect();
+        assert_eq!(local_paths, vec!["lib/top", "src/keep.log", "src/main.rs"]);
+        assert_eq!(local_paths, remote_paths);
+        assert_eq!(local.skipped, 2, "data.bin and oversized.txt are skipped");
+        assert_eq!(local.skipped, remote.skipped);
+        Ok(())
+    }
 
     #[test]
     fn ingest_report_output_keeps_the_requested_path() -> Result<(), Box<dyn std::error::Error>> {

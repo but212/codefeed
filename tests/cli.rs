@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 mod temp_dir;
 use temp_dir::TempDirGuard;
 
-fn run(args: &[&str]) -> Output {
+fn run(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codefeed"))
         .args(args)
         .output()
@@ -188,11 +188,11 @@ fn accepts_non_utf8_local_source_and_output_paths() -> Result<(), Box<dyn Error>
     fs::create_dir_all(&source)?;
     fs::write(source.join("visible.txt"), "visible")?;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-        .arg(&source)
-        .arg("--output")
-        .arg(&output_path)
-        .output()?;
+    let output = run([
+        source.as_os_str(),
+        OsStr::new("--output"),
+        output_path.as_os_str(),
+    ]);
 
     assert!(output.status.success(), "output: {output:?}");
     assert!(output_path.is_file());
@@ -206,11 +206,7 @@ fn help_after_non_utf8_source_exits_successfully() {
     use std::os::unix::ffi::OsStringExt;
 
     let source = OsString::from_vec(b"source-\xff".to_vec());
-    let output = Command::new(env!("CARGO_BIN_EXE_codefeed"))
-        .arg(source)
-        .arg("--help")
-        .output()
-        .expect("CLI process should start");
+    let output = run([source.as_os_str(), OsStr::new("--help")]);
 
     assert!(output.status.success(), "output: {output:?}");
     assert_eq!(
@@ -267,7 +263,7 @@ FILE: src/nested/deep/mod.rs
 pub mod deep;
 
 ";
-    let text = run(&[root, "-o", "-", "-f", "text"]);
+    let text = run([root, "-o", "-", "-f", "text"]);
     assert!(text.status.success(), "output: {text:?}");
     assert_eq!(text.stdout, expected_text.as_bytes());
 
@@ -293,7 +289,7 @@ pub mod deep;
 </files>
 </repository>
 "#;
-    let xml = run(&[root, "-o", "-", "-f", "xml"]);
+    let xml = run([root, "-o", "-", "-f", "xml"]);
     assert!(xml.status.success(), "output: {xml:?}");
     assert_eq!(xml.stdout, expected_xml.as_bytes());
     Ok(())

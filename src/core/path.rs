@@ -1,12 +1,15 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
+use std::ffi::OsStr;
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::Deref;
+use std::path::{self, Path};
 use std::str;
 
 use memchr::memchr;
 
 use crate::core::error::DomainError;
-use crate::core::policy::{ExcludePatterns, MAX_PATH_BYTES, is_ignored_filename};
+use crate::core::policy::{ExcludePatterns, MAX_PATH_BYTES, is_sensitive_filename};
 
 /// Non-empty, normalized slash-separated relative UTF-8 path of at most `MAX_PATH_BYTES` bytes (I-03).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -20,18 +23,92 @@ impl Deref for NormalizedPath {
     }
 }
 
-/// Candidate path outcome from classification, optionally carrying a read body (I-03).
+/// Candidate path outcome from classification (I-03).
 ///
-/// An entry is either a storable path (with `()` at classification, a local path for dispatch, or a worker reply receiver in local pipeline slots)
-/// or an unstorable entry (non-UTF-8 or exceeding `MAX_PATH_BYTES`) counted as skipped outside storable budgets.
+/// An entry is either a storable path or an unstorable entry (non-UTF-8 or exceeding `MAX_PATH_BYTES`)
+/// counted as skipped outside storable budgets.
 /// Ignored entries (hidden, conventional noise, sensitive patterns, or empty/root) are represented by `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Candidate<B = ()> {
+pub(crate) enum Candidate {
     /// Normalized relative UTF-8 path within `MAX_PATH_BYTES`.
-    Valid(NormalizedPath, B),
+    Valid(NormalizedPath),
     /// Path that is not hidden/ignored but cannot be stored, because it is non-UTF-8 or longer
     /// than `MAX_PATH_BYTES`. Counted as skipped without occupying storable candidate slots.
     Unstorable,
+}
+
+/// Validated relative directory subpath for structural root scoping (`I-07`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Subpath(String);
+
+impl Subpath {
+    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
+    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
+    /// segments.
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
+        let raw = value.into();
+        if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(DomainError::invalid_source(
+                "--path must be a relative slash-separated path without control characters",
+            ));
+        }
+        let mut segments = Vec::new();
+        for seg in raw.split('/') {
+            if seg == ".." {
+                return Err(DomainError::invalid_source("invalid --path subpath"));
+            }
+            if !seg.is_empty() && seg != "." {
+                segments.push(seg);
+            }
+        }
+        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
+            return Err(DomainError::invalid_source("invalid --path subpath"));
+        }
+        let normalized_len =
+            segments.iter().map(|seg| seg.len()).sum::<usize>() + segments.len() - 1;
+        if normalized_len == raw.len() {
+            Ok(Self(raw))
+        } else {
+            Ok(Self(segments.join("/")))
+        }
+    }
+
+    /// Validates that every subpath segment is a single normal path component on Windows
+    /// (rejecting drive prefixes such as `C:`).
+    #[cfg(windows)]
+    pub(crate) fn validate_local(&self) -> Result<(), DomainError> {
+        for segment in self.split('/') {
+            let mut components = std::path::Path::new(segment).components();
+            if !matches!(
+                (components.next(), components.next()),
+                (Some(std::path::Component::Normal(_)), None)
+            ) {
+                return Err(DomainError::invalid_source(format!(
+                    "invalid --path subpath: {self}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Deref for Subpath {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Display for Subpath {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(&self.0)
+    }
 }
 
 /// A directory whose ancestors passed structural and exclusion checks.
@@ -41,19 +118,8 @@ pub(crate) enum Candidate<B = ()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AdmittedDir {
     depth: usize,
-    path: DirPath,
-}
-
-const _: () = assert!(size_of::<AdmittedDir>() <= 4 * size_of::<usize>());
-
-/// Directory path representation: unified when valid UTF-8 without `\` within `MAX_PATH_BYTES`,
-/// diverging only on `\`, invalid UTF-8, or path budget overflow.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DirPath {
-    /// Stores `"a/b/"` (or `""` at root); `match_prefix` is `&s[..s.len().saturating_sub(1)]`.
-    Unified(String),
-    /// Diverged `(match_prefix, output)` pair, boxed so `AdmittedDir` stays within 4 words.
-    Diverged(Box<(String, Option<String>)>),
+    match_prefix: String,
+    output_prefix: Option<String>,
 }
 
 /// Extends an output prefix with directory segment `name`, returning `None` on invalid UTF-8
@@ -74,28 +140,8 @@ impl AdmittedDir {
     pub(crate) const fn root() -> Self {
         Self {
             depth: 0,
-            path: DirPath::Unified(String::new()),
-        }
-    }
-
-    /// Number of admitted ancestor directories beneath the root.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn depth(&self) -> usize {
-        self.depth
-    }
-
-    fn match_prefix(&self) -> &str {
-        match &self.path {
-            DirPath::Unified(s) => &s[..s.len().saturating_sub(1)],
-            DirPath::Diverged(pair) => &pair.0,
-        }
-    }
-
-    fn output_prefix(&self) -> Option<&str> {
-        match &self.path {
-            DirPath::Unified(s) => Some(s),
-            DirPath::Diverged(pair) => pair.1.as_deref(),
+            match_prefix: String::new(),
+            output_prefix: Some(String::new()),
         }
     }
 }
@@ -117,37 +163,12 @@ pub(crate) fn admit_dir(
     if !is_valid_segment(name) {
         return None;
     }
-    let path = match dir.path {
-        DirPath::Unified(mut s) => {
-            if let Ok(segment) = str::from_utf8(name)
-                && !segment.contains('\\')
-                && s.len() + segment.len() < MAX_PATH_BYTES
-            {
-                s.push_str(segment);
-                if exclude.is_dir_ignored(&s) {
-                    return None;
-                }
-                s.push('/');
-                DirPath::Unified(s)
-            } else {
-                let mut match_prefix = s.clone();
-                if match_prefix.ends_with('/') {
-                    match_prefix.pop();
-                }
-                let match_prefix = exclude.advance(match_prefix, name)?;
-                let output = advance_output_prefix(Some(s), name);
-                DirPath::Diverged(Box::new((match_prefix, output)))
-            }
-        }
-        DirPath::Diverged(mut pair) => {
-            pair.0 = exclude.advance(pair.0, name)?;
-            pair.1 = advance_output_prefix(pair.1, name);
-            DirPath::Diverged(pair)
-        }
-    };
+    let match_prefix = exclude.advance(dir.match_prefix, name)?;
+    let output_prefix = advance_output_prefix(dir.output_prefix, name);
     Some(AdmittedDir {
         depth: dir.depth + 1,
-        path,
+        match_prefix,
+        output_prefix,
     })
 }
 
@@ -170,10 +191,10 @@ pub(crate) fn classify_leaf(
     if !is_valid_segment(name) {
         return Ok(None);
     }
-    if exclude.excludes_leaf(parent.match_prefix(), name) {
+    if exclude.excludes_leaf(&parent.match_prefix, name) {
         return Ok(None);
     }
-    if is_ignored_filename(name) {
+    if is_sensitive_filename(name) {
         return Ok(None);
     }
     if parent.depth > max_path_depth {
@@ -182,13 +203,13 @@ pub(crate) fn classify_leaf(
         ));
     }
 
-    if let (Some(prefix), Ok(segment)) = (parent.output_prefix(), str::from_utf8(name))
+    if let (Some(prefix), Ok(segment)) = (parent.output_prefix.as_deref(), str::from_utf8(name))
         && prefix.len() + segment.len() <= MAX_PATH_BYTES
     {
         let mut s = String::with_capacity(prefix.len() + segment.len());
         s.push_str(prefix);
         s.push_str(segment);
-        return Ok(Some(Candidate::Valid(NormalizedPath(s), ())));
+        return Ok(Some(Candidate::Valid(NormalizedPath(s))));
     }
 
     Ok(Some(Candidate::Unstorable))
@@ -217,6 +238,38 @@ pub(crate) fn classify_segments<'a>(
         }
     }
     Ok(None)
+}
+
+/// Returns the parent directory of `path`, or `.` when `path` is a bare filename.
+#[must_use]
+pub(crate) fn output_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Splits an output file path into `(parent_dir, file_name)`, rejecting directory-suffixed paths
+/// (`out/`, `out/.`) or paths without a filename component.
+pub(crate) fn split_output_path(path: &Path) -> Result<(&Path, &OsStr), DomainError> {
+    // `Path::file_name()` strips trailing separators and `.`, so check raw bytes first.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let trimmed = bytes
+        .strip_suffix(b".")
+        .filter(|prefix| {
+            prefix
+                .last()
+                .is_some_and(|&b| path::is_separator(char::from(b)))
+        })
+        .unwrap_or(bytes);
+    let has_dir_syntax = trimmed
+        .last()
+        .is_some_and(|&b| path::is_separator(char::from(b)));
+
+    let file_name = (!has_dir_syntax)
+        .then(|| path.file_name())
+        .flatten()
+        .ok_or_else(|| DomainError::usage("output path has no filename"))?;
+    Ok((output_parent_dir(path), file_name))
 }
 
 #[cfg(test)]
@@ -264,7 +317,7 @@ mod tests {
             assert!(
                 matches!(
                     classify(MAX_PATH_BYTES),
-                    Ok(Some(Candidate::Valid(path, ()))) if path.len() == MAX_PATH_BYTES
+                    Ok(Some(Candidate::Valid(path))) if path.len() == MAX_PATH_BYTES
                 ),
                 "prefix {prefix:?}: at the limit"
             );
@@ -283,19 +336,15 @@ mod tests {
     fn classification_corpus_is_stable() {
         // Pins the observable outcome of every check, including check order, the depth window, and the
         // trailing separator of non-UTF-8 prefixes. Both the archive and the local walk rely on it.
-        fn segs<'a>(parts: &[&'a [u8]]) -> Vec<&'a [u8]> {
-            parts.to_vec()
-        }
         fn deep(n: usize, tail: &[u8]) -> Vec<&[u8]> {
             std::iter::repeat_n(b"d".as_slice(), n)
                 .chain(std::iter::once(tail))
                 .collect()
         }
         let valid = |p: &str| -> Result<Option<Candidate>, ()> {
-            Ok(Some(Candidate::Valid(NormalizedPath(p.into()), ())))
+            Ok(Some(Candidate::Valid(NormalizedPath(p.into()))))
         };
-        let nonutf8 =
-            |_identity: &[u8]| -> Result<Option<Candidate>, ()> { Ok(Some(Candidate::Unstorable)) };
+        let unstorable = || -> Result<Option<Candidate>, ()> { Ok(Some(Candidate::Unstorable)) };
         let ignored = || -> Result<Option<Candidate>, ()> { Ok(None) };
         let depth_err = || -> Result<Option<Candidate>, ()> { Err(()) };
 
@@ -315,52 +364,71 @@ mod tests {
         let mut excluded_past_depth = vec![b"build".as_slice()];
         excluded_past_depth.extend(deep(max + 1, b"file.txt"));
         let max_dir = "d".repeat(MAX_PATH_BYTES);
-        let max_dir_identity = format!("{max_dir}/f");
 
         let cases = vec![
-            (segs(&[b"src", b"main.rs"]), &exclude, valid("src/main.rs")),
-            (segs(&[b".git", b"config"]), &exclude, ignored()),
-            (segs(&[b"src", b".hid", b"x.rs"]), &exclude, ignored()),
-            (segs(&[b"build", b"main.rs"]), &exclude, ignored()),
-            (segs(&[b"src", b"build", b"x.txt"]), &exclude, ignored()),
-            (segs(&[b"src", b"a.log"]), &exclude, ignored()),
-            (segs(&[b"top", b"x.rs"]), &exclude, ignored()),
             (
-                segs(&[b"sub", b"top", b"x.rs"]),
+                vec![b"src".as_slice(), b"main.rs"],
+                &exclude,
+                valid("src/main.rs"),
+            ),
+            (vec![b".git".as_slice(), b"config"], &exclude, ignored()),
+            (
+                vec![b"src".as_slice(), b".hid", b"x.rs"],
+                &exclude,
+                ignored(),
+            ),
+            (vec![b"build".as_slice(), b"main.rs"], &exclude, ignored()),
+            (
+                vec![b"src".as_slice(), b"build", b"x.txt"],
+                &exclude,
+                ignored(),
+            ),
+            (vec![b"src".as_slice(), b"a.log"], &exclude, ignored()),
+            (vec![b"top".as_slice(), b"x.rs"], &exclude, ignored()),
+            (
+                vec![b"sub".as_slice(), b"top", b"x.rs"],
                 &exclude,
                 valid("sub/top/x.rs"),
             ),
-            (segs(&[b"src", b"build"]), &exclude, valid("src/build")),
-            (segs(&[b"src", b"Cargo.lock"]), &exclude, ignored()),
             (
-                segs(&[b"src", b"\xff\xfe", b"main.rs"]),
+                vec![b"src".as_slice(), b"build"],
                 &exclude,
-                nonutf8(b"src/\xff\xfe/main.rs"),
+                valid("src/build"),
             ),
-            (segs(&[b"\xff", b"x.rs"]), &exclude, nonutf8(b"\xff/x.rs")),
+            (vec![b"src".as_slice(), b"Cargo.lock"], &exclude, ignored()),
             (
-                segs(&[b"src", b"\xff.rs"]),
+                vec![b"src".as_slice(), b"\xff\xfe", b"main.rs"],
                 &exclude,
-                nonutf8(b"src/\xff.rs"),
+                unstorable(),
             ),
-            (segs(&[b"a", b"b", b"c.rs"]), &none, valid("a/b/c.rs")),
+            (vec![b"\xff".as_slice(), b"x.rs"], &exclude, unstorable()),
+            (vec![b"src".as_slice(), b"\xff.rs"], &exclude, unstorable()),
             (
-                segs(&[b"a", b"b", b"\xff", b"x.rs"]),
+                vec![b"a".as_slice(), b"b", b"c.rs"],
                 &none,
-                nonutf8(b"a/b/\xff/x.rs"),
+                valid("a/b/c.rs"),
             ),
             (
-                segs(&[b"a", b"\xff", b"b", b"c.rs"]),
+                vec![b"a".as_slice(), b"b", b"\xff", b"x.rs"],
                 &none,
-                nonutf8(b"a/\xff/b/c.rs"),
+                unstorable(),
             ),
-            (segs(&[b"\xff", b"build", b"x"]), &exclude, ignored()),
-            (segs(&[b"build", b"\xff"]), &exclude, ignored()),
-            (segs(&[b"\xff", b"a.log"]), &exclude, ignored()),
-            (segs(&[b"\xff.log"]), &exclude, ignored()),
-            (segs(&[b"\xff", b"id_rsa"]), &none, ignored()),
             (
-                segs(&[b"docs\\secret.md"]),
+                vec![b"a".as_slice(), b"\xff", b"b", b"c.rs"],
+                &none,
+                unstorable(),
+            ),
+            (
+                vec![b"\xff".as_slice(), b"build", b"x"],
+                &exclude,
+                ignored(),
+            ),
+            (vec![b"build".as_slice(), b"\xff"], &exclude, ignored()),
+            (vec![b"\xff".as_slice(), b"a.log"], &exclude, ignored()),
+            (vec![b"\xff.log".as_slice()], &exclude, ignored()),
+            (vec![b"\xff".as_slice(), b"id_rsa"], &none, ignored()),
+            (
+                vec![b"docs\\secret.md".as_slice()],
                 &exclude,
                 valid("docs\\secret.md"),
             ),
@@ -375,28 +443,61 @@ mod tests {
             (excluded_past_depth.clone(), &exclude, ignored()),
             (excluded_past_depth, &none, depth_err()),
             // A sensitive name is ignored even when its final segment is not UTF-8.
-            (segs(&[b"dir", b"id_rsa\xff.key"]), &none, ignored()),
-            (segs(&[b"secret\xff.key"]), &none, ignored()),
-            (segs(&[b"dir", b"credentials\xff"]), &none, ignored()),
-            (segs(&[b"notes\xff.txt"]), &none, nonutf8(b"notes\xff.txt")),
+            (vec![b"dir".as_slice(), b"id_rsa\xff.key"], &none, ignored()),
+            (vec![b"secret\xff.key".as_slice()], &none, ignored()),
+            (
+                vec![b"dir".as_slice(), b"credentials\xff"],
+                &none,
+                ignored(),
+            ),
+            (vec![b"notes\xff.txt".as_slice()], &none, unstorable()),
             // Noise names match exactly: an invalid byte makes `Cargo.lock` a different name.
-            (
-                segs(&[b"Cargo.lock\xff"]),
-                &none,
-                nonutf8(b"Cargo.lock\xff"),
-            ),
+            (vec![b"Cargo.lock\xff".as_slice()], &none, unstorable()),
             // A directory segment at `MAX_PATH_BYTES` makes `DirPrefix` unstorable.
-            (
-                segs(&[max_dir.as_bytes(), b"f"]),
-                &none,
-                nonutf8(max_dir_identity.as_bytes()),
-            ),
+            (vec![max_dir.as_bytes(), b"f"], &none, unstorable()),
         ];
         for (segments, exclude, expected) in cases {
             let joined = segments.join(&b'/');
             let actual = classify_path_segments(&joined, exclude)
                 .map_err(|err| assert!(matches!(err, DomainError::InvalidMetadata(_))));
             assert_eq!(actual, expected, "segments: {segments:?}");
+        }
+    }
+
+    #[test]
+    fn subpath_validates_and_normalizes_segments() {
+        assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
+        assert_eq!(
+            Subpath::new("a/b/c")
+                .unwrap()
+                .split('/')
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        let long = "a".repeat(5000);
+        assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
+
+        for rejected in [
+            "",
+            "   ",
+            "/",
+            ".",
+            "./.",
+            "..",
+            "crates/../core",
+            "crates/..",
+            "a/../../b",
+            "/crates/core",
+            "crates\\core",
+            "crates\0core",
+            "crates\ncore",
+            "crates\x7fcore",
+        ] {
+            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
         }
     }
 
@@ -435,7 +536,7 @@ mod tests {
                 let joined = segments.join(&b'/');
                 let result = classify_path_segments(&joined, &ExcludePatterns::default());
                 match result {
-                    Ok(Some(Candidate::Valid(path, ()))) => {
+                    Ok(Some(Candidate::Valid(path))) => {
                         let expected: Vec<&str> = kept
                             .iter()
                             .map(|seg| str::from_utf8(seg).expect("valid candidates are UTF-8"))

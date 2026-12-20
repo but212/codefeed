@@ -3,11 +3,11 @@
 use crate::core::error::DomainError;
 use crate::core::source::GitRef;
 
-fn trim_json_ws_start(input: &str) -> &str {
+fn trim_json_whitespace_start(input: &str) -> &str {
     input.trim_start_matches([' ', '\t', '\r', '\n'])
 }
 
-fn trim_json_ws(input: &str) -> &str {
+fn trim_json_whitespace(input: &str) -> &str {
     input.trim_matches([' ', '\t', '\r', '\n'])
 }
 
@@ -20,8 +20,8 @@ fn trim_json_ws(input: &str) -> &str {
 pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> {
     let invalid = || DomainError::invalid_metadata("invalid repository metadata JSON");
     let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
-    let mut rest = trim_json_ws_start(text);
-    rest = trim_json_ws_start(rest.strip_prefix('{').ok_or_else(invalid)?);
+    let mut rest = trim_json_whitespace_start(text);
+    rest = trim_json_whitespace_start(rest.strip_prefix('{').ok_or_else(invalid)?);
     if rest.starts_with('}') {
         return Err(DomainError::invalid_metadata(
             "missing default_branch in repository metadata",
@@ -31,8 +31,8 @@ pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> 
     let mut found: Option<GitRef> = None;
     loop {
         let (key, after_key) = parse_json_string(rest).ok_or_else(invalid)?;
-        rest = trim_json_ws_start(
-            trim_json_ws_start(after_key)
+        rest = trim_json_whitespace_start(
+            trim_json_whitespace_start(after_key)
                 .strip_prefix(':')
                 .ok_or_else(invalid)?,
         );
@@ -45,15 +45,15 @@ pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> 
             found = Some(GitRef::new(branch).map_err(|_| {
                 DomainError::invalid_metadata("invalid default_branch in repository metadata")
             })?);
-            rest = trim_json_ws_start(after_val);
+            rest = trim_json_whitespace_start(after_val);
         } else {
-            rest = trim_json_ws_start(skip_json_value(rest).ok_or_else(invalid)?);
+            rest = trim_json_whitespace_start(skip_json_value(rest).ok_or_else(invalid)?);
         }
 
         if let Some(next) = rest.strip_prefix(',') {
-            rest = trim_json_ws_start(next);
+            rest = trim_json_whitespace_start(next);
         } else if let Some(after_obj) = rest.strip_prefix('}') {
-            if !trim_json_ws(after_obj).is_empty() {
+            if !trim_json_whitespace(after_obj).is_empty() {
                 return Err(invalid());
             }
             return found.ok_or_else(|| {
@@ -81,20 +81,20 @@ fn parse_json_string(input: &str) -> Option<(String, &str)> {
                     'r' => out.push('\r'),
                     't' => out.push('\t'),
                     'u' => {
-                        let code = parse_hex4(&mut chars)?;
+                        let code = parse_hex_u16(&mut chars)?;
                         if (0xD800..=0xDBFF).contains(&code) {
                             let (_, b) = chars.next()?;
                             let (_, u) = chars.next()?;
                             if b != '\\' || u != 'u' {
                                 return None;
                             }
-                            let low = parse_hex4(&mut chars)?;
+                            let low = parse_hex_u16(&mut chars)?;
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return None;
                             }
-                            let cp = 0x1_0000
+                            let code_point = 0x1_0000
                                 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            out.push(char::from_u32(cp)?);
+                            out.push(char::from_u32(code_point)?);
                         } else {
                             out.push(char::from_u32(u32::from(code))?);
                         }
@@ -109,7 +109,7 @@ fn parse_json_string(input: &str) -> Option<(String, &str)> {
     None
 }
 
-fn parse_hex4(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
+fn parse_hex_u16(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
     let mut val = 0_u16;
     for _ in 0..4 {
         let (_, ch) = chars.next()?;
@@ -129,25 +129,25 @@ fn skip_json_value(input: &str) -> Option<&str> {
     let mut rest = input;
     let mut stack = Vec::new();
     'value: loop {
-        rest = trim_json_ws_start(rest);
+        rest = trim_json_whitespace_start(rest);
         match rest.as_bytes().first()? {
             b'"' => {
                 let (_, after) = parse_json_string(rest)?;
                 rest = after;
             }
             b'{' => {
-                rest = trim_json_ws_start(&rest[1..]);
+                rest = trim_json_whitespace_start(&rest[1..]);
                 if let Some(after) = rest.strip_prefix('}') {
                     rest = after;
                 } else {
                     let (_, after_key) = parse_json_string(rest)?;
-                    rest = trim_json_ws_start(after_key).strip_prefix(':')?;
+                    rest = trim_json_whitespace_start(after_key).strip_prefix(':')?;
                     stack.push(Container::Object);
                     continue 'value;
                 }
             }
             b'[' => {
-                rest = trim_json_ws_start(&rest[1..]);
+                rest = trim_json_whitespace_start(&rest[1..]);
                 if let Some(after) = rest.strip_prefix(']') {
                     rest = after;
                 } else {
@@ -170,11 +170,11 @@ fn skip_json_value(input: &str) -> Option<&str> {
             let Some(&container) = stack.last() else {
                 return Some(rest);
             };
-            rest = trim_json_ws_start(rest);
+            rest = trim_json_whitespace_start(rest);
             match (container, rest.as_bytes().first()?) {
                 (Container::Object, b',') => {
-                    let (_, after_key) = parse_json_string(trim_json_ws_start(&rest[1..]))?;
-                    rest = trim_json_ws_start(after_key).strip_prefix(':')?;
+                    let (_, after_key) = parse_json_string(trim_json_whitespace_start(&rest[1..]))?;
+                    rest = trim_json_whitespace_start(after_key).strip_prefix(':')?;
                     continue 'value;
                 }
                 (Container::Array, b',') => {
