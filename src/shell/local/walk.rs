@@ -6,7 +6,6 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec;
 
 use ignore::gitignore::Gitignore;
@@ -68,7 +67,6 @@ pub(super) enum WalkEntry {
 pub(super) struct Walk<'a> {
     output: Option<&'a ResolvedFile>,
     exclude: &'a ExcludePatterns,
-    aborted: &'a AtomicBool,
     limits: Limits,
     ancestor_rules: Vec<Gitignore>,
     frames: Vec<Frame>,
@@ -90,7 +88,6 @@ impl<'a> Walk<'a> {
         subpath: Option<&Subpath>,
         output: Option<&'a ResolvedFile>,
         exclude: &'a ExcludePatterns,
-        aborted: &'a AtomicBool,
         limits: Limits,
     ) -> Result<Self, IngestError> {
         let mut ancestor_rules = Vec::new();
@@ -131,7 +128,6 @@ impl<'a> Walk<'a> {
         Ok(Self {
             output,
             exclude,
-            aborted,
             limits,
             ancestor_rules,
             frames,
@@ -143,8 +139,7 @@ impl Iterator for Walk<'_> {
     type Item = Result<WalkEntry, IngestError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Check cancellation even between entries that never yield a slot.
-        while !self.frames.is_empty() && !self.aborted.load(Ordering::Relaxed) {
+        while !self.frames.is_empty() {
             let top = self.frames.len() - 1;
             let Some(entry) = self.frames[top].entries.next() else {
                 self.frames.pop();
@@ -284,8 +279,6 @@ mod tests {
     use crate::core::{DomainError, MAX_FILE_SIZE_USIZE};
     use crate::shell::testing::{TempDirGuard, symlink_file};
     use ignore::WalkBuilder;
-
-    static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
     /// Nested rules, negation, anchoring, directory-only patterns, pruning, BOM, and an invalid glob.
     /// `build/` and `sub/cache/` hold non-UTF-8 `.gitignore` files that must never be read.
@@ -533,27 +526,6 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_walk_does_not_open_a_directory_after_its_last_candidate()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = TempDirGuard::new("walk_cancelled")?;
-        fs::write(root.join("a.txt"), "first candidate")?;
-        fs::create_dir(root.join("z"))?;
-        // No more candidates will be yielded. Reading the tail is observable only via this error.
-        fs::write(root.join("z/.gitignore"), b"\xff\n")?;
-
-        let exclude = ExcludePatterns::default();
-        let aborted = AtomicBool::new(false);
-        let mut walk = Walk::new(&root, None, None, &exclude, &aborted, Limits::default())?;
-        let first = walk.next().expect("first file is yielded")?;
-        assert!(
-            matches!(first, WalkEntry::Valid { entry_path: path, .. } if path == root.join("a.txt"))
-        );
-        aborted.store(true, Ordering::Relaxed);
-        assert!(walk.next().is_none());
-        Ok(())
-    }
-
-    #[test]
     fn gitignore_is_read_once_per_directory() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempDirGuard::new("gitignore_read_once")?;
         fs::create_dir(root.join("sub"))?;
@@ -692,14 +664,7 @@ mod tests {
         subpath: Option<&Subpath>,
         exclude: &'a ExcludePatterns,
     ) -> Result<Walk<'a>, IngestError> {
-        Walk::new(
-            root,
-            subpath,
-            None,
-            exclude,
-            &NOT_CANCELLED,
-            Limits::default(),
-        )
+        Walk::new(root, subpath, None, exclude, Limits::default())
     }
 
     #[test]
@@ -762,9 +727,9 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let drive = Subpath::new("C:").unwrap();
+            let nested_drive = Subpath::new("a/C:").unwrap();
             assert!(matches!(
-                walk_with(&root, Some(&drive), &exclude),
+                walk_with(&root, Some(&nested_drive), &exclude),
                 Err(IngestError::Domain(DomainError::InvalidSource(_)))
             ));
         }

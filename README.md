@@ -69,7 +69,7 @@ codefeed -- -my-directory
 
 ## Output
 
-- **Buffered delivery**: Collection and rendering finish in memory before anything is emitted; failures produce no digest.
+- **Atomic/buffered delivery**: Collection finishes before rendering; file output (`-o <PATH>`) streams to a temporary file and atomically replaces the target on success, while stdout (`-o -`) buffers in memory. Failures produce no digest.
   - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> file(s), <N> skipped, ~<N> token(s))` to stdout (`<PATH>` as given).
   - **Stream** (`-o -`): Digest to stdout, summary to stderr (a downstream write failure can leave a partial stream).
 - **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources; `Repository: https://gitlab.com/{namespace}/{repo}` for GitLab sources; `Repository: https://codeberg.org/{owner}/{repo}` for Codeberg sources. When `--path` is set, emits `Subpath: <path>` (text) or `subpath="<path>"` on `<repository>` (XML).

@@ -9,8 +9,14 @@ mod remote;
 #[cfg(test)]
 mod testing;
 
-use crate::core::{IngestReport, RunConfig, Source, provider_api_base_url, render_collection};
+use std::io::Write;
+
+use crate::core::{
+    IngestReport, RunConfig, Source, provider_api_base_url, render_collection,
+    render_collection_with,
+};
 use crate::shell::error::IngestError;
+use crate::shell::output::ResolvedOutput;
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -49,9 +55,22 @@ fn ingest_from(
 
     let included_files = collection.len();
     let skipped_files = collection.skipped();
-    let (rendered_bytes, estimated_tokens) =
-        render_collection(&collection, config.format, config.limits.max_output_size)?;
-    output::deliver(&resolved_output, &rendered_bytes)?;
+    let estimated_tokens = match &resolved_output {
+        ResolvedOutput::File(file) => output::deliver_file(file, |writer| {
+            render_collection_with(
+                &collection,
+                config.format,
+                config.limits.max_output_size,
+                |chunk| writer.write_all(chunk),
+            )
+        })?,
+        ResolvedOutput::Stdout => {
+            let (rendered_bytes, tokens) =
+                render_collection(&collection, config.format, config.limits.max_output_size)?;
+            output::deliver_stdout(&rendered_bytes)?;
+            tokens
+        }
+    };
 
     Ok(IngestReport {
         included_files,

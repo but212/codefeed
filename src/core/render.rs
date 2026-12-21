@@ -1,5 +1,6 @@
 //! Digest rendering (text and XML), token estimation, and output size cap enforcement.
 
+use std::convert::Infallible;
 use std::ops::Range;
 
 use crate::core::config::DigestFormat;
@@ -9,47 +10,135 @@ use crate::core::selector::{Collection, output_too_large_error};
 /// Fast byte-level token heuristic constant for English text and source code.
 const ASCII_BYTES_PER_TOKEN: usize = 4;
 
-/// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
-#[must_use]
-fn estimate_tokens(bytes: &[u8]) -> usize {
-    if bytes.is_empty() {
-        return 0;
-    }
-    let (mut ascii_bytes, mut non_ascii_chars) = (0usize, 0usize);
-    for &b in bytes {
-        if b.is_ascii() {
-            ascii_bytes += 1;
-        } else if b >= 0xC0 {
-            non_ascii_chars += 1;
+/// Failure from streaming digest rendering: either the output budget overflowed or the caller's
+/// sink returned an error.
+#[derive(Debug)]
+pub(crate) enum RenderError<E> {
+    Domain(DomainError),
+    Sink(E),
+}
+
+enum SinkErr<E> {
+    Overflow,
+    Sink(E),
+}
+
+/// Associative byte-level token estimator across arbitrary chunk boundaries.
+#[derive(Clone, Copy, Default)]
+struct TokenCounter {
+    ascii_bytes: usize,
+    non_ascii_chars: usize,
+    saw_any: bool,
+}
+
+impl TokenCounter {
+    fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        self.saw_any = true;
+        for &b in bytes {
+            if b.is_ascii() {
+                self.ascii_bytes += 1;
+            } else if b >= 0xC0 {
+                self.non_ascii_chars += 1;
+            }
         }
     }
 
-    let ascii_tokens = ascii_bytes / ASCII_BYTES_PER_TOKEN;
-    let total = ascii_tokens + non_ascii_chars;
-    total.max(1)
-}
-
-/// Appends `slice` to `buf` when it fits within `limit`, returning `None` on overflow.
-fn push_bounded(buf: &mut Vec<u8>, limit: u64, slice: impl AsRef<[u8]>) -> Option<()> {
-    let slice = slice.as_ref();
-    let remaining = limit.saturating_sub(buf.len() as u64);
-    if (slice.len() as u64) > remaining {
-        return None;
+    const fn finish(self) -> usize {
+        if !self.saw_any {
+            return 0;
+        }
+        let total = (self.ascii_bytes / ASCII_BYTES_PER_TOKEN) + self.non_ascii_chars;
+        if total == 0 { 1 } else { total }
     }
-    buf.extend_from_slice(slice);
-    Some(())
 }
 
-/// Renders collected files into `(bytes, estimated_tokens)`, enforcing `max_output_size` and estimating tokens.
+/// Pre-charges every emitted slice against `limit` before invoking `sink`, updating `tokens` only
+/// for accepted slices.
+struct BoundedSink<F> {
+    sink: F,
+    written: u64,
+    limit: u64,
+    tokens: TokenCounter,
+}
+
+impl<F, E> BoundedSink<F>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
+    fn new(limit: u64, sink: F) -> Self {
+        Self {
+            sink,
+            written: 0,
+            limit,
+            tokens: TokenCounter::default(),
+        }
+    }
+
+    fn push(&mut self, slice: impl AsRef<[u8]>) -> Result<(), SinkErr<E>> {
+        let bytes = slice.as_ref();
+        let remaining = self.limit.saturating_sub(self.written);
+        if (bytes.len() as u64) > remaining {
+            return Err(SinkErr::Overflow);
+        }
+        (self.sink)(bytes).map_err(SinkErr::Sink)?;
+        self.written += bytes.len() as u64;
+        self.tokens.push(bytes);
+        Ok(())
+    }
+}
+
+/// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
+#[cfg(test)]
+#[must_use]
+fn estimate_tokens(bytes: &[u8]) -> usize {
+    let mut counter = TokenCounter::default();
+    counter.push(bytes);
+    counter.finish()
+}
+
+/// Streams collected files into `sink`, enforcing `max_output_size` and returning the estimated
+/// token count.
 ///
 /// # Output Size Invariant
 ///
 /// 1. `Selector::push_file` checks the stored-byte total against `max_output_size` early.
-/// 2. [`collection`] fails fast when `total_bytes() > max_output_size` (rendering can only grow bytes).
-/// 3. The bounded `push_bounded` writer enforces `max_output_size` during rendering.
+/// 2. [`collection_with`] fails fast when `total_bytes() > max_output_size` (rendering can only grow bytes).
+/// 3. [`BoundedSink`] checks remaining budget *before* forwarding each slice to `sink`.
 ///
 /// Soundness requires `rendered_bytes >= raw_bytes` (`files.total_bytes()`): text adds framing/headers/tree,
 /// and XML escapes or sanitizes bytes without shrinking length.
+///
+/// # Errors
+///
+/// Returns [`RenderError::Domain`] with [`DomainError::OutputTooLarge`] if output exceeds
+/// `max_output_size`, or [`RenderError::Sink`] if `sink` returns an error.
+pub(crate) fn collection_with<E>(
+    collection: &Collection,
+    format: DigestFormat,
+    max_output_size: u64,
+    sink: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<usize, RenderError<E>> {
+    if u64::try_from(collection.total_bytes()).unwrap_or(u64::MAX) > max_output_size {
+        return Err(RenderError::Domain(output_too_large_error(
+            max_output_size,
+            collection.iter(),
+        )));
+    }
+    let mut out = BoundedSink::new(max_output_size, sink);
+    render_digest(&mut out, collection, format).map_err(|err| match err {
+        SinkErr::Overflow => {
+            RenderError::Domain(output_too_large_error(max_output_size, collection.iter()))
+        }
+        SinkErr::Sink(e) => RenderError::Sink(e),
+    })?;
+    Ok(out.tokens.finish())
+}
+
+/// Renders collected files into an in-memory buffer `(bytes, estimated_tokens)`, enforcing
+/// `max_output_size`.
 ///
 /// # Errors
 ///
@@ -74,91 +163,90 @@ pub(crate) fn collection(
         .saturating_add(extra)
         .min(max_capacity);
     let mut buf = Vec::with_capacity(capacity);
-    render_digest(&mut buf, max_output_size, collection, format)
-        .ok_or_else(|| output_too_large_error(max_output_size, collection.iter()))?;
-    let estimated_tokens = estimate_tokens(&buf);
+    let estimated_tokens = collection_with(collection, format, max_output_size, |chunk| {
+        buf.extend_from_slice(chunk);
+        Ok::<(), Infallible>(())
+    })
+    .map_err(|err| match err {
+        RenderError::Domain(domain) => domain,
+        RenderError::Sink(never) => match never {},
+    })?;
     Ok((buf, estimated_tokens))
 }
 
-fn render_digest(
-    buf: &mut Vec<u8>,
-    limit: u64,
+fn render_digest<F, E>(
+    out: &mut BoundedSink<F>,
     collection: &Collection,
     format: DigestFormat,
-) -> Option<()> {
+) -> Result<(), SinkErr<E>>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
     let subpath = collection.subpath().map(std::ops::Deref::deref);
     match format {
         DigestFormat::Text => {
-            push_bounded(buf, limit, "Repository: ")?;
-            write_escaped(buf, limit, collection.label(), &HEADER_ESCAPE)?;
-            push_bounded(buf, limit, "\n")?;
+            out.push("Repository: ")?;
+            write_escaped(out, collection.label(), &HEADER_ESCAPE)?;
+            out.push("\n")?;
             for (prefix, value) in [
                 ("Revision: ", collection.revision()),
                 ("Subpath: ", subpath),
             ] {
                 if let Some(val) = value {
-                    push_bounded(buf, limit, prefix)?;
-                    write_escaped(buf, limit, val, &HEADER_ESCAPE)?;
-                    push_bounded(buf, limit, "\n")?;
+                    out.push(prefix)?;
+                    write_escaped(out, val, &HEADER_ESCAPE)?;
+                    out.push("\n")?;
                 }
             }
-            push_bounded(buf, limit, "Files: ")?;
-            push_bounded(buf, limit, collection.len().to_string())?;
-            push_bounded(buf, limit, "\nSkipped: ")?;
-            push_bounded(buf, limit, collection.skipped().to_string())?;
-            push_bounded(buf, limit, "\n\nDirectory structure:\n")?;
-            render_tree(buf, limit, collection, &HEADER_ESCAPE)?;
-            push_bounded(buf, limit, "\nFiles:\n\n")?;
+            out.push("Files: ")?;
+            out.push(collection.len().to_string())?;
+            out.push("\nSkipped: ")?;
+            out.push(collection.skipped().to_string())?;
+            out.push("\n\nDirectory structure:\n")?;
+            render_tree(out, collection, &HEADER_ESCAPE)?;
+            out.push("\nFiles:\n\n")?;
             for file in collection.iter() {
-                push_bounded(
-                    buf,
-                    limit,
-                    "==================================================\nFILE: ",
-                )?;
-                write_escaped(buf, limit, file.path, &HEADER_ESCAPE)?;
-                push_bounded(
-                    buf,
-                    limit,
-                    "\n==================================================\n\n",
-                )?;
+                out.push("==================================================\nFILE: ")?;
+                write_escaped(out, file.path, &HEADER_ESCAPE)?;
+                out.push("\n==================================================\n\n")?;
                 if !file.content.is_empty() {
-                    push_bounded(buf, limit, file.content.as_bytes())?;
+                    out.push(file.content.as_bytes())?;
                     if !file.content.ends_with('\n') {
-                        push_bounded(buf, limit, "\n")?;
+                        out.push("\n")?;
                     }
-                    push_bounded(buf, limit, "\n")?;
+                    out.push("\n")?;
                 }
             }
-            Some(())
+            Ok(())
         }
         DigestFormat::Xml => {
-            push_bounded(buf, limit, "<repository name=\"")?;
-            write_escaped(buf, limit, collection.label(), &XML_SINGLE_LINE_ESCAPE)?;
+            out.push("<repository name=\"")?;
+            write_escaped(out, collection.label(), &XML_SINGLE_LINE_ESCAPE)?;
             for (attr, value) in [
                 ("\" revision=\"", collection.revision()),
                 ("\" subpath=\"", subpath),
             ] {
                 if let Some(val) = value {
-                    push_bounded(buf, limit, attr)?;
-                    write_escaped(buf, limit, val, &XML_SINGLE_LINE_ESCAPE)?;
+                    out.push(attr)?;
+                    write_escaped(out, val, &XML_SINGLE_LINE_ESCAPE)?;
                 }
             }
-            push_bounded(buf, limit, "\">\n<directory_structure>\n")?;
-            render_tree(buf, limit, collection, &XML_TREE_ESCAPE)?;
-            push_bounded(buf, limit, "</directory_structure>\n<files>\n")?;
+            out.push("\">\n<directory_structure>\n")?;
+            render_tree(out, collection, &XML_TREE_ESCAPE)?;
+            out.push("</directory_structure>\n<files>\n")?;
             for file in collection.iter() {
-                push_bounded(buf, limit, "<file path=\"")?;
-                write_escaped(buf, limit, file.path, &XML_SINGLE_LINE_ESCAPE)?;
-                push_bounded(buf, limit, "\">\n")?;
+                out.push("<file path=\"")?;
+                write_escaped(out, file.path, &XML_SINGLE_LINE_ESCAPE)?;
+                out.push("\">\n")?;
                 if !file.content.is_empty() {
-                    write_escaped(buf, limit, file.content, &XML_BODY_ESCAPE)?;
+                    write_escaped(out, file.content, &XML_BODY_ESCAPE)?;
                     if !file.content.ends_with('\n') {
-                        push_bounded(buf, limit, "\n")?;
+                        out.push("\n")?;
                     }
                 }
-                push_bounded(buf, limit, "</file>\n")?;
+                out.push("</file>\n")?;
             }
-            push_bounded(buf, limit, "</files>\n</repository>\n")
+            out.push("</files>\n</repository>\n")
         }
     }
 }
@@ -284,12 +372,14 @@ fn find_special(bytes: &[u8], mut i: usize, escape_table: &[Escape; 256]) -> usi
     }
     i
 }
-fn write_escaped(
-    buf: &mut Vec<u8>,
-    limit: u64,
+fn write_escaped<F, E>(
+    out: &mut BoundedSink<F>,
     value: &str,
     escape_table: &[Escape; 256],
-) -> Option<()> {
+) -> Result<(), SinkErr<E>>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
     let bytes = value.as_bytes();
     let mut last = 0;
     let mut i = 0;
@@ -309,12 +399,12 @@ fn write_escaped(
         } else {
             (tag.replacement(), 1)
         };
-        push_bounded(buf, limit, &bytes[last..i])?;
-        push_bounded(buf, limit, repl)?;
+        out.push(&bytes[last..i])?;
+        out.push(repl)?;
         i += width;
         last = i;
     }
-    push_bounded(buf, limit, &bytes[last..])
+    out.push(&bytes[last..])
 }
 
 const TREE_BRANCH: &str = "├── ";
@@ -323,16 +413,17 @@ const TREE_VERTICAL: &str = "│   ";
 const TREE_SPACE: &str = "    ";
 
 /// Renders the tree of pre-sorted files using the caller's escape lookup table.
-fn render_tree(
-    buf: &mut Vec<u8>,
-    limit: u64,
+fn render_tree<F, E>(
+    out: &mut BoundedSink<F>,
     collection: &Collection,
     escape_table: &[Escape; 256],
-) -> Option<()> {
+) -> Result<(), SinkErr<E>>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
     let mut prefix = String::new();
     render_level(
-        buf,
-        limit,
+        out,
         collection,
         0..collection.len(),
         0,
@@ -341,15 +432,17 @@ fn render_tree(
     )
 }
 
-fn render_level(
-    buf: &mut Vec<u8>,
-    limit: u64,
+fn render_level<F, E>(
+    out: &mut BoundedSink<F>,
     collection: &Collection,
     range: Range<usize>,
     offset: usize,
     prefix: &mut String,
     escape_table: &[Escape; 256],
-) -> Option<()> {
+) -> Result<(), SinkErr<E>>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
     let mut i = range.start;
     while i < range.end {
         let first_path = collection.path_at(i);
@@ -366,17 +459,16 @@ fn render_level(
         let end = i;
         let is_last = end == range.end;
 
-        push_bounded(buf, limit, prefix.as_str())?;
-        push_bounded(buf, limit, if is_last { TREE_LAST } else { TREE_BRANCH })?;
-        write_escaped(buf, limit, name, escape_table)?;
+        out.push(prefix.as_str())?;
+        out.push(if is_last { TREE_LAST } else { TREE_BRANCH })?;
+        write_escaped(out, name, escape_table)?;
 
         if is_dir {
-            push_bounded(buf, limit, b"/\n")?;
+            out.push(b"/\n")?;
             let saved_len = prefix.len();
             prefix.push_str(if is_last { TREE_SPACE } else { TREE_VERTICAL });
             render_level(
-                buf,
-                limit,
+                out,
                 collection,
                 start..end,
                 offset + name.len() + 1,
@@ -385,11 +477,11 @@ fn render_level(
             )?;
             prefix.truncate(saved_len);
         } else {
-            push_bounded(buf, limit, b"\n")?;
+            out.push(b"\n")?;
         }
     }
 
-    Some(())
+    Ok(())
 }
 
 /// Returns the path component at `offset` and whether `/` follows it.
@@ -467,7 +559,13 @@ mod tests {
         for format in [DigestFormat::Text, DigestFormat::Xml] {
             let render_at = |limit: u64| {
                 let mut buf = Vec::new();
-                render_digest(&mut buf, limit, &collection, format).map(|()| buf)
+                let mut out = BoundedSink::new(limit, |chunk| {
+                    buf.extend_from_slice(chunk);
+                    Ok::<(), Infallible>(())
+                });
+                render_digest(&mut out, &collection, format)
+                    .ok()
+                    .map(|()| buf)
             };
             let full = render_at(u64::MAX).expect("unlimited render succeeds");
             assert!(
@@ -719,7 +817,11 @@ fn main() {\n\tprintln!(\"hello\");\r\n}
 
     fn escape_with(escape_table: &[Escape; 256], value: &str) -> String {
         let mut buf = Vec::new();
-        write_escaped(&mut buf, MAX_OUTPUT_SIZE, value, escape_table).unwrap();
+        let mut out = BoundedSink::new(MAX_OUTPUT_SIZE, |chunk| {
+            buf.extend_from_slice(chunk);
+            Ok::<(), Infallible>(())
+        });
+        write_escaped(&mut out, value, escape_table).ok().unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -914,7 +1016,11 @@ fn main() {\n\tprintln!(\"hello\");\r\n}
         let collection =
             collection_with_subpath(label, revision, None, files, skipped).expect("valid fixture");
         let mut buf = Vec::new();
-        render_digest(&mut buf, MAX_OUTPUT_SIZE, &collection, format)?;
+        let mut out = BoundedSink::new(MAX_OUTPUT_SIZE, |chunk| {
+            buf.extend_from_slice(chunk);
+            Ok::<(), Infallible>(())
+        });
+        render_digest(&mut out, &collection, format).ok()?;
         Some(String::from_utf8(buf).unwrap())
     }
 
@@ -1097,7 +1203,13 @@ FILE: newline.txt
                 .collect();
             let collection = collection_with_subpath("repo", None, None, &records, 0).unwrap();
             let mut buf = Vec::new();
-            render_tree(&mut buf, MAX_OUTPUT_SIZE, &collection, &[Escape::Pass; 256]).unwrap();
+            let mut out = BoundedSink::new(MAX_OUTPUT_SIZE, |chunk| {
+                buf.extend_from_slice(chunk);
+                Ok::<(), Infallible>(())
+            });
+            render_tree(&mut out, &collection, &[Escape::Pass; 256])
+                .ok()
+                .unwrap();
             assert_eq!(std::str::from_utf8(&buf).unwrap(), expected);
         }
     }
@@ -1123,5 +1235,51 @@ FILE: newline.txt
     #[should_panic(expected = "out of bounds")]
     fn component_at_offset_panics_when_offset_passes_the_path() {
         let _ = component_at_offset("root_file.txt", 100);
+    }
+
+    #[test]
+    fn token_counter_is_invariant_across_chunk_splits() {
+        let sample = "Hello 안녕하세요! 1234\n🦀rust".as_bytes();
+        let expected = estimate_tokens(sample);
+        for split in 0..=sample.len() {
+            let mut counter = TokenCounter::default();
+            counter.push(&sample[..split]);
+            counter.push(&sample[split..]);
+            assert_eq!(counter.finish(), expected, "split {split}");
+        }
+        let mut empty = TokenCounter::default();
+        empty.push(b"");
+        empty.push(b"");
+        assert_eq!(empty.finish(), 0);
+    }
+
+    #[test]
+    fn collection_with_propagates_sink_errors_and_checks_limit_before_sink() {
+        let files = [FileRecord {
+            path: "a.txt",
+            content: "hello",
+        }];
+        let collection = collection_with_subpath("repo", None, None, &files, 0).unwrap();
+
+        let err = collection_with(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE, |_| {
+            Err("disk full")
+        });
+        assert!(matches!(err, Err(RenderError::Sink("disk full"))));
+
+        let mut received = 0usize;
+        let overflow = collection_with(
+            &collection,
+            DigestFormat::Text,
+            collection.total_bytes() as u64,
+            |chunk| {
+                received += chunk.len();
+                Ok::<(), Infallible>(())
+            },
+        );
+        assert!(matches!(
+            overflow,
+            Err(RenderError::Domain(DomainError::OutputTooLarge(_)))
+        ));
+        assert!(received <= collection.total_bytes());
     }
 }

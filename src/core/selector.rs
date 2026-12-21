@@ -127,15 +127,23 @@ fn top_largest<'a>(
     entries: impl IntoIterator<Item = (&'a str, usize)>,
     limit: usize,
 ) -> Vec<(&'a str, usize)> {
+    if limit == 0 {
+        return Vec::new();
+    }
     let cmp =
         |a: &(&'a str, usize), b: &(&'a str, usize)| b.1.cmp(&a.1).then_with(|| cmp_path(a.0, b.0));
-    let mut items: Vec<_> = entries.into_iter().collect();
-    if items.len() > limit {
-        items.select_nth_unstable_by(limit, cmp);
-        items.truncate(limit);
+    let mut top: Vec<(&'a str, usize)> = Vec::with_capacity(limit);
+    for item in entries {
+        if top.len() == limit && cmp(&item, &top[limit - 1]).is_ge() {
+            continue;
+        }
+        let pos = top.partition_point(|existing| cmp(existing, &item).is_le());
+        if top.len() == limit {
+            top.pop();
+        }
+        top.insert(pos, item);
     }
-    items.sort_by(cmp);
-    items
+    top
 }
 
 /// Owned buffer guaranteed NUL-free by construction; every appended chunk is scanned once.

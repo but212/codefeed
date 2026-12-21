@@ -20,10 +20,20 @@ impl Subpath {
     /// # Errors
     ///
     /// Returns [`DomainError::InvalidSource`] if `value` is empty, absolute (starts with `/` or
-    /// `\`), contains NUL or ASCII control characters, or contains `..` segments.
+    /// `\`, or a Windows drive prefix), contains NUL or ASCII control characters, or contains `..`
+    /// segments.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let raw = value.into();
         if raw.starts_with(['/', '\\']) || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(DomainError::invalid_source(
+                "--path must be a relative path without control characters",
+            ));
+        }
+        #[cfg(windows)]
+        if matches!(
+            std::path::Path::new(&raw).components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
             return Err(DomainError::invalid_source(
                 "--path must be a relative path without control characters",
             ));
@@ -267,6 +277,11 @@ mod tests {
             "crates\ncore",
             "crates\x7fcore",
         ] {
+            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
+        }
+
+        #[cfg(windows)]
+        for rejected in ["C:", "C:foo", "C:/Windows", r"C:\Windows"] {
             assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
         }
     }
