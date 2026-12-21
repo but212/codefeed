@@ -18,12 +18,11 @@
 //!
 //! ```no_run
 //! use std::path::PathBuf;
-//! use codefeed::{ingest, DigestFormat, OutputTarget, RunConfig, Source};
+//! use codefeed::{ingest, OutputTarget, RunConfig, Source};
 //!
 //! let config = RunConfig::new(
 //!     Source::Local(PathBuf::from(".")),
 //!     OutputTarget::Stdout,
-//!     DigestFormat::Text,
 //! );
 //!
 //! let report = ingest(&config).expect("ingestion succeeded");
@@ -33,13 +32,12 @@
 pub(crate) mod core;
 pub(crate) mod shell;
 
-pub use core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
-pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
-pub use core::path::Subpath;
-pub use core::policy::{ExcludePatterns, Limits};
-pub use core::remote::RemoteApiError;
-pub use core::source::{GitRef, GitlabNamespace, RemoteSource, RepoName, RepoOwner, Source};
-pub use shell::error::IngestError;
+pub use core::{
+    DigestFormat, DomainError, ErrorDetail, ExcludePatterns, GitRef, GitlabNamespace, IngestReport,
+    LimitExceededError, Limits, OutputTarget, RemoteApiError, RemoteHost, RemoteSource, RunConfig,
+    Source, Subpath, UrlSegment,
+};
+pub use shell::error::{IngestError, IoError};
 pub use shell::ingest;
 
 #[doc(hidden)]

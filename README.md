@@ -70,24 +70,24 @@ codefeed -- -my-directory
 ## Output
 
 - **Buffered delivery**: Collection and rendering finish in memory before anything is emitted; failures produce no digest.
-  - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)` to stdout (`<PATH>` as given).
+  - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> file(s), <N> skipped, ~<N> token(s))` to stdout (`<PATH>` as given).
   - **Stream** (`-o -`): Digest to stdout, summary to stderr (a downstream write failure can leave a partial stream).
 - **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources; `Repository: https://gitlab.com/{namespace}/{repo}` for GitLab sources; `Repository: https://codeberg.org/{owner}/{repo}` for Codeberg sources. When `--path` is set, emits `Subpath: <path>` (text) or `subpath="<path>"` on `<repository>` (XML).
-- **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with full XML 1.0 escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
-- **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [`src/core/policy/mod.rs`](src/core/policy/mod.rs) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
+- **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with minimal XML 1.0-conforming escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
+- **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [`src/core/render.rs`](src/core/render.rs) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
 - **Exit status**: `0` on success, help, version, or broken stdout pipe; `1` on usage or ingest error.
 
 ## What Is Included
 
 Every entry falls into one of three disjoint outcomes ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)):
 
-- **Excluded** (dropped silently, omitted from skipped counts, never read): Non-regular entries (symlinks, etc.) and path/name-only exclusions — hidden segments (`.`-prefixed, excluding source root) and dependency lockfiles (both re-includable via `--exclude '!<pattern>'`), sensitive credential/key names including `.env*` ([`src/core/policy/mod.rs`](src/core/policy/mod.rs)), in-tree `.gitignore` (local only), and `--exclude`. Filtering never inspects file contents; keep secrets in ordinary-named files out via `.gitignore` or `--exclude` ([`SECURITY.md`](SECURITY.md#non-goals)).
+- **Excluded** (dropped silently, omitted from skipped counts, never read): Non-regular entries (symlinks, etc.) and path/name-only exclusions — hidden segments (`.`-prefixed, excluding source root) and dependency lockfiles (both re-includable via `--exclude '!<pattern>'`), sensitive credential/key names including `.env*` ([`src/core/policy.rs`](src/core/policy.rs)), in-tree `.gitignore` (local only), and `--exclude`. Filtering never inspects file contents; keep secrets in ordinary-named files out via `.gitignore` or `--exclude` ([`SECURITY.md`](SECURITY.md#non-goals)).
 - **Skipped** (counted in summary): Regular files failing per-entry checks — exceeding `MAX_FILE_SIZE` or `MAX_PATH_BYTES`, non-UTF-8 paths, binary (NUL) or invalid UTF-8 contents, or unreadable/locked files.
 - **Included**: All remaining valid UTF-8 regular files.
 
 ## Limits
 
-Values and enforcement: [`src/core/policy/mod.rs`](src/core/policy/mod.rs). Timeouts and retries: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts).
+Values and enforcement: [`src/core/policy.rs`](src/core/policy.rs). Timeouts and retries: [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **Per-entry limits skip** (counted in summary): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
 - **Structural, archive, and global limits abort** the run: `MAX_PATH_DEPTH` (when a non-ignored candidate is reached), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT` (error lists largest directories), `MAX_OUTPUT_SIZE` (error lists largest files), `MAX_ARCHIVE_HEADER_BYTES` (even for entries that would be excluded), and `MAX_ARCHIVE_BYTES`.

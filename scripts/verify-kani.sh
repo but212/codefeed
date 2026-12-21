@@ -13,7 +13,7 @@ case "$(uname -s)" in
       exit 1
     fi
     win_pwd="$(cygpath -w "$PWD")"
-    exec wsl.exe bash -lc "cd \"\$(wslpath '$win_pwd')\" && bash scripts/verify-kani.sh"
+    exec wsl.exe bash -lc 'cd "$(wslpath "$1")" && shift && bash scripts/verify-kani.sh "$@"' _ "$win_pwd" "$@"
     ;;
 esac
 

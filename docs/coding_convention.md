@@ -32,7 +32,8 @@ Referentially transparent and pure: no I/O, clock, environment, network, `crate:
 
 1. `Display::fmt(&self, f: &mut Formatter<'_>)`.
 2. Local `let mut` variables and owned value parameters (`mut self`, `mut val`).
-3. Internal dependency buffers unobservable through APIs (e.g. `ignore::gitignore::Gitignore` inside opaque `IgnoreRules` in `policy/exclude.rs`).
+3. Internal dependency buffers unobservable through APIs.
+4. `&mut` parameters on private functions confined to a single `src/core/` module.
 
 ### 3.2 `src/shell/` (Imperative Shell)
 
@@ -42,16 +43,16 @@ Encapsulates all I/O and process boundaries. Drives candidate traversal, worker 
 
 Parse untrusted input at the boundary into valid-by-construction types (enums/newtypes over sentinels, linear typestates, closed value transitions, immutable invariant wrappers).
 
-- **`#[must_use]`:** Required on phase types (`Selector`, `Collection`, `RenderedDigest`, `BoundedBuffer`, `SortedFiles`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
+- **`#[must_use]`:** Required on phase types (`Selector`, `Collection`) and pure non-mutating query functions (omitted on `Result`; `clippy::double_must_use`).
 - **Limit Relations:** Enforce via `const _: () = { assert!(...); };`.
 
 ### 3.4 Cohesion and Coupling
 
 A module is a direct child of `src/core/` or `src/shell/`. Precedence on conflict: purity (§ 3.1) > coupling > cohesion > size.
 
-- **Boundary-Driven Modularization:** Split modules by architectural boundary—effect/failure domain, invariant/typestate ownership, SSOT authority, or external protocol/format—rather than by feature or algorithm step. Keep shared invariants and private representations in one module; never split a module if doing so creates a cycle or forces `pub(crate)`/`pub(super)` leakage. Subdirectories (`dir/mod.rs`) are permitted only when an independent dependency or protocol axis forms a strict DAG (e.g. `policy/exclude.rs`, `remote/{client,archive}.rs`, `local/walk.rs`).
-- **Coupling & Visibility:** Acyclic DAG, single rule owner ([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)), no hollow indirection (single-impl traits or pass-through wrappers in `src/core/`), and minimal visibility (`unreachable_pub`). Import from defining modules (except directory facade re-exports in `policy/` and `remote/`) and use `crate::` paths (no `super::super`).
-- **Single-Caller Items:** Move `pub(crate)`/`pub(super)` items with one caller file into that caller (exempt: `src/core/policy/`, same-directory helpers, `shell` -> `core` calls, `src/lib.rs` exports).
+- **Boundary-Driven Modularization:** Split modules by architectural boundary—effect/failure domain, invariant/typestate ownership, SSOT authority, or external protocol/format—rather than by feature or algorithm step. Keep shared invariants and private representations in one module; never split a module if doing so creates a cycle or forces `pub(crate)`/`pub(super)` leakage. Subdirectories (`dir/mod.rs`) are permitted only when an independent dependency or protocol axis forms a strict DAG (e.g. `remote/{client,archive}.rs`, `local/walk.rs`).
+- **Coupling & Visibility:** Acyclic DAG, single rule owner ([`src/core/policy.rs`](../src/core/policy.rs)), no hollow indirection (single-impl traits or pass-through wrappers in `src/core/`), and minimal visibility (`unreachable_pub`). All `src/core/` submodules stay private (`mod`), and `src/shell/` and `src/lib.rs` import exclusively from the `crate::core::*` facade in [`src/core/mod.rs`](../src/core/mod.rs) (`#[cfg(test)]` re-exports limited to SSOT constants/helpers needed by shell tests). Use `crate::` paths (no `super::super`).
+- **Single-Caller Items:** Move `pub(crate)`/`pub(super)` items with one caller file into that caller (exempt: `src/core/policy.rs`, same-directory helpers, `shell` -> `core` calls, `src/lib.rs` exports).
 - **Review Thresholds:** Fan-out `>5` internal modules (`src/core/`) or `>6` (`src/shell/`); file size `>400` non-test lines is a review signal only, never a reason to split across an invariant boundary.
 - **Checks:** `grep` over `src/` for direction, `super::super`, and visibility; import graph for cycles and fan-out.
 

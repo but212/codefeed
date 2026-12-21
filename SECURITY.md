@@ -13,7 +13,7 @@ Only the latest release receives security fixes.
 
 | # | Threat | Mitigation |
 | :--- | :--- | :--- |
-| T1 | Secret disclosure in digest | Path/name exclusion ([`src/core/policy/mod.rs`](src/core/policy/mod.rs)). Content is not scanned (see Non-Goals). |
+| T1 | Secret disclosure in digest | Path/name exclusion ([`src/core/policy.rs`](src/core/policy.rs)). Content is not scanned (see Non-Goals). |
 | T2 | Resource exhaustion | Size, count, depth, and path limits; bounded reads and channels; timeouts ([`context.md`](context.md) § 3.2, § 4). |
 | T3 | Credential forwarding across origins | Origin validation; redirects strip authorization headers ([`context.md`](context.md) `I-06`). |
 | T4 | Injection into terminals, XML, or LLM boundaries | Contextual output escaping ([`context.md`](context.md) `I-04`, § 3.2). XML isolates file bodies; text isolates headers/paths while emitting bodies verbatim. |

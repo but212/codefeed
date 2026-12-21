@@ -5,14 +5,29 @@ use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 use crate::core::error::{DomainError, sanitize_single_line};
 use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::Source;
+use crate::core::source::{GitRef, Source};
 
-pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...";
+pub(crate) const HELP: &str = "\
+Usage: codefeed <SOURCE> [options]
+
+Arguments:
+  <SOURCE>                path or repository URL to ingest; may appear anywhere
+
+Options:
+  -o, --output <PATH|->    write digest to <PATH> (default: digest.txt) or stdout (-)
+  -r, --ref <REF>          git revision to check out for remote sources
+  -p, --path <SUBPATH>     ingest only a relative subdirectory of the source
+  -f, --format <text|xml>  serialize digest as text (default) or XML
+  -x, --exclude <PATTERN>  exclude matching paths; repeatable, order preserved
+  -h, --help               print this help and exit
+  -V, --version            print version and exit
+  --                       treat every following argument as <SOURCE>";
 
 /// Text printed for `-V` and `--version`.
 pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 const STDOUT_ARG: &str = "-";
+const DEFAULT_OUTPUT_FILE: &str = "digest.txt";
 
 /// Action determined by parsing command-line arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,7 +40,7 @@ pub(crate) enum CliAction {
     Run(Box<RunConfig>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Flag {
     Output,
     Reference,
@@ -36,7 +51,7 @@ enum Flag {
 
 /// Option values folded in argument order. A repeated flag keeps its last value, except `--exclude`,
 /// whose patterns accumulate in the order given.
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Parsed {
     source: Option<OsString>,
     output: Option<OsString>,
@@ -72,6 +87,12 @@ impl Parsed {
     }
 
     /// Resolves accumulated options into a [`CliAction::Run`].
+    ///
+    /// Validation runs in this fixed order (part of the CLI contract): `format` first (atomic and
+    /// cheap), then UTF-8 decoding of `reference`, then UTF-8 decoding and `Subpath::new` for
+    /// `subpath`, then UTF-8 decoding of `exclude`, then `source` presence and parsing, then
+    /// `with_reference`, then output resolution (rejecting an empty `--output`), then
+    /// `ExcludePatterns::new`.
     fn finish(self) -> Result<CliAction, DomainError> {
         let format = match self.format {
             None => DigestFormat::Text,
@@ -107,11 +128,15 @@ impl Parsed {
             DomainError::usage("the following required arguments were not provided: <SOURCE>")
         })?;
 
-        let source = Source::parse_os(&source_os)?.with_reference(reference)?;
+        let source = Source::parse_os(&source_os)?
+            .with_reference(reference.map(GitRef::new).transpose()?)?;
         let output = match self.output {
             Some(val) if val == STDOUT_ARG => OutputTarget::Stdout,
+            Some(val) if val.is_empty() => {
+                return Err(DomainError::usage("--output cannot be empty"));
+            }
             Some(val) => OutputTarget::File(val.into()),
-            None => OutputTarget::File(PathBuf::from("digest.txt")),
+            None => OutputTarget::File(PathBuf::from(DEFAULT_OUTPUT_FILE)),
         };
         Ok(CliAction::Run(Box::new(RunConfig {
             source,
@@ -143,7 +168,10 @@ enum Arg {
     Positional,
 }
 
-/// Matches control tokens exactly and splits value options at their first `=`.
+/// Matches control tokens exactly; a value option is recognized only when followed by the end of
+/// the argument or the `=` that separates an inline value, so attached values like `-ox=` stay
+/// unknown. Only the fixed short/long prefixes are compared — the rest of the argument is never
+/// scanned.
 fn classify_arg(arg: &OsStr) -> Arg {
     let bytes = arg.as_encoded_bytes();
     match bytes {
@@ -155,18 +183,35 @@ fn classify_arg(arg: &OsStr) -> Arg {
         _ => return Arg::Positional,
     }
 
-    let separator = bytes.iter().position(|&byte| byte == b'=');
-    let prefix = &bytes[..separator.unwrap_or(bytes.len())];
-    let flag = match prefix {
-        b"-o" | b"--output" => Flag::Output,
-        b"-r" | b"--ref" => Flag::Reference,
-        b"-p" | b"--path" => Flag::Subpath,
-        b"-f" | b"--format" => Flag::Format,
-        b"-x" | b"--exclude" => Flag::Exclude,
-        _ => return Arg::Unknown,
-    };
-    let inline = separator.map(|sep| inline_value(arg, sep + 1));
-    Arg::Flag { flag, inline }
+    const FLAGS: &[(&[u8], Flag)] = &[
+        (b"-o", Flag::Output),
+        (b"--output", Flag::Output),
+        (b"-r", Flag::Reference),
+        (b"--ref", Flag::Reference),
+        (b"-p", Flag::Subpath),
+        (b"--path", Flag::Subpath),
+        (b"-f", Flag::Format),
+        (b"--format", Flag::Format),
+        (b"-x", Flag::Exclude),
+        (b"--exclude", Flag::Exclude),
+    ];
+    for (prefix, flag) in FLAGS {
+        let Some(rest) = bytes.strip_prefix(*prefix) else {
+            continue;
+        };
+        return match rest.first() {
+            None => Arg::Flag {
+                flag: *flag,
+                inline: None,
+            },
+            Some(b'=') => Arg::Flag {
+                flag: *flag,
+                inline: Some(inline_value(arg, prefix.len() + 1)),
+            },
+            Some(_) => continue,
+        };
+    }
+    Arg::Unknown
 }
 
 /// Extracts the value after the matched ASCII `flag=` prefix.
@@ -176,21 +221,15 @@ fn inline_value(arg: &OsStr, value_start: usize) -> OsString {
         use std::os::unix::ffi::OsStrExt;
         OsStr::from_bytes(&arg.as_bytes()[value_start..]).to_os_string()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        if let Some(text) = arg.to_str() {
-            return OsString::from(&text[value_start..]);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::{OsStrExt, OsStringExt};
-            // Every byte of the matched ASCII prefix is also one UTF-16 code unit.
-            let value: Vec<_> = arg.encode_wide().skip(value_start).collect();
-            OsString::from_wide(&value)
-        }
-        #[cfg(not(windows))]
-        OsString::from(&arg.to_string_lossy()[value_start..])
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        // Every byte of the matched ASCII prefix is also one UTF-16 code unit.
+        let value: Vec<_> = arg.encode_wide().skip(value_start).collect();
+        OsString::from_wide(&value)
     }
+    #[cfg(not(any(unix, windows)))]
+    OsString::from(&arg.to_string_lossy()[value_start..])
 }
 
 /// Parses `args` (skipping the binary name) into a [`CliAction`].
@@ -218,15 +257,9 @@ where
             }
             Arg::Help => return Ok(CliAction::Help),
             Arg::Version => return Ok(CliAction::Version),
-            Arg::Flag {
-                flag,
-                inline: Some(value),
-            } => {
-                parsed_result = parsed_result.map(|parsed| parsed.with_value(flag, value));
-            }
-            Arg::Flag { flag, inline: None } => {
+            Arg::Flag { flag, inline } => {
                 // The value position consumes one token even after an earlier error.
-                let Some(value) = args.next() else {
+                let Some(value) = inline.or_else(|| args.next()) else {
                     parsed_result?;
                     return Err(DomainError::usage(format!(
                         "a value is required for '{}' but none was supplied",
@@ -253,15 +286,19 @@ where
 
 /// One-line summary of a finished run, naming where the digest went.
 #[must_use]
-pub(crate) fn completion_message(report: &IngestReport) -> String {
+pub(crate) fn completion_message(report: &IngestReport, output: &OutputTarget) -> String {
     let included = report.included_files;
     let skipped = report.skipped_files;
     let tokens = report.estimated_tokens;
-    let destination = match &report.output {
+    let destination = match output {
         OutputTarget::File(path) => sanitize_single_line(path.to_string_lossy()),
         OutputTarget::Stdout => "to stdout".to_string(),
     };
-    format!("Wrote {destination} ({included} files, {skipped} skipped, ~{tokens} tokens)")
+    let file_suffix = if included == 1 { "" } else { "s" };
+    let token_suffix = if tokens == 1 { "" } else { "s" };
+    format!(
+        "Wrote {destination} ({included} file{file_suffix}, {skipped} skipped, ~{tokens} token{token_suffix})"
+    )
 }
 
 #[cfg(test)]
@@ -294,17 +331,16 @@ mod tests {
                 1,
                 0,
                 1,
-                "Wrote a\u{FFFD}[2J b.txt (1 files, 0 skipped, ~1 tokens)",
+                "Wrote a\u{FFFD}[2J b.txt (1 file, 0 skipped, ~1 token)",
             ),
         ];
         for (output, included_files, skipped_files, estimated_tokens, expected) in cases {
             let report = IngestReport {
-                output,
                 included_files,
                 skipped_files,
                 estimated_tokens,
             };
-            assert_eq!(completion_message(&report), expected);
+            assert_eq!(completion_message(&report, &output), expected);
         }
     }
 
@@ -347,7 +383,7 @@ mod tests {
             assert_eq!(config.output, OutputTarget::Stdout);
         }
 
-        for path in ["-notes.txt", "", "a=b", "-/.", "--help"] {
+        for path in ["-notes.txt", "a=b", "-/.", "--help"] {
             let arg = format!("--output={path}");
             let config = parse_run(["codefeed", ".", &arg]);
             assert!(
@@ -481,27 +517,27 @@ mod tests {
             ),
             (
                 &["codefeed", ".", "--exclude=[[:digit:]]", "--ref=main"],
-                "--ref is only valid for remote sources",
+                "reference is only valid for remote sources",
                 None,
             ),
             (
                 &["codefeed", ".", "--ref", "main"],
-                "--ref is only valid for remote sources",
+                "reference is only valid for remote sources",
                 None,
             ),
             (
                 &["codefeed", ".", "--ref", ""],
-                "--ref is only valid for remote sources",
+                "reference cannot be empty",
                 None,
             ),
             (
                 &["codefeed", GH, "--ref", ""],
-                "--ref cannot be empty",
+                "reference cannot be empty",
                 None,
             ),
             (
                 &["codefeed", GH, "--ref", "   "],
-                "--ref cannot be empty",
+                "reference cannot be empty",
                 None,
             ),
             (
@@ -558,6 +594,22 @@ mod tests {
                 &["codefeed", ".", "--exclude", "foo\\"],
                 "invalid value 'foo\\' for '--exclude",
                 None,
+            ),
+            (
+                &["codefeed", ".", "--output="],
+                "--output cannot be empty",
+                None,
+            ),
+            (&["codefeed", ".", "-o="], "--output cannot be empty", None),
+            (
+                &["codefeed", ".", "--output", ""],
+                "--output cannot be empty",
+                None,
+            ),
+            (
+                &["codefeed", "a", "b", "--unknown"],
+                "unexpected argument 'b' found",
+                Some("unknown option"),
             ),
         ];
         for &(args, fragment, absent) in cases {
@@ -752,7 +804,7 @@ mod tests {
         ]);
         assert!(matches!(
             config.source,
-            Source::Remote(crate::core::source::RemoteSource::Github {
+            Source::Remote(crate::core::source::RemoteSource {
                 reference: Some(ref r),
                 ..
             }) if &**r == "main"

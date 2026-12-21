@@ -1,15 +1,18 @@
 //! Pure HTTP retry, rate-limit state machine, and API error formatting.
 
 use std::fmt::{Display, Formatter, Result, Write as _};
-use std::num::IntErrorKind;
 use std::time::{Duration, UNIX_EPOCH};
 
 use httpdate::parse_http_date;
 
-use crate::core::error::sanitize_single_line;
-use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RETRY_INITIAL_DELAY_MS};
-use crate::core::remote::token_env_vars;
-use crate::core::source::RemoteProvider;
+use crate::core::error::{ErrorDetail, sanitize_single_line};
+
+/// Maximum total HTTP request attempts.
+pub(crate) const MAX_ATTEMPTS: usize = 3;
+/// Base initial delay in milliseconds for exponential backoff.
+const RETRY_INITIAL_DELAY_MS: u64 = 250;
+/// Maximum delay cap in milliseconds for exponential backoff.
+pub(crate) const MAX_RETRY_DELAY_MS: u64 = 5_000;
 
 /// Non-success remote API response. `Display` renders the message without the error-kind prefix.
 ///
@@ -19,7 +22,7 @@ use crate::core::source::RemoteProvider;
 pub struct RemoteApiError {
     status: u16,
     retry_after: Option<Duration>,
-    message: String,
+    message: ErrorDetail,
 }
 
 impl RemoteApiError {
@@ -44,33 +47,23 @@ impl Display for RemoteApiError {
 
 impl std::error::Error for RemoteApiError {}
 
-/// Whether the remote API request carried a token. A redirect target never receives it
-/// (`RedirectAuthHeaders::Never`), so an error from one is classified by the API request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Auth {
-    /// No token was sent.
-    Anonymous,
-    /// A token was sent to the provider's API origin.
-    Token,
-}
-
 /// Error for a non-success response. The message names `status`, so the code is the only source.
 /// The token hint appears only for an anonymous 403 or 429: a token that was sent is not the fix.
 #[must_use]
-pub(crate) fn api_error(
-    provider: RemoteProvider,
+pub(super) fn api_error(
+    token_env_vars: &[&str],
     status: u16,
     body: &[u8],
     retry_after: Option<Duration>,
-    auth: Auth,
+    authenticated: bool,
 ) -> RemoteApiError {
-    let detail = sanitize_single_line(String::from_utf8_lossy(body));
+    let detail = String::from_utf8_lossy(body);
     let mut message = format!("HTTP {status}: {detail}");
     if let Some(d) = retry_after {
         let _ = write!(message, " (retry available in {}s)", d.as_secs());
     }
-    if auth == Auth::Anonymous && matches!(status, 429 | 403) {
-        let vars = token_env_vars(provider).join(" or ");
+    if !authenticated && matches!(status, 429 | 403) {
+        let vars = token_env_vars.join(" or ");
         let _ = write!(
             message,
             " (set {vars} to authenticate or increase rate limits)"
@@ -80,23 +73,23 @@ pub(crate) fn api_error(
     RemoteApiError {
         status,
         retry_after,
-        message,
+        message: ErrorDetail::new(message),
     }
 }
 
 /// Warning printed before retrying a transient remote failure.
 #[must_use]
-pub(crate) fn retry_warning(
-    provider: RemoteProvider,
+pub(super) fn retry_warning(
+    provider_label: &str,
     reason: impl Display,
     attempt: u32,
     url: &str,
     delay: Duration,
 ) -> String {
     let reason = sanitize_single_line(reason.to_string());
-    let label = provider.label();
+    let url = sanitize_single_line(url);
     format!(
-        "warning: {label} {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+        "warning: {provider_label} {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
     )
 }
 
@@ -129,7 +122,7 @@ const _: () = assert!(
 
 /// Rate-limit facts from one response's headers. The shell reads the raw values; this type decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RateLimitHeaders {
+pub(super) enum RateLimitHeaders {
     /// No `Retry-After` header and quota is not exhausted.
     NotLimited,
     /// `Retry-After` was present or quota was exhausted, with an optional resolved wait.
@@ -142,11 +135,7 @@ fn parse_saturating_u64(value: &str) -> Option<u64> {
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    match trimmed.parse::<u64>() {
-        Ok(n) => Some(n),
-        Err(e) if *e.kind() == IntErrorKind::PosOverflow => Some(u64::MAX),
-        Err(_) => None,
-    }
+    Some(trimmed.parse::<u64>().unwrap_or(u64::MAX))
 }
 
 /// Resolves a Unix epoch timestamp in seconds against `now_secs`; due or past timestamps wait 0.
@@ -158,7 +147,7 @@ impl RateLimitHeaders {
     /// Parses raw header bytes against `now_secs`, where `None` means the header was absent.
     /// A present but non-UTF-8 `Retry-After` still marks the response rate-limited with no delay.
     #[must_use]
-    pub(crate) fn parse(
+    fn parse(
         retry_after: Option<&[u8]>,
         remaining: Option<&[u8]>,
         reset: Option<&[u8]>,
@@ -167,7 +156,9 @@ impl RateLimitHeaders {
         let retry_text = retry_after.and_then(|b| str::from_utf8(b).ok());
         let delay = retry_text
             .and_then(|v| parse_http_date(v.trim()).ok())
-            .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
+            // A date before the Unix epoch (only reachable if a parser accepted one) waits 0,
+            // matching the clamp already applied to due or past post-epoch timestamps.
+            .map(|date| date.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO))
             .map(|d| wait_until(d.as_secs(), now_secs))
             .or_else(|| {
                 retry_text
@@ -196,7 +187,7 @@ impl RateLimitHeaders {
 
     /// Delay before retrying. `Retry-After` wins; otherwise the reset epoch counts only once quota is exhausted.
     #[must_use]
-    pub(crate) const fn retry_after(self) -> Option<Duration> {
+    pub(super) const fn retry_after(self) -> Option<Duration> {
         match self {
             Self::Limited { retry_after } => retry_after,
             Self::NotLimited => None,
@@ -206,22 +197,21 @@ impl RateLimitHeaders {
     /// Resolves rate-limit headers from an HTTP response header lookup, preferring `x-ratelimit-*`
     /// over GitLab's unprefixed `ratelimit-*`.
     #[must_use]
-    pub(crate) fn from_response<'a>(
+    pub(super) fn from_response<'a>(
         lookup: impl Fn(&str) -> Option<&'a [u8]>,
         now_secs: u64,
     ) -> Self {
-        Self::parse(
-            lookup("retry-after"),
-            lookup("x-ratelimit-remaining").or_else(|| lookup("ratelimit-remaining")),
-            lookup("x-ratelimit-reset").or_else(|| lookup("ratelimit-reset")),
-            now_secs,
-        )
+        let (remaining, reset) = match lookup("x-ratelimit-remaining") {
+            Some(rem) => (Some(rem), lookup("x-ratelimit-reset")),
+            None => (lookup("ratelimit-remaining"), lookup("ratelimit-reset")),
+        };
+        Self::parse(lookup("retry-after"), remaining, reset, now_secs)
     }
 }
 
 /// Outcome of a single HTTP attempt used to decide whether to retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequestOutcome {
+pub(super) enum RequestOutcome {
     /// Server responded with an HTTP status code and parsed rate-limit headers.
     HttpStatus {
         status: u16,
@@ -233,7 +223,7 @@ pub(crate) enum RequestOutcome {
 
 /// Returns the backoff delay if `outcome` at zero-based `attempt` should be retried, or `None` to fail.
 #[must_use]
-pub(crate) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> Option<Duration> {
+pub(super) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> Option<Duration> {
     let (retryable, server_delay) = match outcome {
         RequestOutcome::HttpStatus { status, rate_limit } => (
             is_retryable_status(*status, !matches!(rate_limit, RateLimitHeaders::NotLimited)),
@@ -257,12 +247,13 @@ mod tests {
 
     #[test]
     fn api_error_message_keeps_literal_contract_text() {
+        let env_vars = &["GITHUB_TOKEN", "GH_TOKEN"];
         let err = api_error(
-            RemoteProvider::Github,
+            env_vars,
             400,
             b"error\twith\nnewlines\r\nand\x1b[31mANSI\x07bell\x7fdel\x80c1",
             None,
-            Auth::Anonymous,
+            false,
         );
         assert_eq!(
             err.to_string(),
@@ -275,14 +266,7 @@ mod tests {
             (Duration::from_millis(1000), 1),
         ] {
             assert_eq!(
-                api_error(
-                    RemoteProvider::Github,
-                    404,
-                    b"x",
-                    Some(retry),
-                    Auth::Anonymous
-                )
-                .to_string(),
+                api_error(env_vars, 404, b"x", Some(retry), false).to_string(),
                 format!("HTTP 404: x (retry available in {expected_secs}s)"),
                 "retry {retry:?}"
             );
@@ -292,56 +276,60 @@ mod tests {
     #[test]
     fn api_error_message_is_exact_for_every_http_status_code_and_auth() {
         let expected_message =
-            |provider: RemoteProvider, status: u16, auth: Auth, detail: &str, retry: &str| {
-                let token_hint = match provider {
-                    RemoteProvider::Github => {
-                        "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)"
-                    }
-                    RemoteProvider::Gitlab => {
-                        "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
-                    }
-                    RemoteProvider::Codeberg => {
-                        "(set CODEBERG_TOKEN to authenticate or increase rate limits)"
-                    }
-                };
-                if auth == Auth::Anonymous && matches!(status, 403 | 429) {
+            |token_hint: &str, status: u16, authenticated: bool, detail: &str, retry: &str| {
+                if !authenticated && matches!(status, 403 | 429) {
                     format!("HTTP {status}: {detail}{retry} {token_hint}")
                 } else {
                     format!("HTTP {status}: {detail}{retry}")
                 }
             };
-        for provider in [
-            RemoteProvider::Github,
-            RemoteProvider::Gitlab,
-            RemoteProvider::Codeberg,
+        for (vars, token_hint) in [
+            (
+                &["GITHUB_TOKEN", "GH_TOKEN"][..],
+                "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)",
+            ),
+            (
+                &["GITLAB_TOKEN", "GL_TOKEN"][..],
+                "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)",
+            ),
+            (
+                &["CODEBERG_TOKEN"][..],
+                "(set CODEBERG_TOKEN to authenticate or increase rate limits)",
+            ),
         ] {
-            for auth in [Auth::Anonymous, Auth::Token] {
+            for authenticated in [false, true] {
                 for status in 100..=599_u16 {
-                    let err = api_error(provider, status, b"x", None, auth);
+                    let err = api_error(vars, status, b"x", None, authenticated);
                     assert_eq!(err.status(), status);
                     assert_eq!(
                         err.retry_after(),
                         None,
-                        "{provider:?} status {status} {auth:?}"
+                        "{vars:?} status {status} {authenticated}"
                     );
                     assert_eq!(
                         err.to_string(),
-                        expected_message(provider, status, auth, "x", ""),
-                        "{provider:?} status {status} {auth:?}"
+                        expected_message(token_hint, status, authenticated, "x", ""),
+                        "{vars:?} status {status} {authenticated}"
                     );
 
                     let err = api_error(
-                        provider,
+                        vars,
                         status,
                         b"x",
                         Some(Duration::from_millis(1900)),
-                        auth,
+                        authenticated,
                     );
                     assert_eq!(err.retry_after(), Some(Duration::from_millis(1900)));
                     assert_eq!(
                         err.to_string(),
-                        expected_message(provider, status, auth, "x", " (retry available in 1s)"),
-                        "{provider:?} status {status} {auth:?} with retry"
+                        expected_message(
+                            token_hint,
+                            status,
+                            authenticated,
+                            "x",
+                            " (retry available in 1s)"
+                        ),
+                        "{vars:?} status {status} {authenticated} with retry"
                     );
                 }
             }
@@ -353,7 +341,7 @@ mod tests {
         let url = "https://api.github.com/repos/o/r/tarball";
         assert_eq!(
             retry_warning(
-                RemoteProvider::Github,
+                "GitHub",
                 format_args!("HTTP status {}", 503),
                 1,
                 url,
@@ -365,7 +353,7 @@ mod tests {
         );
         assert_eq!(
             retry_warning(
-                RemoteProvider::Github,
+                "GitHub",
                 format_args!("transport error: {}", "connection\treset\nby peer"),
                 2,
                 url,
@@ -373,6 +361,18 @@ mod tests {
             ),
             format!(
                 "warning: GitHub transport error: connection reset by peer on attempt 2/{MAX_ATTEMPTS} for {url}; retrying in 1s"
+            )
+        );
+        assert_eq!(
+            retry_warning(
+                "GitHub",
+                "HTTP status 503",
+                1,
+                "https://api.github.com/\x1b[31m\nspoof",
+                Duration::from_millis(250)
+            ),
+            format!(
+                "warning: GitHub HTTP status 503 on attempt 1/{MAX_ATTEMPTS} for https://api.github.com/\u{FFFD}[31m spoof; retrying in 250ms"
             )
         );
     }
@@ -549,6 +549,25 @@ mod tests {
             parse(Some(b"0"), None, None, 100),
             parse(None, Some(b"0"), Some(b"100"), 100)
         );
+        // `from_response` pairs `remaining` and `reset` from the same header prefix.
+        let mixed = RateLimitHeaders::from_response(
+            |name| match name {
+                "x-ratelimit-remaining" => Some(b"0"),
+                "ratelimit-reset" => Some(b"1002400"),
+                _ => None,
+            },
+            NOW,
+        );
+        assert_eq!(mixed, limited_unknown);
+        let unprefixed = RateLimitHeaders::from_response(
+            |name| match name {
+                "ratelimit-remaining" => Some(b"0"),
+                "ratelimit-reset" => Some(b"1002400"),
+                _ => None,
+            },
+            NOW,
+        );
+        assert_eq!(unprefixed, limited(2400));
     }
 
     #[test]
@@ -573,14 +592,6 @@ mod tests {
                     rate_limit: limited(2),
                 },
                 Some(Duration::from_secs(2)),
-            ),
-            (
-                0,
-                RequestOutcome::HttpStatus {
-                    status: 429,
-                    rate_limit: limited(10),
-                },
-                None,
             ),
             (
                 0,

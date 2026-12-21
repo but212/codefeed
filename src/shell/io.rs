@@ -15,11 +15,6 @@ pub(super) fn read_capped(
     reader.take(max_bytes.saturating_add(1)).read_to_end(buf)
 }
 
-/// Writes one line to stdout. A closed stdout is not an error, so the failure is dropped.
-pub(super) fn write_stdout_line(line: impl Display) {
-    let _ = writeln!(io::stdout().lock(), "{line}");
-}
-
 /// Writes one line to stderr. A closed stderr is not an error, so the failure is dropped.
 pub(super) fn write_stderr_line(line: impl Display) {
     let _ = writeln!(io::stderr().lock(), "{line}");

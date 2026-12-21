@@ -1,65 +1,92 @@
 //! Tar archive protocol rules: PAX revision parsing, path normalization, and byte-budget state.
 
-use std::str;
-
 use memchr::memchr;
-use tar::EntryType;
 
 use crate::core::error::DomainError;
-use crate::core::path::{Candidate, NormalizedPath, Subpath, classify_segments};
-use crate::core::policy::{ExcludePatterns, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES};
+use crate::core::path::{Candidate, Subpath, classify_segments};
+use crate::core::policy::{
+    ExcludePatterns, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_PATH_BYTES,
+};
+
+/// Bytes of a PAX global header read for its `comment=<sha>` revision record.
+pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
+
+const _: () = {
+    // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.
+    assert!(
+        MAX_ARCHIVE_HEADER_BYTES
+            >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + ARCHIVE_PAX_GLOBAL_BYTES) + 512
+    );
+    // One maximal record `NN comment=<64 hex>\n` (`parse_pax_comment` accepts 64-hex SHAs).
+    assert!(ARCHIVE_PAX_GLOBAL_BYTES >= ("NN comment=".len() + 64 + 1) as u64);
+};
 
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
 pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
-    str::from_utf8(bytes).ok()?.lines().find_map(|line| {
-        let trimmed = line.trim_ascii();
-        let payload = match trimmed.split_once(' ') {
-            Some((len, rest)) if len.bytes().all(|b| b.is_ascii_digit()) => rest,
-            _ => trimmed,
+    let is_sha = |s: &[u8]| matches!(s.len(), 40 | 64) && s.iter().all(|b| b.is_ascii_hexdigit());
+    let extract_sha = |payload: &[u8]| {
+        let comment = payload.strip_prefix(b"comment=")?.trim_ascii();
+        is_sha(comment).then(|| comment.iter().map(|&b| b as char).collect())
+    };
+    let mut rest = bytes;
+    let mut saw_framed = false;
+    while !rest.is_empty() {
+        let Some(sp) = memchr(b' ', rest) else {
+            break;
         };
-        let comment = payload.strip_prefix("comment=")?.trim_ascii();
-
-        (matches!(comment.len(), 40 | 64) && comment.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| comment.to_owned())
-    })
-}
-
-/// Tar entry kind and `--path` scope relevant to path classification and subpath probing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TarEntryKind<'a> {
-    Regular(Option<&'a Subpath>),
-    Directory(&'a Subpath),
-    Symlink(&'a Subpath),
-}
-
-impl<'a> TarEntryKind<'a> {
-    /// Maps a raw tar entry type to a classification kind under optional `--path` scoping.
-    ///
-    /// Regular and continuous entries are always classified; directories and symlinks are only
-    /// relevant when probing a subpath.
-    #[must_use]
-    pub(crate) const fn from_entry_type(
-        entry_type: EntryType,
-        subpath: Option<&'a Subpath>,
-    ) -> Option<Self> {
-        match (entry_type, subpath) {
-            (EntryType::Regular | EntryType::Continuous, _) => Some(Self::Regular(subpath)),
-            (EntryType::Directory, Some(subpath)) => Some(Self::Directory(subpath)),
-            (EntryType::Symlink, Some(subpath)) => Some(Self::Symlink(subpath)),
-            _ => None,
+        let len_bytes = &rest[..sp];
+        if len_bytes.is_empty() || !len_bytes.iter().all(u8::is_ascii_digit) {
+            break;
         }
+        saw_framed = true;
+        let mut len = 0_usize;
+        for &b in len_bytes {
+            len = len.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+        }
+        if len <= sp + 1 || len > rest.len() || rest[len - 1] != b'\n' {
+            return None;
+        }
+        // Frames are scanned at the byte level: sibling records may carry non-UTF-8 payloads, and
+        // only a candidate that actually begins with `comment=` is validated as ASCII hex.
+        let payload = &rest[sp + 1..len - 1];
+        if let Some(sha) = extract_sha(payload) {
+            return Some(sha);
+        }
+        rest = &rest[len..];
     }
+    if saw_framed {
+        return None;
+    }
+    extract_sha(bytes.trim_ascii())
 }
 
-/// Outcome of normalizing and classifying one tar entry path.
+/// Archive entry kind probed when `--path` scoping is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScopedEntryKind {
+    Regular,
+    Directory,
+    Symlink,
+}
+
+/// Classification scope for one tar entry, keeping directory/symlink probing exclusive to `--path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TarEntryScope<'a> {
+    /// Regular entry when `--path` scoping is inactive.
+    Regular,
+    /// Regular, directory, or symlink entry when `--path` scoping is active.
+    Scoped {
+        kind: ScopedEntryKind,
+        subpath: &'a Subpath,
+    },
+}
+
+/// Outcome of normalizing and classifying one tar entry path under `--path` scoping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TarEntry {
-    /// Entry is a valid storable candidate file (inside `subpath` when present).
-    Valid(NormalizedPath),
-    /// Entry is a candidate file whose path cannot be stored (non-UTF-8 or over `MAX_PATH_BYTES`).
-    Unstorable,
-    /// Entry is an ignored/excluded file or directory beneath/at `subpath`, proving it exists.
+    /// Entry is a candidate file (`Valid` or `Unstorable`) inside `subpath`, proving it exists.
+    Candidate(Candidate),
+    /// Entry is an ignored/excluded file or directory at/beneath `subpath`, proving it exists.
     SubpathPresent,
     /// Entry is ignored, outside `subpath`, or the archive/subpath root itself.
     Outside,
@@ -72,42 +99,19 @@ fn reduce_segments(raw_bytes: &[u8]) -> Result<Option<Vec<&[u8]>>, DomainError> 
             "Tar entry path contains NUL byte",
         ));
     }
-    let start = raw_bytes
-        .iter()
-        .position(|&b| b != b'/')
-        .unwrap_or(raw_bytes.len());
-    let end = raw_bytes
-        .iter()
-        .rposition(|&b| b != b'/')
-        .map_or(start, |i| i + 1);
-    let mut trimmed = &raw_bytes[start..end];
-    while let Some(rest) = trimmed.strip_prefix(b"./") {
-        let next = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
-        trimmed = &rest[next..];
-    }
-    if trimmed.is_empty() || trimmed == b"." {
-        return Ok(None);
-    }
-
-    let Some(slash_index) = memchr(b'/', trimmed) else {
-        if trimmed == b".." {
-            return Err(DomainError::invalid_metadata(
-                "Tar entry contains directory traversal (..)",
-            ));
-        }
+    let mut segments = raw_bytes
+        .split(|&b| b == b'/')
+        .filter(|seg| !seg.is_empty() && *seg != b".");
+    let Some(root) = segments.next() else {
         return Ok(None);
     };
-    if &trimmed[..slash_index] == b".." {
+    if root == b".." {
         return Err(DomainError::invalid_metadata(
             "Tar entry contains directory traversal (..)",
         ));
     }
-    let rel = &trimmed[slash_index + 1..];
-    let mut reduced: Vec<&[u8]> = Vec::new();
-    for seg in rel
-        .split(|&b| b == b'/')
-        .filter(|seg| !seg.is_empty() && *seg != b".")
-    {
+    let mut reduced = Vec::new();
+    for seg in segments {
         if seg == b".." {
             if reduced.pop().is_none() {
                 return Err(DomainError::invalid_metadata(
@@ -118,7 +122,7 @@ fn reduce_segments(raw_bytes: &[u8]) -> Result<Option<Vec<&[u8]>>, DomainError> 
             reduced.push(seg);
         }
     }
-    Ok(Some(reduced))
+    Ok((!reduced.is_empty()).then_some(reduced))
 }
 
 /// Strips `subpath` segments from `reduced`, returning the remaining relative segments.
@@ -137,57 +141,74 @@ fn strip_subpath_prefix<'a, 'b>(
     Some(rest)
 }
 
-/// Normalizes a raw tar entry path (strips leading `.` and the first root segment, collapses `/`
-/// and `.`, reduces `..`), optionally scoping under `subpath`, and classifies it by `kind`.
+/// Normalizes and classifies a regular tar entry path when `--path` scoping is inactive.
 ///
-/// User exclusions and `max_path_depth` apply relative to `subpath` when present (for regular
-/// entries only). Returns `Err(DomainError)` on root escape (`..` past root), NUL, or when
-/// `subpath` matches a regular file or symlink entry.
-pub(crate) fn classify_tar_entry(
+/// Returns `Ok(None)` for ignored entries or the archive root itself, and `Err(DomainError)` on
+/// root escape (`..` past root) or embedded NUL.
+fn classify_regular_entry(
     raw_bytes: &[u8],
-    kind: TarEntryKind<'_>,
+    exclude: &ExcludePatterns,
+    max_path_depth: usize,
+) -> Result<Option<Candidate>, DomainError> {
+    let Some(reduced) = reduce_segments(raw_bytes)? else {
+        return Ok(None);
+    };
+    classify_segments(reduced.into_iter(), exclude, max_path_depth)
+}
+
+/// Normalizes a raw tar entry path under `subpath` and classifies it by `kind`.
+///
+/// User exclusions and `max_path_depth` apply relative to `subpath` (for regular entries only).
+/// Returns `Err(DomainError)` on root escape (`..` past root), NUL, or when `subpath` matches a
+/// regular file or symlink entry.
+fn classify_scoped_entry(
+    raw_bytes: &[u8],
+    kind: ScopedEntryKind,
+    subpath: &Subpath,
     exclude: &ExcludePatterns,
     max_path_depth: usize,
 ) -> Result<TarEntry, DomainError> {
     let Some(reduced) = reduce_segments(raw_bytes)? else {
         return Ok(TarEntry::Outside);
     };
-    let (segments, on_ignored) = match kind {
-        TarEntryKind::Regular(None) => (reduced.as_slice(), TarEntry::Outside),
-        TarEntryKind::Regular(Some(subpath)) => {
-            let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
-                return Ok(TarEntry::Outside);
-            };
-            if rest.is_empty() {
-                return Err(DomainError::invalid_source("subpath is not a directory"));
-            }
-            (rest, TarEntry::SubpathPresent)
-        }
-        TarEntryKind::Directory(subpath) => {
-            return Ok(if strip_subpath_prefix(&reduced, subpath).is_some() {
-                TarEntry::SubpathPresent
-            } else {
-                TarEntry::Outside
-            });
-        }
-        TarEntryKind::Symlink(subpath) => {
-            let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
-                return Ok(TarEntry::Outside);
-            };
-            return if rest.is_empty() {
-                Err(DomainError::invalid_source("subpath is not a directory"))
-            } else {
-                Ok(TarEntry::Outside)
-            };
-        }
+    // One prefix strip covers every kind: `..` outside `subpath` is `Outside`, and the remainder
+    // (plus `kind`) decides the outcome.
+    let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
+        return Ok(TarEntry::Outside);
     };
-    Ok(
-        match classify_segments(segments.iter().copied(), exclude, max_path_depth)? {
-            Some(Candidate::Valid(path)) => TarEntry::Valid(path),
-            Some(Candidate::Unstorable) => TarEntry::Unstorable,
-            None => on_ignored,
-        },
-    )
+    if rest.is_empty() && kind != ScopedEntryKind::Directory {
+        return Err(DomainError::invalid_source("subpath is not a directory"));
+    }
+    match kind {
+        ScopedEntryKind::Regular => Ok(
+            match classify_segments(rest.iter().copied(), exclude, max_path_depth)? {
+                Some(candidate) => TarEntry::Candidate(candidate),
+                None => TarEntry::SubpathPresent,
+            },
+        ),
+        ScopedEntryKind::Directory => Ok(TarEntry::SubpathPresent),
+        ScopedEntryKind::Symlink => Ok(TarEntry::Outside),
+    }
+}
+
+/// Normalizes and classifies one tar entry path for the given [`TarEntryScope`].
+pub(crate) fn classify_tar_entry(
+    raw_bytes: &[u8],
+    scope: TarEntryScope<'_>,
+    exclude: &ExcludePatterns,
+    max_path_depth: usize,
+) -> Result<TarEntry, DomainError> {
+    match scope {
+        TarEntryScope::Regular => {
+            match classify_regular_entry(raw_bytes, exclude, max_path_depth)? {
+                Some(candidate) => Ok(TarEntry::Candidate(candidate)),
+                None => Ok(TarEntry::Outside),
+            }
+        }
+        TarEntryScope::Scoped { kind, subpath } => {
+            classify_scoped_entry(raw_bytes, kind, subpath, exclude, max_path_depth)
+        }
+    }
 }
 
 /// Which stream limit a read overran. Recorded on [`MeterState`] so the failure cannot be mistaken
@@ -217,21 +238,16 @@ impl Overrun {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "compile-time assertion verifies MAX_ARCHIVE_HEADER_BYTES fits in u32"
-)]
-const HEADER_BUDGET_U32: u32 = {
-    assert!(MAX_ARCHIVE_HEADER_BYTES <= u32::MAX as u64);
-    MAX_ARCHIVE_HEADER_BYTES as u32
-};
+/// Active metering state (`total <= MAX_ARCHIVE_BYTES`) or a latched overrun (I-05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MeterState(MeterInner);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MeterStateInner {
+enum MeterInner {
     /// Active stream metering within configured budgets.
     Active {
         /// Bytes left for the armed call, or `None` while disarmed (unmetered).
-        header_remaining: Option<u32>,
+        header_remaining: Option<u64>,
         /// Decompressed bytes and reconstructed sparse holes charged so far.
         total: u64,
     },
@@ -239,17 +255,11 @@ enum MeterStateInner {
     Overrun(Overrun),
 }
 
-/// Active metering state (`total <= MAX_ARCHIVE_BYTES`) or a latched overrun (I-05).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MeterState(MeterStateInner);
-
-const _: () = assert!(size_of::<MeterState>() == 16);
-
 impl MeterState {
     /// Creates an initial disarmed metering state with zero charged bytes.
     #[must_use]
     pub(crate) const fn new() -> Self {
-        Self(MeterStateInner::Active {
+        Self(MeterInner::Active {
             header_remaining: None,
             total: 0,
         })
@@ -259,11 +269,11 @@ impl MeterState {
     #[must_use]
     pub(crate) const fn arm_header(self) -> Self {
         match self.0 {
-            MeterStateInner::Active { total, .. } => Self(MeterStateInner::Active {
-                header_remaining: Some(HEADER_BUDGET_U32),
+            MeterInner::Active { total, .. } => Self(MeterInner::Active {
+                header_remaining: Some(MAX_ARCHIVE_HEADER_BYTES),
                 total,
             }),
-            MeterStateInner::Overrun(_) => self,
+            MeterInner::Overrun(_) => self,
         }
     }
 
@@ -271,11 +281,11 @@ impl MeterState {
     #[must_use]
     pub(crate) const fn disarm_header(self) -> Self {
         match self.0 {
-            MeterStateInner::Active { total, .. } => Self(MeterStateInner::Active {
+            MeterInner::Active { total, .. } => Self(MeterInner::Active {
                 header_remaining: None,
                 total,
             }),
-            MeterStateInner::Overrun(_) => self,
+            MeterInner::Overrun(_) => self,
         }
     }
 
@@ -283,85 +293,77 @@ impl MeterState {
     #[must_use]
     pub(crate) const fn overrun(self) -> Option<Overrun> {
         match self.0 {
-            MeterStateInner::Overrun(overrun) => Some(overrun),
-            MeterStateInner::Active { .. } => None,
+            MeterInner::Overrun(overrun) => Some(overrun),
+            MeterInner::Active { .. } => None,
         }
     }
 
     /// Returns active `(header_remaining, total)` or the latched [`Overrun`].
-    const fn active(self) -> Result<(Option<u32>, u64), Overrun> {
+    const fn active(self) -> Result<(Option<u64>, u64), Overrun> {
         match self.0 {
-            MeterStateInner::Active {
+            MeterInner::Active {
                 header_remaining,
                 total,
             } => Ok((header_remaining, total)),
-            MeterStateInner::Overrun(overrun) => Err(overrun),
+            MeterInner::Overrun(overrun) => Err(overrun),
         }
     }
 
     /// Decompressed bytes and reconstructed sparse holes charged so far.
     pub(crate) const fn total(self) -> Result<u64, Overrun> {
         match self.0 {
-            MeterStateInner::Active { total, .. } => Ok(total),
-            MeterStateInner::Overrun(overrun) => Err(overrun),
+            MeterInner::Active { total, .. } => Ok(total),
+            MeterInner::Overrun(overrun) => Err(overrun),
         }
     }
 
-    /// Largest read allowed now. The total allows one byte past its limit, so an overrun is detected
-    /// rather than mistaken for end of stream.
-    pub(crate) fn read_limit(self, requested: usize) -> (Self, Result<usize, Overrun>) {
-        let (header_remaining, total) = match self.active() {
-            Ok(active) => active,
-            Err(overrun) => return (self, Err(overrun)),
-        };
+    /// Largest read allowed now. Both budgets allow one byte past their limit, so an overrun is
+    /// detected and latched by [`Self::record`] rather than mistaken for end of stream.
+    pub(crate) fn read_limit(self, requested: usize) -> Result<usize, Overrun> {
+        let (header_remaining, total) = self.active()?;
         let total_cap = (MAX_ARCHIVE_BYTES - total) + 1;
         let cap = match header_remaining {
-            Some(0) if requested > 0 => {
-                return (
-                    Self(MeterStateInner::Overrun(Overrun::Header)),
-                    Err(Overrun::Header),
-                );
-            }
-            Some(remaining) => u64::from(remaining).min(total_cap),
+            Some(remaining) => remaining.saturating_add(1).min(total_cap),
             None => total_cap,
         };
-        let allowed = cap.min(requested as u64);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "allowed <= requested as u64, so it fits in usize"
-        )]
-        (self, Ok(allowed as usize))
+        Ok(usize::try_from(cap).map_or(requested, |c| c.min(requested)))
+    }
+
+    /// Returns active `(header_remaining, total)` if `bytes` fits, or latches `Overrun::Decompressed`.
+    const fn check_decompressed_budget(
+        self,
+        bytes: u64,
+    ) -> (Self, Result<(Option<u64>, u64), Overrun>) {
+        match self.active() {
+            Ok((_, total)) if bytes > MAX_ARCHIVE_BYTES - total => (
+                Self(MeterInner::Overrun(Overrun::Decompressed)),
+                Err(Overrun::Decompressed),
+            ),
+            Ok(active) => (self, Ok(active)),
+            Err(overrun) => (self, Err(overrun)),
+        }
     }
 
     /// Accounts for physical bytes read or sparse holes reconstructed.
     pub(crate) const fn record(self, read: u64) -> (Self, Result<(), Overrun>) {
-        let (header_remaining, total) = match self.active() {
-            Ok(active) => active,
-            Err(overrun) => return (self, Err(overrun)),
+        let (header_remaining, total) = match self.check_decompressed_budget(read) {
+            (_, Ok(active)) => active,
+            (next, Err(overrun)) => return (next, Err(overrun)),
         };
-        if read > MAX_ARCHIVE_BYTES - total {
-            return (
-                Self(MeterStateInner::Overrun(Overrun::Decompressed)),
-                Err(Overrun::Decompressed),
-            );
-        }
         let next_header = match header_remaining {
-            Some(remaining) => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "clamped to u32::MAX when read > u32::MAX"
-                )]
-                let used = if read > u32::MAX as u64 {
-                    u32::MAX
-                } else {
-                    read as u32
-                };
-                Some(remaining.saturating_sub(used))
-            }
+            Some(remaining) => match remaining.checked_sub(read) {
+                Some(left) => Some(left),
+                None => {
+                    return (
+                        Self(MeterInner::Overrun(Overrun::Header)),
+                        Err(Overrun::Header),
+                    );
+                }
+            },
             None => None,
         };
         (
-            Self(MeterStateInner::Active {
+            Self(MeterInner::Active {
                 header_remaining: next_header,
                 total: total + read,
             }),
@@ -371,17 +373,10 @@ impl MeterState {
 
     /// Checks whether a sparse entry of logical `size` fits within remaining decompressed budget.
     pub(crate) const fn check_sparse(self, size: u64) -> (Self, Result<(), Overrun>) {
-        let (_, total) = match self.active() {
-            Ok(active) => active,
-            Err(overrun) => return (self, Err(overrun)),
-        };
-        if size > MAX_ARCHIVE_BYTES - total {
-            return (
-                Self(MeterStateInner::Overrun(Overrun::Decompressed)),
-                Err(Overrun::Decompressed),
-            );
+        match self.check_decompressed_budget(size) {
+            (next, Ok(_)) => (next, Ok(())),
+            (next, Err(overrun)) => (next, Err(overrun)),
         }
-        (self, Ok(()))
     }
 }
 
@@ -412,6 +407,22 @@ mod tests {
         let non_utf8 = b"comment=\xFF\xFEc1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
         assert_eq!(parse_pax_comment(non_utf8), None);
 
+        // A non-UTF-8 PAX record elsewhere in the stream must not void a later valid `comment=`
+        // revision (frames are scanned at the byte level).
+        let non_utf8_sibling =
+            b"10 k=\xFF\xFEab\n52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
+        assert_eq!(
+            parse_pax_comment(non_utf8_sibling),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950".into())
+        );
+
+        // Framed `comment=` values trim ASCII whitespace, matching the unframed fallback.
+        let framed_padded = b"54 comment= c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950 \n";
+        assert_eq!(
+            parse_pax_comment(framed_padded),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950".into())
+        );
+
         // Only exactly 40 or 64 hex characters are a commit SHA.
         let boundary = [
             ("a".repeat(39), false),
@@ -434,19 +445,42 @@ mod tests {
         // Only a decimal length may precede the record; any other prefix word voids it.
         let prefixed = format!("ab comment={}\n", "a".repeat(40));
         assert_eq!(parse_pax_comment(prefixed.as_bytes()), None);
+
+        // A truncated length-prefixed record must not be accepted as a shorter SHA.
+        let truncated = b"76 comment=0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(parse_pax_comment(truncated), None);
+
+        // Embedded newlines inside another PAX keyword value must not spoof `comment=`.
+        let spoofed = b"68 path=docs/notes\ncomment=0123456789abcdef0123456789abcdef01234567\n52 comment=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        assert_eq!(
+            parse_pax_comment(spoofed),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
+        );
+
+        // A framed stream without a valid `comment=` record does not fall back to line splitting.
+        let framed_only_spoof =
+            b"68 path=docs/notes\ncomment=0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(parse_pax_comment(framed_only_spoof), None);
+
+        // Unframed input with extra lines must not spoof `comment=`.
+        let unframed_multiline = b"foo\ncomment=0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(parse_pax_comment(unframed_multiline), None);
     }
 
-    fn classify_regular(raw: &[u8], ex: &ExcludePatterns) -> Result<TarEntry, DomainError> {
-        classify_tar_entry(raw, TarEntryKind::Regular(None), ex, MAX_PATH_DEPTH)
+    fn classify_regular(
+        raw: &[u8],
+        ex: &ExcludePatterns,
+    ) -> Result<Option<Candidate>, DomainError> {
+        classify_regular_entry(raw, ex, MAX_PATH_DEPTH)
     }
 
     #[test]
     fn normalizes_archive_entry_path_correctly() {
-        let valid = |p: &str| TarEntry::Valid(normalized_path(p));
+        let valid = |p: &str| Some(Candidate::Valid(normalized_path(p)));
         let exclude = ExcludePatterns::new(["build/", "/src/", "repo-root"]).unwrap();
-        let exclude_cases: [(&[u8], TarEntry); 4] = [
-            (b"repo-root/build/x.txt", TarEntry::Outside),
-            (b"repo-root/src/main.rs", TarEntry::Outside),
+        let exclude_cases: [(&[u8], Option<Candidate>); 4] = [
+            (b"repo-root/build/x.txt", None),
+            (b"repo-root/src/main.rs", None),
             (b"repo-root/lib/src/x.rs", valid("lib/src/x.rs")),
             // The root directory itself is never matched, so the `repo-root` pattern keeps nothing out.
             (b"repo-root/lib/main.rs", valid("lib/main.rs")),
@@ -461,7 +495,7 @@ mod tests {
 
         // (raw entry path, expected status). Covers root stripping, slash and `.` collapsing,
         // trailing separators, dots inside names, policy exclusion, and non-UTF-8 prefixes.
-        let ok_cases: [(&[u8], TarEntry); 19] = [
+        let ok_cases: [(&[u8], Option<Candidate>); 19] = [
             (b"but212-codefeed-c1863c8/src/main.rs", valid("src/main.rs")),
             (b"repo-root//src/main.rs", valid("src/main.rs")),
             (
@@ -473,20 +507,20 @@ mod tests {
             (b"repo-root/src/a.rs///", valid("src/a.rs")),
             (b"repo-root/a..b.txt", valid("a..b.txt")),
             (b"repo-root/dir../x", valid("dir../x")),
-            (b"but212-codefeed-c1863c8/", TarEntry::Outside),
-            (b"but212-codefeed-c1863c8///", TarEntry::Outside),
-            (b"but212-codefeed-c1863c8", TarEntry::Outside),
-            (b"///", TarEntry::Outside),
-            (b"./", TarEntry::Outside),
-            (b"", TarEntry::Outside),
+            (b"but212-codefeed-c1863c8/", None),
+            (b"but212-codefeed-c1863c8///", None),
+            (b"but212-codefeed-c1863c8", None),
+            (b"///", None),
+            (b"./", None),
+            (b"", None),
             // Classification itself is pinned by `path::classification_corpus_is_stable`; one
             // ignored and one unstorable row show that the archive delegates to it.
-            (b"repo-root/Cargo.lock", TarEntry::Outside),
-            (b"repo-root/\xff\xfe", TarEntry::Unstorable),
+            (b"repo-root/Cargo.lock", None),
+            (b"repo-root/\xff\xfe", Some(Candidate::Unstorable)),
             // Free-group `..` cancellation within archive root
             (b"repo-root/src/../main.rs", valid("main.rs")),
             (b"repo-root/.hidden/../etc/passwd", valid("etc/passwd")),
-            (b"repo-root/src/..", TarEntry::Outside),
+            (b"repo-root/src/..", None),
         ];
         let default_exclude = ExcludePatterns::default();
         for (raw, expected) in ok_cases {
@@ -502,14 +536,8 @@ mod tests {
             classify_regular(b"./repo-root/src/main.rs", &default_exclude).unwrap(),
             valid("src/main.rs")
         );
-        assert_eq!(
-            classify_regular(b"./", &default_exclude).unwrap(),
-            TarEntry::Outside
-        );
-        assert_eq!(
-            classify_regular(b"./.", &default_exclude).unwrap(),
-            TarEntry::Outside
-        );
+        assert_eq!(classify_regular(b"./", &default_exclude).unwrap(), None);
+        assert_eq!(classify_regular(b"./.", &default_exclude).unwrap(), None);
     }
 
     #[test]
@@ -544,20 +572,21 @@ mod tests {
 
         // Subpath scoping: segment-boundary matching, stripping, and file-vs-dir check.
         let subpath = Subpath::new("crates/core").unwrap();
-        let classify =
-            |raw: &[u8], kind| classify_tar_entry(raw, kind, &default_exclude, MAX_PATH_DEPTH);
+        let classify = |raw: &[u8], kind| {
+            classify_scoped_entry(raw, kind, &subpath, &default_exclude, MAX_PATH_DEPTH)
+        };
         assert_eq!(
             classify(
                 b"repo-root/crates/core/src/lib.rs",
-                TarEntryKind::Regular(Some(&subpath))
+                ScopedEntryKind::Regular
             )
             .unwrap(),
-            TarEntry::Valid(normalized_path("src/lib.rs"))
+            TarEntry::Candidate(Candidate::Valid(normalized_path("src/lib.rs")))
         );
         assert_eq!(
             classify(
                 b"repo-root/crates/core_ext/src/lib.rs",
-                TarEntryKind::Regular(Some(&subpath))
+                ScopedEntryKind::Regular
             )
             .unwrap(),
             TarEntry::Outside
@@ -565,37 +594,23 @@ mod tests {
         assert_eq!(
             classify(
                 b"repo-root/crates/core/Cargo.lock",
-                TarEntryKind::Regular(Some(&subpath))
+                ScopedEntryKind::Regular
             )
             .unwrap(),
             TarEntry::SubpathPresent
         );
-        assert!(
-            classify(
-                b"repo-root/crates/core",
-                TarEntryKind::Regular(Some(&subpath))
-            )
-            .is_err()
-        );
+        assert!(classify(b"repo-root/crates/core", ScopedEntryKind::Regular).is_err());
         assert_eq!(
-            classify(b"repo-root/crates/core/", TarEntryKind::Directory(&subpath)).unwrap(),
+            classify(b"repo-root/crates/core/", ScopedEntryKind::Directory).unwrap(),
             TarEntry::SubpathPresent
         );
         assert_eq!(
-            classify(
-                b"repo-root/crates/core_ext/",
-                TarEntryKind::Directory(&subpath)
-            )
-            .unwrap(),
+            classify(b"repo-root/crates/core_ext/", ScopedEntryKind::Directory).unwrap(),
             TarEntry::Outside
         );
-        assert!(classify(b"repo-root/crates/core", TarEntryKind::Symlink(&subpath)).is_err());
+        assert!(classify(b"repo-root/crates/core", ScopedEntryKind::Symlink).is_err());
         assert_eq!(
-            classify(
-                b"repo-root/crates/core/link",
-                TarEntryKind::Symlink(&subpath)
-            )
-            .unwrap(),
+            classify(b"repo-root/crates/core/link", ScopedEntryKind::Symlink).unwrap(),
             TarEntry::Outside
         );
         let deep_dir = format!(
@@ -603,7 +618,7 @@ mod tests {
             vec!["d"; MAX_PATH_DEPTH + 2].join("/")
         );
         assert_eq!(
-            classify(deep_dir.as_bytes(), TarEntryKind::Directory(&subpath)).unwrap(),
+            classify(deep_dir.as_bytes(), ScopedEntryKind::Directory).unwrap(),
             TarEntry::SubpathPresent
         );
     }
@@ -613,15 +628,11 @@ mod tests {
         use crate::core::policy::MAX_FILE_SIZE;
 
         let state = MeterState::new();
-        let (state, cap) = state.read_limit(usize::MAX);
-        let cap = cap.unwrap();
+        let cap = state.read_limit(usize::MAX).unwrap();
         let (state, res) = state.record(cap as u64);
         assert_eq!(res, Err(Overrun::Decompressed));
-        assert_eq!(state.read_limit(1).1, Err(Overrun::Decompressed));
-        assert_eq!(
-            state.arm_header().read_limit(1).1,
-            Err(Overrun::Decompressed)
-        );
+        assert_eq!(state.read_limit(1), Err(Overrun::Decompressed));
+        assert_eq!(state.arm_header().read_limit(1), Err(Overrun::Decompressed));
         assert!(matches!(
             Overrun::Decompressed.into_domain_error(),
             DomainError::InvalidMetadata(_)
@@ -630,7 +641,18 @@ mod tests {
         let armed = MeterState::new().arm_header();
         let (armed, res) = armed.record(MAX_ARCHIVE_HEADER_BYTES);
         assert_eq!(res, Ok(()));
-        assert_eq!(armed.read_limit(1).1, Err(Overrun::Header));
+        // The header budget is exhausted: a probe read is still permitted, and recording it latches
+        // `Overrun::Header` (I-05), mirroring how the decompressed total detects its own overrun.
+        assert_eq!(armed.read_limit(1), Ok(1));
+        let (armed, res) = armed.record(1);
+        assert_eq!(res, Err(Overrun::Header));
+        assert_eq!(armed.overrun(), Some(Overrun::Header));
+
+        let (over_header, res) = MeterState::new()
+            .arm_header()
+            .record(MAX_ARCHIVE_HEADER_BYTES + 1);
+        assert_eq!(res, Err(Overrun::Header));
+        assert_eq!(over_header.overrun(), Some(Overrun::Header));
 
         let budget = MeterState::new().arm_header().disarm_header();
         let (budget, res) = budget.record(MAX_ARCHIVE_BYTES - MAX_FILE_SIZE / 2);
@@ -643,46 +665,42 @@ mod tests {
     }
 
     #[test]
-    fn maps_tar_entry_types_to_kinds() {
-        let sub = Subpath::new("crates/core").unwrap();
+    fn classify_tar_entry_dispatches_regular_and_scoped_scopes() {
+        let exclude = ExcludePatterns::default();
         assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Regular, None),
-            Some(TarEntryKind::Regular(None))
+            classify_tar_entry(
+                b"repo-root/src/lib.rs",
+                TarEntryScope::Regular,
+                &exclude,
+                MAX_PATH_DEPTH,
+            )
+            .unwrap(),
+            TarEntry::Candidate(Candidate::Valid(_))
         ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Continuous, None),
-            Some(TarEntryKind::Regular(None))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Regular, Some(&sub)),
-            Some(TarEntryKind::Regular(Some(_)))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Directory, Some(&sub)),
-            Some(TarEntryKind::Directory(_))
-        ));
-        assert!(matches!(
-            TarEntryKind::from_entry_type(EntryType::Symlink, Some(&sub)),
-            Some(TarEntryKind::Symlink(_))
-        ));
-        for entry_type in [
-            EntryType::Directory,
-            EntryType::Symlink,
-            EntryType::Link,
-            EntryType::Char,
-            EntryType::Block,
-            EntryType::Fifo,
-            EntryType::XHeader,
-            EntryType::XGlobalHeader,
-            EntryType::GNUSparse,
-            EntryType::GNULongName,
-            EntryType::GNULongLink,
-        ] {
-            assert_eq!(
-                TarEntryKind::from_entry_type(entry_type, None),
-                None,
-                "{entry_type:?}"
-            );
-        }
+        assert_eq!(
+            classify_tar_entry(
+                b"repo-root/",
+                TarEntryScope::Regular,
+                &exclude,
+                MAX_PATH_DEPTH,
+            )
+            .unwrap(),
+            TarEntry::Outside
+        );
+
+        let subpath = Subpath::new("src").unwrap();
+        assert_eq!(
+            classify_tar_entry(
+                b"repo-root/src/",
+                TarEntryScope::Scoped {
+                    kind: ScopedEntryKind::Directory,
+                    subpath: &subpath,
+                },
+                &exclude,
+                MAX_PATH_DEPTH,
+            )
+            .unwrap(),
+            TarEntry::SubpathPresent
+        );
     }
 }

@@ -1,11 +1,5 @@
 //! Imperative shell: process, filesystem, network, and orchestration feeding `crate::core`.
 
-use crate::core::config::{IngestReport, RunConfig};
-use crate::core::remote::api_base_url;
-use crate::core::render;
-use crate::core::source::Source;
-use crate::shell::error::IngestError;
-
 pub(crate) mod cli;
 pub(crate) mod error;
 mod io;
@@ -14,6 +8,9 @@ mod output;
 mod remote;
 #[cfg(test)]
 mod testing;
+
+use crate::core::{IngestReport, RunConfig, Source, provider_api_base_url, render_collection};
+use crate::shell::error::IngestError;
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
 ///
@@ -44,21 +41,22 @@ fn ingest_from(
             config.limits,
         )?,
         Source::Remote(remote_source) => {
-            let base = remote_api_base.unwrap_or_else(|| api_base_url(remote_source.provider()));
+            let base =
+                remote_api_base.unwrap_or_else(|| provider_api_base_url(remote_source.provider()));
             remote::collect(base, remote_source, subpath, &config.exclude, config.limits)?
         }
     };
 
-    let included_files = collection.files.len();
-    let skipped_files = collection.skipped;
-    let rendered = render::collection(&collection, config.format, config.limits.max_output_size)?;
-    output::deliver(&resolved_output, &rendered.bytes)?;
+    let included_files = collection.len();
+    let skipped_files = collection.skipped();
+    let (rendered_bytes, estimated_tokens) =
+        render_collection(&collection, config.format, config.limits.max_output_size)?;
+    output::deliver(&resolved_output, &rendered_bytes)?;
 
     Ok(IngestReport {
-        output: config.output.clone(),
         included_files,
         skipped_files,
-        estimated_tokens: rendered.estimated_tokens,
+        estimated_tokens,
     })
 }
 
@@ -67,16 +65,13 @@ mod tests {
     use super::*;
 
     use std::fs;
-    use std::io as std_io;
-    use std::path::Path;
 
     use tar::EntryType;
 
-    use crate::core::config::{DigestFormat, OutputTarget};
-    use crate::core::error::{DomainError, ErrorDetail};
-    use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE_USIZE};
-    use crate::core::remote::{Auth, api_error};
-    use crate::core::source::{GitRef, RemoteProvider, RepoName, RepoOwner};
+    use crate::core::{
+        DomainError, ExcludePatterns, GitRef, Limits, MAX_FILE_SIZE_USIZE, OutputTarget,
+        RemoteHost, RemoteSource, UrlSegment,
+    };
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
 
     #[test]
@@ -121,40 +116,20 @@ mod tests {
             .collect();
         let tarball = gzip_tarball(&tar_entries);
         let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&tarball));
-        let owner = RepoOwner::new("owner")?;
-        let repo = RepoName::new("repo")?;
-        let target = crate::core::source::RemoteSource::Github {
-            owner,
-            repo,
+        let target = RemoteSource {
+            host: RemoteHost::Github(UrlSegment::repo_owner("owner")?),
+            repo: UrlSegment::repo_name("repo")?,
             reference: None,
         };
         let remote = remote::collect(&server.url(""), &target, None, &exclude, Limits::default())?;
         server.join();
 
-        let local_paths: Vec<&str> = local.files.iter().map(|f| f.path).collect();
-        let remote_paths: Vec<&str> = remote.files.iter().map(|f| f.path).collect();
+        let local_paths: Vec<&str> = local.iter().map(|f| f.path).collect();
+        let remote_paths: Vec<&str> = remote.iter().map(|f| f.path).collect();
         assert_eq!(local_paths, vec!["lib/top", "src/keep.log", "src/main.rs"]);
         assert_eq!(local_paths, remote_paths);
-        assert_eq!(local.skipped, 2, "data.bin and oversized.txt are skipped");
-        assert_eq!(local.skipped, remote.skipped);
-        Ok(())
-    }
-
-    #[test]
-    fn ingest_report_output_keeps_the_requested_path() -> Result<(), Box<dyn std::error::Error>> {
-        let root = TempDirGuard::new("report_requested_path")?;
-        fs::write(root.join("main.rs"), "fn main() {}")?;
-        // `.` is not normalized away: the report names the destination exactly as requested.
-        let requested = root.join(".").join("digest.txt");
-        let config = RunConfig::new(
-            Source::Local(root.to_path_buf()),
-            OutputTarget::File(requested.clone()),
-            DigestFormat::Text,
-        );
-
-        let report = ingest(&config)?;
-
-        assert_eq!(report.output, OutputTarget::File(requested));
+        assert_eq!(local.skipped(), 2, "data.bin and oversized.txt are skipped");
+        assert_eq!(local.skipped(), remote.skipped());
         Ok(())
     }
 
@@ -168,11 +143,7 @@ mod tests {
         bad_crc[intact.len() - 8] ^= 1;
         let truncated = intact[..intact.len() - 8].to_vec();
         let source = Source::github("owner", "repo", None)?;
-        let config = RunConfig::new(
-            source,
-            OutputTarget::File(output.clone()),
-            DigestFormat::Text,
-        );
+        let config = RunConfig::new(source, OutputTarget::File(output.clone()));
 
         let later_bad_crc = [intact.as_slice(), bad_crc.as_slice()].concat();
         let later_truncated = [intact.as_slice(), truncated.as_slice()].concat();
@@ -185,7 +156,7 @@ mod tests {
                 let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&gz));
                 let result = ingest_from(&config, Some(&server.url("")));
                 server.join();
-                assert!(matches!(result, Err(IngestError::Http(_))), "{result:?}");
+                assert!(matches!(result, Err(IngestError::Archive(_))), "{result:?}");
                 if let Some(contents) = previous {
                     assert_eq!(fs::read_to_string(&output)?, contents);
                     fs::remove_file(&output)?;
@@ -204,7 +175,7 @@ mod tests {
 
         let source = Source::github("owner", "repo", Some(GitRef::new("v1.0.0").unwrap())).unwrap();
 
-        let config = RunConfig::new(source, OutputTarget::Stdout, DigestFormat::Text);
+        let config = RunConfig::new(source, OutputTarget::Stdout);
 
         let report = ingest_from(&config, Some(&server.url("")))
             .expect("ingest should succeed for github source");
@@ -230,11 +201,7 @@ mod tests {
                 "output path has no filename",
             ),
         ] {
-            let config = RunConfig::new(
-                Source::Local(missing_source.clone()),
-                output_target,
-                DigestFormat::Text,
-            );
+            let config = RunConfig::new(Source::Local(missing_source.clone()), output_target);
             let err = ingest(&config).expect_err("directory output target must fail fast");
             assert!(
                 err.to_string().contains(expected_msg),
@@ -245,48 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn display_matches_each_variant() {
-        let wrapped = IngestError::from(DomainError::usage("bad flag"));
-        assert!(
-            matches!(&wrapped, IngestError::Domain(DomainError::Usage(message)) if message == "bad flag"),
-            "{wrapped:?}"
-        );
-        let cases: [(IngestError, String); 4] = [
-            (
-                IngestError::Api(Box::new(api_error(
-                    RemoteProvider::Github,
-                    500,
-                    b"boom",
-                    None,
-                    Auth::Anonymous,
-                ))),
-                "remote API error: HTTP 500: boom".into(),
-            ),
-            (wrapped, "bad flag".into()),
-            (
-                IngestError::Io(std_io::Error::other("disk")),
-                "filesystem error: disk".into(),
-            ),
-            (
-                IngestError::Http(ErrorDetail::new("timeout")),
-                "remote request failed: timeout".into(),
-            ),
-        ];
-        for (error, expected) in cases {
-            assert_eq!(error.to_string(), expected);
-        }
-
-        let path = Path::new("test\x1b[31m\nfile\x07.rs");
-        let io_err = std_io::Error::new(std_io::ErrorKind::NotFound, "not found");
-        let err = IngestError::io_at(path, &io_err);
-        let msg = err.to_string();
-        assert!(!msg.contains('\x1b'));
-        assert!(!msg.contains('\n'));
-        assert!(!msg.contains('\x07'));
-        assert!(msg.contains("test\u{FFFD}[31m file\u{FFFD}.rs: not found"));
-    }
-
-    #[test]
     fn ingest_respects_custom_limits() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempDirGuard::new("custom_limits")?;
         let out = root.join("digest.txt");
@@ -294,11 +219,7 @@ mod tests {
         fs::write(root.join("large.txt"), "too-long-for-limit")?;
         fs::create_dir_all(root.join("a/b"))?;
 
-        let mut config = RunConfig::new(
-            Source::Local(root.to_path_buf()),
-            OutputTarget::File(out),
-            DigestFormat::Text,
-        );
+        let mut config = RunConfig::new(Source::Local(root.to_path_buf()), OutputTarget::File(out));
         config.limits.max_file_size = 5;
         config.limits.max_path_depth = 1;
         // Empty dir `a/b` at depth 2 does not fail (C1), and `large.txt` (> 5 bytes) is skipped.

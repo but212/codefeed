@@ -25,12 +25,13 @@ fn run_in(dir: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Outp
         .expect("CLI process should start")
 }
 
+const EXPECTED_HELP: &str = "Usage: codefeed <SOURCE> [options]\n\nArguments:\n  <SOURCE>                path or repository URL to ingest; may appear anywhere\n\nOptions:\n  -o, --output <PATH|->    write digest to <PATH> (default: digest.txt) or stdout (-)\n  -r, --ref <REF>          git revision to check out for remote sources\n  -p, --path <SUBPATH>     ingest only a relative subdirectory of the source\n  -f, --format <text|xml>  serialize digest as text (default) or XML\n  -x, --exclude <PATTERN>  exclude matching paths; repeatable, order preserved\n  -h, --help               print this help and exit\n  -V, --version            print version and exit\n  --                       treat every following argument as <SOURCE>\n";
+
 #[test]
 fn help_and_version_exit_successfully_without_ingesting() {
-    let expected_help = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...\n";
     let expected_version = format!("codefeed {}\n", env!("CARGO_PKG_VERSION"));
     let cases: [(&[&str], &str); 2] = [
-        (&[".", "--help"], expected_help),
+        (&[".", "--help"], EXPECTED_HELP),
         (&[".", "-V"], &expected_version),
     ];
     for (args, expected_stdout) in cases {
@@ -102,7 +103,7 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
     assert!(!dash_stdout.contains("Wrote"), "stdout: {dash_stdout}");
     let dash_stderr = String::from_utf8_lossy(&dash_output.stderr);
     assert!(
-        dash_stderr.contains("Wrote to stdout (1 files, 0 skipped, ~"),
+        dash_stderr.contains("Wrote to stdout (1 file, 0 skipped, ~"),
         "stderr: {dash_stderr}"
     );
 
@@ -115,7 +116,7 @@ fn default_file_and_dash_stdout_outputs_match() -> Result<(), Box<dyn Error>> {
     // File mode reports its summary on stdout; stream mode uses stderr.
     let file_stdout = String::from_utf8_lossy(&file_output.stdout);
     assert!(
-        file_stdout.contains("Wrote digest.txt (1 files, 0 skipped, ~"),
+        file_stdout.contains("Wrote digest.txt (1 file, 0 skipped, ~"),
         "stdout: {file_stdout}"
     );
     assert_eq!(fs::read(root.join("digest.txt"))?, dash_output.stdout);
@@ -209,10 +210,7 @@ fn help_after_non_utf8_source_exits_successfully() {
     let output = run([source.as_os_str(), OsStr::new("--help")]);
 
     assert!(output.status.success(), "output: {output:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]..."
-    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), EXPECTED_HELP);
     assert!(output.stderr.is_empty(), "output: {output:?}");
 }
 
