@@ -106,7 +106,7 @@ Purity rules and one-way Shell-to-Core dependency: [coding convention § 3](docs
 - `local/`: Local walk (`walk.rs`), `.gitignore` loading, and the sequence-stamped producer/worker pipeline (`mod.rs`).
 - `remote/`: Collection orchestration in `mod.rs`; HTTP configuration, credentials, request execution, retries, and response errors in `client.rs`; metered tarball ingestion (`StreamMeter`, `Metered`, `drain_entry`) and entry admission in `archive.rs`.
 - `output.rs`: Destination resolution, atomic file writes, and delivery.
-- `testing.rs`, `testing/temp_dir.rs`: Test helpers and shared `TempDirGuard`.
+- `testing/`: Test helpers in `mod.rs` and shared `TempDirGuard` in `temp_dir.rs`.
 
 ### Public API (`src/lib.rs`)
 
