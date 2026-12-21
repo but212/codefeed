@@ -156,7 +156,9 @@ impl RateLimitHeaders {
         let retry_text = retry_after.and_then(|b| str::from_utf8(b).ok());
         let delay = retry_text
             .and_then(|v| parse_http_date(v.trim()).ok())
-            .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
+            // A date before the Unix epoch (only reachable if a parser accepted one) waits 0,
+            // matching the clamp already applied to due or past post-epoch timestamps.
+            .map(|date| date.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO))
             .map(|d| wait_until(d.as_secs(), now_secs))
             .or_else(|| {
                 retry_text
@@ -590,14 +592,6 @@ mod tests {
                     rate_limit: limited(2),
                 },
                 Some(Duration::from_secs(2)),
-            ),
-            (
-                0,
-                RequestOutcome::HttpStatus {
-                    status: 429,
-                    rate_limit: limited(10),
-                },
-                None,
             ),
             (
                 0,

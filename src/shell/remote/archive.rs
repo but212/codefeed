@@ -69,9 +69,7 @@ impl StreamMeter {
 
     /// Largest read allowed now, applying the armed header budget and the stream total.
     fn read_limit(&self, requested: usize) -> Result<usize, Overrun> {
-        let (next, result) = self.state.get().read_limit(requested);
-        self.state.set(next);
-        result
+        self.state.get().read_limit(requested)
     }
 
     /// Accounts for physical bytes read or sparse holes reconstructed.

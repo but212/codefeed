@@ -39,8 +39,8 @@ where
         Ok(report) => report,
         Err(error) => return report_error(&error),
     };
-    let message = completion_message(&report);
-    match &report.output {
+    let message = completion_message(&report, &config.output);
+    match &config.output {
         OutputTarget::File(_) => {
             let _ = writeln!(std::io::stdout().lock(), "{message}");
         }

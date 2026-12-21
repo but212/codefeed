@@ -18,35 +18,34 @@ impl Subpath {
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
-    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
-    /// segments.
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, absolute (starts with `/`),
+    /// contains `\`, NUL, or ASCII control characters, or contains `..` segments.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let raw = value.into();
-        if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
-        {
+        if raw.starts_with('/') || raw.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7F) {
             return Err(DomainError::invalid_source(
                 "--path must be a relative slash-separated path without control characters",
             ));
         }
         let mut segments = Vec::new();
+        let mut needs_normalize = false;
         for seg in raw.split('/') {
             if seg == ".." {
                 return Err(DomainError::invalid_source("invalid --path subpath"));
             }
             if !seg.is_empty() && seg != "." {
                 segments.push(seg);
+            } else {
+                needs_normalize = true;
             }
         }
-        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
+        if segments.is_empty() {
             return Err(DomainError::invalid_source("invalid --path subpath"));
         }
-        let normalized_len =
-            segments.iter().map(|seg| seg.len()).sum::<usize>() + segments.len() - 1;
-        if normalized_len == raw.len() {
-            Ok(Self(raw))
-        } else {
+        if needs_normalize {
             Ok(Self(segments.join("/")))
+        } else {
+            Ok(Self(raw))
         }
     }
 }
@@ -102,19 +101,6 @@ pub(crate) struct AdmittedDir {
     output_prefix: Option<String>,
 }
 
-/// Extends an output prefix with directory segment `name`, returning `None` on invalid UTF-8
-/// or when the prefix would exceed `MAX_PATH_BYTES`.
-fn advance_output_prefix(prefix: Option<String>, name: &[u8]) -> Option<String> {
-    let mut prefix = prefix?;
-    let segment = str::from_utf8(name).ok()?;
-    if prefix.len().saturating_add(segment.len()).saturating_add(2) > MAX_PATH_BYTES {
-        return None;
-    }
-    prefix.push_str(segment);
-    prefix.push('/');
-    Some(prefix)
-}
-
 impl AdmittedDir {
     /// The source root, which has no ancestors to check.
     pub(crate) const fn root() -> Self {
@@ -144,7 +130,15 @@ pub(crate) fn admit_dir(
         return None;
     }
     let match_prefix = exclude.advance(dir.match_prefix, name)?;
-    let output_prefix = advance_output_prefix(dir.output_prefix, name);
+    let output_prefix = dir.output_prefix.and_then(|mut prefix| {
+        let segment = str::from_utf8(name).ok()?;
+        if prefix.len().saturating_add(segment.len()).saturating_add(2) > MAX_PATH_BYTES {
+            return None;
+        }
+        prefix.push_str(segment);
+        prefix.push('/');
+        Some(prefix)
+    });
     Some(AdmittedDir {
         depth: dir.depth + 1,
         match_prefix,
@@ -225,17 +219,6 @@ mod tests {
     use super::*;
     use crate::core::policy::MAX_PATH_DEPTH;
 
-    /// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
-    fn classify_path_segments(
-        rel: &[u8],
-        exclude: &ExcludePatterns,
-    ) -> Result<Option<Candidate>, DomainError> {
-        let segments = rel
-            .split(|&b| b == b'/')
-            .filter(|seg| !seg.is_empty() && *seg != b".");
-        classify_segments(segments, exclude, MAX_PATH_DEPTH)
-    }
-
     #[test]
     fn subpath_validates_and_normalizes_segments() {
         assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
@@ -253,9 +236,14 @@ mod tests {
         let long = "a".repeat(5000);
         assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
 
+        // Whitespace is a valid segment generator: only structurally empty paths are rejected,
+        // so all-whitespace segments are consistent with partially-whitespace ones.
+        assert_eq!(&*Subpath::new("   ").unwrap(), "   ");
+        assert_eq!(&*Subpath::new("   /   ").unwrap(), "   /   ");
+        assert_eq!(&*Subpath::new("\u{00A0}").unwrap(), "\u{00A0}");
+
         for rejected in [
             "",
-            "   ",
             "/",
             ".",
             "./.",
@@ -281,23 +269,27 @@ mod tests {
         segments.push(b"x.log".as_slice());
 
         let exclude = ExcludePatterns::new(["*.log"]).unwrap();
-        let joined = segments.join(&b'/');
         assert!(matches!(
-            classify_path_segments(&joined, &exclude),
+            classify_segments(segments.iter().copied(), &exclude, MAX_PATH_DEPTH),
             Ok(None)
         ));
         // Without the exclusion the path is over `MAX_PATH_BYTES`, so it is unstorable (I-03).
         assert!(matches!(
-            classify_path_segments(&joined, &ExcludePatterns::default()),
+            classify_segments(
+                segments.iter().copied(),
+                &ExcludePatterns::default(),
+                MAX_PATH_DEPTH
+            ),
             Ok(Some(Candidate::Unstorable))
         ));
 
         // I-03: a `Valid` path is at most `MAX_PATH_BYTES` bytes. One byte more is `Unstorable`.
-        for prefix in ["", "src/"] {
+        for prefix in [None, Some(b"src".as_slice())] {
+            let prefix_len = prefix.map_or(0, |p| p.len() + 1);
             let classify = |total: usize| {
-                let leaf = "f".repeat(total - prefix.len());
-                let raw = format!("{prefix}{leaf}");
-                classify_path_segments(raw.as_bytes(), &ExcludePatterns::default())
+                let leaf = "f".repeat(total - prefix_len);
+                let segments = prefix.into_iter().chain(std::iter::once(leaf.as_bytes()));
+                classify_segments(segments, &ExcludePatterns::default(), MAX_PATH_DEPTH)
             };
             assert!(
                 matches!(
@@ -448,8 +440,7 @@ mod tests {
             ),
         ];
         for (segments, exclude, expected) in cases {
-            let joined = segments.join(&b'/');
-            let actual = classify_path_segments(&joined, exclude)
+            let actual = classify_segments(segments.iter().copied(), exclude, MAX_PATH_DEPTH)
                 .map_err(|err| assert!(matches!(err, DomainError::InvalidMetadata(_))));
             assert_eq!(actual, expected, "segments: {segments:?}");
         }
@@ -486,8 +477,11 @@ mod tests {
                     .copied()
                     .filter(|seg| !seg.is_empty() && *seg != b".")
                     .collect();
-                let joined = segments.join(&b'/');
-                let result = classify_path_segments(&joined, &ExcludePatterns::default());
+                let result = classify_segments(
+                    kept.iter().copied(),
+                    &ExcludePatterns::default(),
+                    MAX_PATH_DEPTH,
+                );
                 match result {
                     Ok(Some(Candidate::Valid(path))) => {
                         let expected: Vec<&str> = kept

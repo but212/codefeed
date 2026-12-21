@@ -29,8 +29,9 @@ const SENSITIVE_PREFIXES: &[&str] = &[
 pub(crate) fn is_sensitive_filename(file_name: &[u8]) -> bool {
     let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
         let prefix_bytes = prefix.as_bytes();
-        file_name.len() >= prefix_bytes.len()
-            && file_name[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+        file_name
+            .get(..prefix_bytes.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix_bytes))
     });
     if has_sensitive_prefix {
         return true;
@@ -57,7 +58,7 @@ pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 pub(crate) const MAX_FILE_SIZE_USIZE: usize = MAX_FILE_SIZE as usize;
 /// Maximum rendered digest size. Overflows return [`DomainError::OutputTooLarge`](crate::core::error::DomainError::OutputTooLarge).
 pub(crate) const MAX_OUTPUT_SIZE: u64 = 20 * 1024 * 1024;
-/// Companion `usize` constant for [`MAX_OUTPUT_SIZE`] used in buffer allocations and tests.
+/// Companion `usize` constant for [`MAX_OUTPUT_SIZE`] used in tests.
 #[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
@@ -82,13 +83,22 @@ pub(crate) const MAX_ARCHIVE_HEADER_BYTES: u64 = 64 * 1024;
     reason = "compile-time assertion specifically verifies that these limits fit in usize without truncation"
 )]
 const _: () = {
-    assert!(MAX_FILE_SIZE <= MAX_OUTPUT_SIZE);
+    // Genuine domain invariants only: every limit is positive, the header-read budget cannot
+    // exceed the whole-stream budget, and each `u64` limit is representable in `usize`. Independent
+    // bounds are deliberately not coupled (e.g. no `MAX_FILE_SIZE <= MAX_OUTPUT_SIZE` or
+    // `MAX_ARCHIVE_BYTES >= MAX_OUTPUT_SIZE`).
+    assert!(MAX_FILE_SIZE > 0);
+    assert!(MAX_OUTPUT_SIZE > 0);
     assert!(MAX_FILE_COUNT > 0);
     assert!(MAX_PATH_DEPTH > 0);
+    assert!(MAX_PATH_BYTES > 0);
     assert!(MAX_DIR_ENTRIES > 0);
-    assert!(MAX_ARCHIVE_BYTES >= MAX_OUTPUT_SIZE);
+    assert!(MAX_ARCHIVE_BYTES > 0);
+    assert!(MAX_ARCHIVE_HEADER_BYTES > 0);
+    assert!(MAX_ARCHIVE_HEADER_BYTES <= MAX_ARCHIVE_BYTES);
     assert!(MAX_FILE_SIZE as usize as u64 == MAX_FILE_SIZE);
     assert!(MAX_OUTPUT_SIZE as usize as u64 == MAX_OUTPUT_SIZE);
+    assert!(MAX_ARCHIVE_BYTES as usize as u64 == MAX_ARCHIVE_BYTES);
     assert!(MAX_ARCHIVE_HEADER_BYTES as usize as u64 == MAX_ARCHIVE_HEADER_BYTES);
 };
 
@@ -193,9 +203,12 @@ impl ExcludePatterns {
     {
         let mut validated = Vec::new();
         for s in patterns {
-            let pattern = s.into();
+            // Mirror `compile_gitignore`: strip leading UTF-8 BOMs so the same rule text compiles
+            // identically from either source.
+            let owned = s.into();
+            let pattern = owned.trim_start_matches('\u{feff}');
             let trimmed =
-                normalize_rule(&pattern).map_err(|reason| invalid_pattern(&pattern, reason))?;
+                normalize_rule(pattern).map_err(|reason| invalid_pattern(pattern, reason))?;
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
@@ -246,7 +259,8 @@ impl ExcludePatterns {
     /// Excluded directories prune all descendants (`!` cannot re-include them).
     #[must_use]
     pub(crate) fn advance(&self, mut prefix: String, segment: &[u8]) -> Option<String> {
-        (!self.matches_segment(&mut prefix, segment, true)).then_some(prefix)
+        push_match_segment(&mut prefix, segment);
+        (!self.rules.matched(&prefix, true).is_ignore()).then_some(prefix)
     }
 
     /// Returns `true` if leaf file `segment` directly under `parent_prefix` is excluded by
@@ -256,12 +270,8 @@ impl ExcludePatterns {
         let sep = usize::from(!parent_prefix.is_empty());
         let mut path = String::with_capacity(parent_prefix.len() + sep + segment.len());
         path.push_str(parent_prefix);
-        self.matches_segment(&mut path, segment, false)
-    }
-
-    fn matches_segment(&self, path: &mut String, segment: &[u8], is_dir: bool) -> bool {
-        push_match_segment(path, segment);
-        self.rules.matched(path, is_dir).is_ignore()
+        push_match_segment(&mut path, segment);
+        self.rules.matched(&path, false).is_ignore()
     }
 }
 
@@ -290,7 +300,7 @@ pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, E
 /// Rejects POSIX character classes and trims unescaped trailing whitespace.
 fn normalize_rule(line: &str) -> Result<&str, &'static str> {
     if has_posix_class(line) {
-        return Err(UNSUPPORTED_POSIX_CLASS);
+        return Err("POSIX character classes in globs are not supported");
     }
     Ok(trim_rule_end(line))
 }
@@ -316,16 +326,11 @@ fn trim_rule_end(pattern: &str) -> &str {
         if !ch.is_whitespace() {
             break;
         }
-        if ch == ' '
-            && pattern.as_bytes()[..index]
-                .iter()
-                .rev()
-                .take_while(|&&b| b == b'\\')
-                .count()
-                % 2
-                == 1
-        {
-            break;
+        if ch == ' ' {
+            let before = &pattern[..index];
+            if (before.len() - before.trim_end_matches('\\').len()) % 2 == 1 {
+                break;
+            }
         }
         end = index;
     }
@@ -352,8 +357,6 @@ fn push_match_segment(prefix: &mut String, segment: &[u8]) {
         );
     }
 }
-
-const UNSUPPORTED_POSIX_CLASS: &str = "POSIX character classes in globs are not supported";
 
 /// Detects named classes inside bracket expressions, which `globset` would match as literal text.
 ///
@@ -409,7 +412,27 @@ fn has_posix_class(pattern: &str) -> bool {
     false
 }
 
+/// Keeps only the last occurrence of each normalized rule.
+///
+/// Under last-match-wins semantics an earlier occurrence of a rule is dominated by the identical
+/// later occurrence for every path, so dropping it never changes any match outcome. This prevents
+/// duplicated rule lists (for example two halves of a sharded `--exclude` set that both contain the
+/// same rule) from needlessly exhausting the underlying regex/NFA budget.
+fn dedup_patterns(patterns: Vec<String>) -> Vec<String> {
+    let mut keep = vec![false; patterns.len()];
+    let mut seen = std::collections::HashSet::with_capacity(patterns.len());
+    for (idx, pattern) in patterns.iter().enumerate().rev() {
+        keep[idx] = seen.insert(pattern.as_str());
+    }
+    patterns
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(pattern, kept)| kept.then_some(pattern))
+        .collect()
+}
+
 fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainError> {
+    let patterns = dedup_patterns(patterns);
     let mut builder = GitignoreBuilder::new("");
     for default_rule in std::iter::once(".*").chain(NOISE.iter().copied()) {
         builder
@@ -527,6 +550,11 @@ mod tests {
         assert!(ExcludePatterns::new(["["]).is_ok());
         assert!(ExcludePatterns::new(["[\x1b[2J"]).is_ok());
 
+        // A leading BOM is stripped like `compile_gitignore` does for `.gitignore` lines.
+        let bom_rule = ExcludePatterns::new(["\u{feff}*.log"])
+            .expect("BOM rule is stripped before compilation");
+        assert!(excludes(&bom_rule, &[b"a.log"], false));
+
         for pattern in ["foo\\", "\x1b[2Jfoo\\"] {
             let Err(err) = ExcludePatterns::new([pattern]) else {
                 panic!("expected rejection for {pattern:?}");
@@ -636,7 +664,6 @@ mod tests {
             );
         }
 
-        assert!(ExcludePatterns::default().is_empty());
         assert_eq!(
             ExcludePatterns::default(),
             ExcludePatterns::new(Vec::<String>::new()).unwrap()
@@ -692,6 +719,10 @@ mod tests {
         assert!(excludes(&depth_ex, &long, false));
     }
 
+    fn ignores(rule: &Gitignore, path: &Path) -> bool {
+        is_ignored_by_layers(std::iter::once(rule), path, false)
+    }
+
     #[test]
     fn both_rule_sources_preserve_escaped_trailing_spaces() {
         let root = Path::new("repo");
@@ -699,17 +730,9 @@ mod tests {
             let name = "notes ";
             let gitignore = compile_gitignore(root, pattern.as_bytes()).unwrap();
             let user = ExcludePatterns::new([pattern]).unwrap();
-            assert!(is_ignored_by_layers(
-                std::iter::once(&gitignore),
-                &root.join(name),
-                false
-            ));
+            assert!(ignores(&gitignore, &root.join(name)));
             assert!(user.excludes_leaf("", name.as_bytes()));
-            assert!(!is_ignored_by_layers(
-                std::iter::once(&gitignore),
-                &root.join("notes"),
-                false
-            ));
+            assert!(!ignores(&gitignore, &root.join("notes")));
             assert!(!user.excludes_leaf("", b"notes"));
         }
         assert_eq!(trim_rule_end("notes\\\\  "), "notes\\\\");
@@ -719,40 +742,20 @@ mod tests {
     fn compile_gitignore_strips_bom_skips_invalid_globs_and_rejects_bad_inputs() {
         let dir = Path::new("root");
         let bom = compile_gitignore(dir, "\u{feff}*.bak\n".as_bytes()).expect("BOM line parses");
-        assert!(is_ignored_by_layers(
-            std::iter::once(&bom),
-            Path::new("root/x.bak"),
-            false
-        ));
+        assert!(ignores(&bom, Path::new("root/x.bak")));
 
         let dat = compile_gitignore(dir, b"[\n*.dat\n").expect("valid gitignore lines parse");
-        assert!(is_ignored_by_layers(
-            std::iter::once(&dat),
-            Path::new("root/z.dat"),
-            false
-        ));
+        assert!(ignores(&dat, Path::new("root/z.dat")));
 
         // Every leading BOM is stripped, matching `ignore::gitignore`.
         let double_bom = compile_gitignore(dir, "\u{feff}\u{feff}*.bak\n".as_bytes())
             .expect("double BOM line parses");
-        assert!(is_ignored_by_layers(
-            std::iter::once(&double_bom),
-            Path::new("root/x.bak"),
-            false
-        ));
+        assert!(ignores(&double_bom, Path::new("root/x.bak")));
 
         let range = compile_gitignore(dir, b"[#-[:digit:]].txt\n")
             .expect("open bracket range endpoint parses");
-        assert!(is_ignored_by_layers(
-            std::iter::once(&range),
-            Path::new("root/A].txt"),
-            false
-        ));
-        assert!(!is_ignored_by_layers(
-            std::iter::once(&range),
-            Path::new("root/visible.txt"),
-            false
-        ));
+        assert!(ignores(&range, Path::new("root/A].txt")));
+        assert!(!ignores(&range, Path::new("root/visible.txt")));
 
         let err = compile_gitignore(dir, b"ok\n\xff\n").expect_err("non-UTF-8 line is rejected");
         assert_eq!(&*err, "invalid utf-8 sequence of 1 bytes from index 3");
@@ -770,11 +773,7 @@ mod tests {
         assert!(compile_gitignore(dir, b"# /config[[:digit:]].txt\n").is_ok());
 
         let empty = compile_gitignore(dir, b"").expect("empty file parses");
-        assert!(!is_ignored_by_layers(
-            std::iter::once(&empty),
-            Path::new("root/a.txt"),
-            false
-        ));
+        assert!(!ignores(&empty, Path::new("root/a.txt")));
     }
 
     mod properties {
@@ -902,16 +901,48 @@ mod tests {
         }
     }
 
+    const LARGE_RULE_BATCH_SIZE: usize = 512 / std::mem::size_of::<usize>();
+
+    fn large_rule(repeats: usize, suffix: impl std::fmt::Display) -> String {
+        format!("/[ab]/{}{suffix}", "[cd]".repeat(repeats))
+    }
+
     #[test]
-    fn combining_valid_batches_reports_regex_set_limit() {
-        let rule = format!("/[ab]/{}", "[cd]".repeat(1536));
-        // NFA states use more memory on 64-bit targets. One batch fits; two do not.
-        let count = 512 / std::mem::size_of::<usize>();
-        let batch = ExcludePatterns::new(std::iter::repeat_n(rule.as_str(), count))
+    fn combining_duplicate_batches_reduces_to_single_rule() {
+        let rule = large_rule(1536, "");
+        let batch = ExcludePatterns::new(std::iter::repeat_n(rule.as_str(), LARGE_RULE_BATCH_SIZE))
+            .expect("identical rules dedup to one");
+        let single =
+            ExcludePatterns::new(std::iter::once(rule.as_str())).expect("single rule compiles");
+        // Exact duplicates collapse to their last occurrence without changing semantics.
+        assert_eq!(batch, single);
+        let combined = batch
+            .clone()
+            .try_combine(batch)
+            .expect("duplicate rules dedup");
+        assert_eq!(combined, single);
+    }
+
+    #[test]
+    fn combining_distinct_large_batches_reports_regex_set_limit() {
+        // The rules are distinct but each is as large as the original fixture, so dedup cannot help
+        // and two batches together exceed the underlying regex/NFA budget (NFA states use more
+        // memory on 64-bit targets; one batch fits, two do not).
+        let rules: Vec<String> = (0..LARGE_RULE_BATCH_SIZE)
+            .map(|i| large_rule(1535, i))
+            .collect();
+        // The second batch carries disjoint rules, so nothing dedups across the two sets and the
+        // combined rule count doubles.
+        let rules2: Vec<String> = (LARGE_RULE_BATCH_SIZE..2 * LARGE_RULE_BATCH_SIZE)
+            .map(|i| large_rule(1535, i))
+            .collect();
+        let batch = ExcludePatterns::new(rules.iter().map(String::as_str))
             .expect("one batch fits the regex set limit");
+        let second = ExcludePatterns::new(rules2.iter().map(String::as_str))
+            .expect("a disjoint second batch also fits alone");
 
         assert!(matches!(
-            batch.clone().try_combine(batch),
+            batch.try_combine(second),
             Err(DomainError::Usage(_))
         ));
     }

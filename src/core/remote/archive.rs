@@ -1,7 +1,5 @@
 //! Tar archive protocol rules: PAX revision parsing, path normalization, and byte-budget state.
 
-use std::str;
-
 use memchr::memchr;
 
 use crate::core::error::DomainError;
@@ -15,7 +13,10 @@ pub(crate) const ARCHIVE_PAX_GLOBAL_BYTES: u64 = 1024;
 
 const _: () = {
     // Padding (511) + three extension bodies, each a header block plus a full-length path, + final header.
-    assert!(MAX_ARCHIVE_HEADER_BYTES >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + 1024) + 512);
+    assert!(
+        MAX_ARCHIVE_HEADER_BYTES
+            >= 511 + 3 * (512 + MAX_PATH_BYTES as u64 + ARCHIVE_PAX_GLOBAL_BYTES) + 512
+    );
     // One maximal record `NN comment=<64 hex>\n` (`parse_pax_comment` accepts 64-hex SHAs).
     assert!(ARCHIVE_PAX_GLOBAL_BYTES >= ("NN comment=".len() + 64 + 1) as u64);
 };
@@ -23,9 +24,12 @@ const _: () = {
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
 pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
-    let text = str::from_utf8(bytes).ok()?;
-    let is_sha = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let mut rest = text.as_bytes();
+    let is_sha = |s: &[u8]| matches!(s.len(), 40 | 64) && s.iter().all(|b| b.is_ascii_hexdigit());
+    let extract_sha = |payload: &[u8]| {
+        let comment = payload.strip_prefix(b"comment=")?.trim_ascii();
+        is_sha(comment).then(|| comment.iter().map(|&b| b as char).collect())
+    };
+    let mut rest = bytes;
     let mut saw_framed = false;
     while !rest.is_empty() {
         let Some(sp) = memchr(b' ', rest) else {
@@ -36,23 +40,25 @@ pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
             break;
         }
         saw_framed = true;
-        let len: usize = str::from_utf8(len_bytes).ok()?.parse().ok()?;
+        let mut len = 0_usize;
+        for &b in len_bytes {
+            len = len.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+        }
         if len <= sp + 1 || len > rest.len() || rest[len - 1] != b'\n' {
             return None;
         }
-        let payload = str::from_utf8(&rest[sp + 1..len - 1]).ok()?;
-        if let Some(comment) = payload.strip_prefix("comment=").map(str::trim_ascii)
-            && is_sha(comment)
-        {
-            return Some(comment.to_owned());
+        // Frames are scanned at the byte level: sibling records may carry non-UTF-8 payloads, and
+        // only a candidate that actually begins with `comment=` is validated as ASCII hex.
+        let payload = &rest[sp + 1..len - 1];
+        if let Some(sha) = extract_sha(payload) {
+            return Some(sha);
         }
         rest = &rest[len..];
     }
     if saw_framed {
         return None;
     }
-    let comment = text.trim_ascii().strip_prefix("comment=")?.trim_ascii();
-    is_sha(comment).then(|| comment.to_owned())
+    extract_sha(bytes.trim_ascii())
 }
 
 /// Archive entry kind probed when `--path` scoping is active.
@@ -153,40 +159,24 @@ pub(crate) fn classify_scoped_entry(
     let Some(reduced) = reduce_segments(raw_bytes)? else {
         return Ok(TarEntry::Outside);
     };
-    let rest = match kind {
-        ScopedEntryKind::Regular => {
-            let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
-                return Ok(TarEntry::Outside);
-            };
-            if rest.is_empty() {
-                return Err(DomainError::invalid_source("subpath is not a directory"));
-            }
-            rest
-        }
-        ScopedEntryKind::Directory => {
-            return Ok(if strip_subpath_prefix(&reduced, subpath).is_some() {
-                TarEntry::SubpathPresent
-            } else {
-                TarEntry::Outside
-            });
-        }
-        ScopedEntryKind::Symlink => {
-            let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
-                return Ok(TarEntry::Outside);
-            };
-            return if rest.is_empty() {
-                Err(DomainError::invalid_source("subpath is not a directory"))
-            } else {
-                Ok(TarEntry::Outside)
-            };
-        }
+    // One prefix strip covers every kind: `..` outside `subpath` is `Outside`, and the remainder
+    // (plus `kind`) decides the outcome.
+    let Some(rest) = strip_subpath_prefix(&reduced, subpath) else {
+        return Ok(TarEntry::Outside);
     };
-    Ok(
-        match classify_segments(rest.iter().copied(), exclude, max_path_depth)? {
-            Some(candidate) => TarEntry::Candidate(candidate),
-            None => TarEntry::SubpathPresent,
-        },
-    )
+    if rest.is_empty() && kind != ScopedEntryKind::Directory {
+        return Err(DomainError::invalid_source("subpath is not a directory"));
+    }
+    match kind {
+        ScopedEntryKind::Regular => Ok(
+            match classify_segments(rest.iter().copied(), exclude, max_path_depth)? {
+                Some(candidate) => TarEntry::Candidate(candidate),
+                None => TarEntry::SubpathPresent,
+            },
+        ),
+        ScopedEntryKind::Directory => Ok(TarEntry::SubpathPresent),
+        ScopedEntryKind::Symlink => Ok(TarEntry::Outside),
+    }
 }
 
 /// Which stream limit a read overran. Recorded on [`MeterState`] so the failure cannot be mistaken
@@ -295,44 +285,39 @@ impl MeterState {
         }
     }
 
-    /// Largest read allowed now. The total allows one byte past its limit, so an overrun is detected
-    /// rather than mistaken for end of stream.
-    pub(crate) fn read_limit(self, requested: usize) -> (Self, Result<usize, Overrun>) {
-        let (header_remaining, total) = match self.active() {
-            Ok(active) => active,
-            Err(overrun) => return (self, Err(overrun)),
-        };
+    /// Largest read allowed now. Both budgets allow one byte past their limit, so an overrun is
+    /// detected and latched by [`Self::record`] rather than mistaken for end of stream.
+    pub(crate) fn read_limit(self, requested: usize) -> Result<usize, Overrun> {
+        let (header_remaining, total) = self.active()?;
         let total_cap = (MAX_ARCHIVE_BYTES - total) + 1;
         let cap = match header_remaining {
-            Some(0) if requested > 0 => {
-                return (
-                    Self(MeterInner::Overrun(Overrun::Header)),
-                    Err(Overrun::Header),
-                );
-            }
-            Some(remaining) => remaining.min(total_cap),
+            Some(remaining) => remaining.saturating_add(1).min(total_cap),
             None => total_cap,
         };
-        let allowed = cap.min(requested as u64);
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "allowed <= requested as u64, so it fits in usize"
-        )]
-        (self, Ok(allowed as usize))
+        Ok(usize::try_from(cap).map_or(requested, |c| c.min(requested)))
+    }
+
+    /// Returns active `(header_remaining, total)` if `bytes` fits, or latches `Overrun::Decompressed`.
+    const fn check_decompressed_budget(
+        self,
+        bytes: u64,
+    ) -> (Self, Result<(Option<u64>, u64), Overrun>) {
+        match self.active() {
+            Ok((_, total)) if bytes > MAX_ARCHIVE_BYTES - total => (
+                Self(MeterInner::Overrun(Overrun::Decompressed)),
+                Err(Overrun::Decompressed),
+            ),
+            Ok(active) => (self, Ok(active)),
+            Err(overrun) => (self, Err(overrun)),
+        }
     }
 
     /// Accounts for physical bytes read or sparse holes reconstructed.
     pub(crate) const fn record(self, read: u64) -> (Self, Result<(), Overrun>) {
-        let (header_remaining, total) = match self.active() {
-            Ok(active) => active,
-            Err(overrun) => return (self, Err(overrun)),
+        let (header_remaining, total) = match self.check_decompressed_budget(read) {
+            (_, Ok(active)) => active,
+            (next, Err(overrun)) => return (next, Err(overrun)),
         };
-        if read > MAX_ARCHIVE_BYTES - total {
-            return (
-                Self(MeterInner::Overrun(Overrun::Decompressed)),
-                Err(Overrun::Decompressed),
-            );
-        }
         let next_header = match header_remaining {
             Some(remaining) => match remaining.checked_sub(read) {
                 Some(left) => Some(left),
@@ -356,17 +341,10 @@ impl MeterState {
 
     /// Checks whether a sparse entry of logical `size` fits within remaining decompressed budget.
     pub(crate) const fn check_sparse(self, size: u64) -> (Self, Result<(), Overrun>) {
-        let (_, total) = match self.active() {
-            Ok(active) => active,
-            Err(overrun) => return (self, Err(overrun)),
-        };
-        if size > MAX_ARCHIVE_BYTES - total {
-            return (
-                Self(MeterInner::Overrun(Overrun::Decompressed)),
-                Err(Overrun::Decompressed),
-            );
+        match self.check_decompressed_budget(size) {
+            (next, Ok(_)) => (next, Ok(())),
+            (next, Err(overrun)) => (next, Err(overrun)),
         }
-        (self, Ok(()))
     }
 }
 
@@ -396,6 +374,22 @@ mod tests {
         // A non-UTF-8 PAX record is not a commit SHA, and the parser must not panic.
         let non_utf8 = b"comment=\xFF\xFEc1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
         assert_eq!(parse_pax_comment(non_utf8), None);
+
+        // A non-UTF-8 PAX record elsewhere in the stream must not void a later valid `comment=`
+        // revision (frames are scanned at the byte level).
+        let non_utf8_sibling =
+            b"10 k=\xFF\xFEab\n52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
+        assert_eq!(
+            parse_pax_comment(non_utf8_sibling),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950".into())
+        );
+
+        // Framed `comment=` values trim ASCII whitespace, matching the unframed fallback.
+        let framed_padded = b"54 comment= c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950 \n";
+        assert_eq!(
+            parse_pax_comment(framed_padded),
+            Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950".into())
+        );
 
         // Only exactly 40 or 64 hex characters are a commit SHA.
         let boundary = [
@@ -602,15 +596,11 @@ mod tests {
         use crate::core::policy::MAX_FILE_SIZE;
 
         let state = MeterState::new();
-        let (state, cap) = state.read_limit(usize::MAX);
-        let cap = cap.unwrap();
+        let cap = state.read_limit(usize::MAX).unwrap();
         let (state, res) = state.record(cap as u64);
         assert_eq!(res, Err(Overrun::Decompressed));
-        assert_eq!(state.read_limit(1).1, Err(Overrun::Decompressed));
-        assert_eq!(
-            state.arm_header().read_limit(1).1,
-            Err(Overrun::Decompressed)
-        );
+        assert_eq!(state.read_limit(1), Err(Overrun::Decompressed));
+        assert_eq!(state.arm_header().read_limit(1), Err(Overrun::Decompressed));
         assert!(matches!(
             Overrun::Decompressed.into_domain_error(),
             DomainError::InvalidMetadata(_)
@@ -619,7 +609,12 @@ mod tests {
         let armed = MeterState::new().arm_header();
         let (armed, res) = armed.record(MAX_ARCHIVE_HEADER_BYTES);
         assert_eq!(res, Ok(()));
-        assert_eq!(armed.read_limit(1).1, Err(Overrun::Header));
+        // The header budget is exhausted: a probe read is still permitted, and recording it latches
+        // `Overrun::Header` (I-05), mirroring how the decompressed total detects its own overrun.
+        assert_eq!(armed.read_limit(1), Ok(1));
+        let (armed, res) = armed.record(1);
+        assert_eq!(res, Err(Overrun::Header));
+        assert_eq!(armed.overrun(), Some(Overrun::Header));
 
         let (over_header, res) = MeterState::new()
             .arm_header()

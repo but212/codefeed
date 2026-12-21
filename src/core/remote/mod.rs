@@ -24,15 +24,6 @@ pub(crate) const REMOTE_ERROR_BODY_BYTES: u64 = 4 * 1024;
 /// Maximum bytes read from a remote repository metadata JSON response (e.g. `default_branch` lookup).
 pub(crate) const REMOTE_METADATA_BODY_BYTES: u64 = 64 * 1024;
 
-const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
-const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
-const CODEBERG_TOKEN_ENV_VARS: [&str; 1] = ["CODEBERG_TOKEN"];
-
-const GITHUB_API_BASE_URL: &str = "https://api.github.com";
-const GITHUB_API_VERSION: &str = "2022-11-28";
-const GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
-const CODEBERG_API_BASE_URL: &str = "https://codeberg.org/api/v1";
-
 struct ProviderSpec {
     label: &'static str,
     token_env_vars: &'static [&'static str],
@@ -40,32 +31,26 @@ struct ProviderSpec {
     api_headers: &'static [(&'static str, &'static str)],
 }
 
-const GITHUB_SPEC: ProviderSpec = ProviderSpec {
-    label: "GitHub",
-    token_env_vars: &GITHUB_TOKEN_ENV_VARS,
-    api_base_url: GITHUB_API_BASE_URL,
-    api_headers: &[("X-Github-Api-Version", GITHUB_API_VERSION)],
-};
-
-const GITLAB_SPEC: ProviderSpec = ProviderSpec {
-    label: "GitLab",
-    token_env_vars: &GITLAB_TOKEN_ENV_VARS,
-    api_base_url: GITLAB_API_BASE_URL,
-    api_headers: &[],
-};
-
-const CODEBERG_SPEC: ProviderSpec = ProviderSpec {
-    label: "Codeberg",
-    token_env_vars: &CODEBERG_TOKEN_ENV_VARS,
-    api_base_url: CODEBERG_API_BASE_URL,
-    api_headers: &[],
-};
-
 const fn provider_spec(provider: RemoteProvider) -> &'static ProviderSpec {
     match provider {
-        RemoteProvider::Github => &GITHUB_SPEC,
-        RemoteProvider::Gitlab => &GITLAB_SPEC,
-        RemoteProvider::Codeberg => &CODEBERG_SPEC,
+        RemoteProvider::Github => &ProviderSpec {
+            label: "GitHub",
+            token_env_vars: &["GITHUB_TOKEN", "GH_TOKEN"],
+            api_base_url: "https://api.github.com",
+            api_headers: &[("X-Github-Api-Version", "2022-11-28")],
+        },
+        RemoteProvider::Gitlab => &ProviderSpec {
+            label: "GitLab",
+            token_env_vars: &["GITLAB_TOKEN", "GL_TOKEN"],
+            api_base_url: "https://gitlab.com/api/v4",
+            api_headers: &[],
+        },
+        RemoteProvider::Codeberg => &ProviderSpec {
+            label: "Codeberg",
+            token_env_vars: &["CODEBERG_TOKEN"],
+            api_base_url: "https://codeberg.org/api/v1",
+            api_headers: &[],
+        },
     }
 }
 
@@ -172,15 +157,15 @@ impl RequestAuth {
     /// Resolves origin-bound authentication for `url`, calling `lookup` only for trusted API
     /// origins (I-06) so external origins never trigger token lookup or appear authenticated.
     #[must_use]
-    pub(crate) fn resolve<F>(provider: RemoteProvider, url: &str, lookup: F) -> Self
+    pub(crate) fn resolve<F>(provider: RemoteProvider, url: &str, mut lookup: F) -> Self
     where
         F: FnMut(&str) -> Option<Zeroizing<String>>,
     {
         if is_api_url(provider, url) {
-            Self(RequestAuthInner::Api {
-                provider,
-                token: resolve_token_with(provider_token_env_vars(provider), lookup),
-            })
+            let token = provider_token_env_vars(provider)
+                .iter()
+                .find_map(|key| format_bearer_token(lookup(key)?.as_str()));
+            Self(RequestAuthInner::Api { provider, token })
         } else {
             Self(RequestAuthInner::External)
         }
@@ -206,16 +191,6 @@ impl RequestAuth {
             .copied()
             .chain(token.map(|value| ("Authorization", value)))
     }
-}
-
-/// Resolves the first non-blank bearer token from `env_vars` using `lookup`.
-fn resolve_token_with<F>(env_vars: &[&str], mut lookup: F) -> Option<Zeroizing<String>>
-where
-    F: FnMut(&str) -> Option<Zeroizing<String>>,
-{
-    env_vars
-        .iter()
-        .find_map(|key| format_bearer_token(lookup(key)?.as_str()))
 }
 
 /// Repository metadata API URL (`GET /repos/{owner}/{repo}`), used for GitHub and Codeberg.
@@ -332,7 +307,10 @@ fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
 #[must_use]
 pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|ct| {
-        let media_type = ct.split_once(';').map_or(ct, |(media, _)| media).trim();
+        let media_type = ct
+            .split_once(';')
+            .map_or(ct, |(media, _)| media)
+            .trim_ascii();
         media_type.eq_ignore_ascii_case("text/html")
     })
 }
@@ -439,6 +417,15 @@ mod tests {
         }
     }
 
+    fn gh_archive_url(owner: &str, repo: &str, reference: Option<&str>) -> String {
+        github_archive_url(
+            provider_api_base_url(RemoteProvider::Github),
+            &UrlSegment::repo_owner(owner).unwrap(),
+            &UrlSegment::repo_name(repo).unwrap(),
+            reference,
+        )
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn builds_repository_and_tarball_urls() {
@@ -491,30 +478,15 @@ mod tests {
             "https://codeberg.org/api/v1/repos/forge/repo/archive/feature%2F1.tar.gz"
         );
         assert_eq!(
-            github_archive_url(
-                provider_api_base_url(RemoteProvider::Github),
-                &owner("rust-lang"),
-                &name("cargo"),
-                None,
-            ),
+            gh_archive_url("rust-lang", "cargo", None),
             "https://api.github.com/repos/rust-lang/cargo/tarball"
         );
         assert_eq!(
-            github_archive_url(
-                provider_api_base_url(RemoteProvider::Github),
-                &owner("rust-lang"),
-                &name("cargo"),
-                Some("main"),
-            ),
+            gh_archive_url("rust-lang", "cargo", Some("main")),
             "https://api.github.com/repos/rust-lang/cargo/tarball/main"
         );
         assert_eq!(
-            github_archive_url(
-                provider_api_base_url(RemoteProvider::Github),
-                &owner("owner"),
-                &name("repo"),
-                Some("feature/test"),
-            ),
+            gh_archive_url("owner", "repo", Some("feature/test")),
             "https://api.github.com/repos/owner/repo/tarball/feature%2Ftest"
         );
         assert_eq!(
@@ -571,11 +543,7 @@ mod tests {
     #[test]
     fn encodes_tarball_url_components() {
         const PREFIX: &str = "https://api.github.com/repos/o/r/tarball/";
-        let name = |s: &str| UrlSegment::repo_name(s).unwrap();
-        let owner = |s: &str| UrlSegment::repo_owner(s).unwrap();
 
-        let o = owner("o");
-        let r = name("r");
         for byte in 0..128u8 {
             let c = char::from(byte);
             let expected = if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~') {
@@ -584,42 +552,22 @@ mod tests {
                 format!("%{byte:02X}")
             };
             assert_eq!(
-                github_archive_url(
-                    provider_api_base_url(RemoteProvider::Github),
-                    &o,
-                    &r,
-                    Some(&c.to_string()),
-                ),
+                gh_archive_url("o", "r", Some(&c.to_string())),
                 format!("{PREFIX}{expected}"),
                 "{c:?}"
             );
         }
         assert_eq!(
-            github_archive_url(
-                provider_api_base_url(RemoteProvider::Github),
-                &o,
-                &r,
-                Some("\u{e9}")
-            ),
+            gh_archive_url("o", "r", Some("\u{e9}")),
             format!("{PREFIX}%C3%A9")
         );
         assert_eq!(
-            github_archive_url(
-                provider_api_base_url(RemoteProvider::Github),
-                &owner("caf\u{e9}"),
-                &name("repo"),
-                None,
-            ),
+            gh_archive_url("caf\u{e9}", "repo", None),
             "https://api.github.com/repos/caf%C3%A9/repo/tarball"
         );
         let encoded_repo = concat!("r{", "c}");
         assert_eq!(
-            github_archive_url(
-                provider_api_base_url(RemoteProvider::Github),
-                &owner("a<b>"),
-                &name(encoded_repo),
-                Some("v1"),
-            ),
+            gh_archive_url("a<b>", encoded_repo, Some("v1")),
             "https://api.github.com/repos/a%3Cb%3E/r%7Bc%7D/tarball/v1"
         );
     }
@@ -628,52 +576,53 @@ mod tests {
     fn resolves_token_with_correct_precedence_and_trimming() {
         use std::collections::HashMap;
 
-        let mock_env = |map: HashMap<&'static str, &'static str>| {
-            move |key: &str| map.get(key).copied().map(|v| Zeroizing::new(v.to_owned()))
+        let resolve = |provider, map: HashMap<&'static str, &'static str>| {
+            let auth = RequestAuth::resolve(provider, provider_api_base_url(provider), |key| {
+                map.get(key).copied().map(|v| Zeroizing::new(v.to_owned()))
+            });
+            auth.headers()
+                .find(|(k, _)| *k == "Authorization")
+                .map(|(_, v)| Zeroizing::new(v.to_owned()))
         };
-
-        let github_vars = provider_token_env_vars(RemoteProvider::Github);
-        let gitlab_vars = provider_token_env_vars(RemoteProvider::Gitlab);
-        let codeberg_vars = provider_token_env_vars(RemoteProvider::Codeberg);
 
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(github_vars, mock_env(env)),
+            resolve(RemoteProvider::Github, env),
             Some(Zeroizing::new("Bearer token_a".into()))
         );
 
         let env = HashMap::from([("GH_TOKEN", "token_b")]);
         assert_eq!(
-            resolve_token_with(github_vars, mock_env(env)),
+            resolve(RemoteProvider::Github, env),
             Some(Zeroizing::new("Bearer token_b".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "   "), ("GH_TOKEN", "valid_token")]);
         assert_eq!(
-            resolve_token_with(github_vars, mock_env(env)),
+            resolve(RemoteProvider::Github, env),
             Some(Zeroizing::new("Bearer valid_token".into()))
         );
 
         let env = HashMap::from([("GITHUB_TOKEN", "")]);
-        assert_eq!(resolve_token_with(github_vars, mock_env(env)), None);
+        assert_eq!(resolve(RemoteProvider::Github, env), None);
 
         let env = HashMap::new();
-        assert_eq!(resolve_token_with(github_vars, mock_env(env)), None);
+        assert_eq!(resolve(RemoteProvider::Github, env), None);
 
         let gitlab_env = HashMap::from([("GITLAB_TOKEN", "gitlab_a"), ("GL_TOKEN", "gitlab_b")]);
         assert_eq!(
-            resolve_token_with(gitlab_vars, mock_env(gitlab_env)),
+            resolve(RemoteProvider::Gitlab, gitlab_env),
             Some(Zeroizing::new("Bearer gitlab_a".into()))
         );
         let gitlab_fallback = HashMap::from([("GL_TOKEN", "gitlab_b")]);
         assert_eq!(
-            resolve_token_with(gitlab_vars, mock_env(gitlab_fallback)),
+            resolve(RemoteProvider::Gitlab, gitlab_fallback),
             Some(Zeroizing::new("Bearer gitlab_b".into()))
         );
 
         let cb_env = HashMap::from([("CODEBERG_TOKEN", "cb_tok")]);
         assert_eq!(
-            resolve_token_with(codeberg_vars, mock_env(cb_env)),
+            resolve(RemoteProvider::Codeberg, cb_env),
             Some(Zeroizing::new("Bearer cb_tok".into()))
         );
     }
@@ -759,6 +708,10 @@ mod tests {
         assert!(is_html_content_type(Some("TEXT/HTML")));
         assert!(is_html_content_type(Some("text/html; charset=utf-8")));
         assert!(is_html_content_type(Some(" text/html ")));
+        assert!(is_html_content_type(Some("\t text/html \t")));
+        // Only ASCII whitespace (OWS) is trimmed from the media type; non-ASCII whitespace
+        // prefixes do not make a non-HTML response look like HTML.
+        assert!(!is_html_content_type(Some("\u{00A0}text/html")));
         assert!(!is_html_content_type(Some("application/json")));
         assert!(!is_html_content_type(Some("text/plain")));
         assert!(!is_html_content_type(None));

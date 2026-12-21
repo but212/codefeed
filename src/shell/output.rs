@@ -228,7 +228,7 @@ mod tests {
 
     use crate::core::error::DomainError;
     use crate::shell::error::IngestError;
-    use crate::shell::testing::TempDirGuard;
+    use crate::shell::testing::{TempDirGuard, symlink_file};
 
     /// Writer whose every operation reports a closed pipe.
     struct BrokenPipeWriter;
@@ -395,10 +395,7 @@ mod tests {
         fs::write(&src_file, "original content")?;
         let out_link = root.join("out.txt");
 
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&src_file, &out_link)?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&src_file, &out_link)?;
+        symlink_file(&src_file, &out_link)?;
 
         let resolved = resolve_file(out_link.clone())?;
         let canonical_src = fs::canonicalize(&src_file)?;

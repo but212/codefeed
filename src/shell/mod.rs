@@ -57,7 +57,6 @@ fn ingest_from(
     output::deliver(&resolved_output, &rendered_bytes)?;
 
     Ok(IngestReport {
-        output: config.output.clone(),
         included_files,
         skipped_files,
         estimated_tokens,
@@ -72,7 +71,7 @@ mod tests {
 
     use tar::EntryType;
 
-    use crate::core::config::{DigestFormat, OutputTarget};
+    use crate::core::config::OutputTarget;
     use crate::core::error::DomainError;
     use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE_USIZE};
     use crate::core::source::{GitRef, RemoteHost, RemoteSource, UrlSegment};
@@ -138,24 +137,6 @@ mod tests {
     }
 
     #[test]
-    fn ingest_report_output_keeps_the_requested_path() -> Result<(), Box<dyn std::error::Error>> {
-        let root = TempDirGuard::new("report_requested_path")?;
-        fs::write(root.join("main.rs"), "fn main() {}")?;
-        // `.` is not normalized away: the report names the destination exactly as requested.
-        let requested = root.join(".").join("digest.txt");
-        let config = RunConfig::new(
-            Source::Local(root.to_path_buf()),
-            OutputTarget::File(requested.clone()),
-            DigestFormat::Text,
-        );
-
-        let report = ingest(&config)?;
-
-        assert_eq!(report.output, OutputTarget::File(requested));
-        Ok(())
-    }
-
-    #[test]
     fn invalid_gzip_trailers_leave_the_output_untouched() -> Result<(), Box<dyn std::error::Error>>
     {
         let root = TempDirGuard::new("invalid_gzip_trailer")?;
@@ -165,11 +146,7 @@ mod tests {
         bad_crc[intact.len() - 8] ^= 1;
         let truncated = intact[..intact.len() - 8].to_vec();
         let source = Source::github("owner", "repo", None)?;
-        let config = RunConfig::new(
-            source,
-            OutputTarget::File(output.clone()),
-            DigestFormat::Text,
-        );
+        let config = RunConfig::new(source, OutputTarget::File(output.clone()));
 
         let later_bad_crc = [intact.as_slice(), bad_crc.as_slice()].concat();
         let later_truncated = [intact.as_slice(), truncated.as_slice()].concat();
@@ -201,7 +178,7 @@ mod tests {
 
         let source = Source::github("owner", "repo", Some(GitRef::new("v1.0.0").unwrap())).unwrap();
 
-        let config = RunConfig::new(source, OutputTarget::Stdout, DigestFormat::Text);
+        let config = RunConfig::new(source, OutputTarget::Stdout);
 
         let report = ingest_from(&config, Some(&server.url("")))
             .expect("ingest should succeed for github source");
@@ -227,11 +204,7 @@ mod tests {
                 "output path has no filename",
             ),
         ] {
-            let config = RunConfig::new(
-                Source::Local(missing_source.clone()),
-                output_target,
-                DigestFormat::Text,
-            );
+            let config = RunConfig::new(Source::Local(missing_source.clone()), output_target);
             let err = ingest(&config).expect_err("directory output target must fail fast");
             assert!(
                 err.to_string().contains(expected_msg),
@@ -249,11 +222,7 @@ mod tests {
         fs::write(root.join("large.txt"), "too-long-for-limit")?;
         fs::create_dir_all(root.join("a/b"))?;
 
-        let mut config = RunConfig::new(
-            Source::Local(root.to_path_buf()),
-            OutputTarget::File(out),
-            DigestFormat::Text,
-        );
+        let mut config = RunConfig::new(Source::Local(root.to_path_buf()), OutputTarget::File(out));
         config.limits.max_file_size = 5;
         config.limits.max_path_depth = 1;
         // Empty dir `a/b` at depth 2 does not fail (C1), and `large.txt` (> 5 bytes) is skipped.

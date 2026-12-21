@@ -22,7 +22,7 @@ pub enum DigestFormat {
     /// Delimiter-separated plain text format (default).
     #[default]
     Text,
-    /// Anthropic and LLM-optimized XML structured format.
+    /// LLM-optimized XML structured format.
     Xml,
 }
 
@@ -39,19 +39,19 @@ pub struct RunConfig {
     pub exclude: ExcludePatterns,
     /// Resource limits enforced during collection and rendering.
     pub limits: Limits,
-    /// Optional relative subdirectory scope (`--path`).
+    /// Optional relative subdirectory scope.
     pub subpath: Option<Subpath>,
 }
 
 impl RunConfig {
-    /// Creates a new `RunConfig` with the given source, output target, and format, no user
-    /// exclusions, default resource limits, and no subpath scope.
+    /// Creates a new `RunConfig` with the given source and output target, text serialization
+    /// format, no user exclusions, default resource limits, and no subpath scope.
     #[must_use]
-    pub fn new(source: Source, output: OutputTarget, format: DigestFormat) -> Self {
+    pub fn new(source: Source, output: OutputTarget) -> Self {
         Self {
             source,
             output,
-            format,
+            format: DigestFormat::default(),
             exclude: ExcludePatterns::default(),
             limits: Limits::default(),
             subpath: None,
@@ -63,8 +63,6 @@ impl RunConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IngestReport {
-    /// Output destination as requested in [`RunConfig`], not the canonical path the digest was written to.
-    pub output: OutputTarget,
     /// Number of candidate files included in the rendered digest.
     pub included_files: usize,
     /// Number of candidate files skipped: over a size or path limit, non-UTF-8 path, unavailable, binary, or invalid UTF-8.

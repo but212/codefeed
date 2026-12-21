@@ -62,23 +62,35 @@ pub(crate) fn parse_default_branch(bytes: &[u8]) -> Result<GitRef, DomainError> 
 }
 
 fn parse_json_string(input: &str) -> Option<(String, &str)> {
-    let mut chars = input.strip_prefix('"')?.char_indices();
     let mut out = String::new();
+    let rest = scan_json_string(input, Some(&mut out))?;
+    Some((out, rest))
+}
+
+/// Validates and skips a JSON string without decoding its value, returning the slice after it.
+fn skip_json_string(input: &str) -> Option<&str> {
+    scan_json_string(input, None)
+}
+
+/// Scans a JSON string, validating escapes, surrogate pairs, and control characters.
+/// When `out` is `Some`, appends the decoded UTF-8 text; when `None`, skips without allocating.
+fn scan_json_string<'a>(input: &'a str, mut out: Option<&mut String>) -> Option<&'a str> {
+    let mut chars = input.strip_prefix('"')?.char_indices();
     while let Some((idx, ch)) = chars.next() {
         match ch {
-            '"' => return Some((out, &input[1 + idx + 1..])),
+            '"' => return Some(&input[1 + idx + 1..]),
             '\\' => {
                 let (_, esc) = chars.next()?;
-                match esc {
-                    '"' | '\\' | '/' => out.push(esc),
-                    'b' => out.push('\u{0008}'),
-                    'f' => out.push('\u{000C}'),
-                    'n' => out.push('\n'),
-                    'r' => out.push('\r'),
-                    't' => out.push('\t'),
+                let decoded = match esc {
+                    '"' | '\\' | '/' => esc,
+                    'b' => '\u{0008}',
+                    'f' => '\u{000C}',
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
                     'u' => {
                         let code = parse_hex_u16(&mut chars)?;
-                        if (0xD800..=0xDBFF).contains(&code) {
+                        let code_point = if (0xD800..=0xDBFF).contains(&code) {
                             let (_, b) = chars.next()?;
                             let (_, u) = chars.next()?;
                             if b != '\\' || u != 'u' {
@@ -88,18 +100,25 @@ fn parse_json_string(input: &str) -> Option<(String, &str)> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return None;
                             }
-                            let code_point = 0x1_0000
-                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            out.push(char::from_u32(code_point)?);
+                            0x1_0000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00))
                         } else {
-                            out.push(char::from_u32(u32::from(code))?);
-                        }
+                            u32::from(code)
+                        };
+                        char::from_u32(code_point)?
                     }
                     _ => return None,
+                };
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(decoded);
                 }
             }
             c if (c as u32) < 0x20 => return None,
-            c => out.push(c),
+            c => {
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(c);
+                }
+            }
         }
     }
     None
@@ -110,7 +129,8 @@ fn parse_hex_u16(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
     for _ in 0..4 {
         let (_, ch) = chars.next()?;
         let digit = ch.to_digit(16)?;
-        val = (val << 4) | u16::try_from(digit).ok()?;
+        // `to_digit(16)` yields 0..=15, which always fits in `u16`.
+        val = (val << 4) | digit as u16;
     }
     Some(val)
 }
@@ -121,6 +141,10 @@ enum Container {
     Array,
 }
 
+fn skip_object_key(input: &str) -> Option<&str> {
+    trim_json_whitespace_start(skip_json_string(input)?).strip_prefix(':')
+}
+
 fn skip_json_value(input: &str) -> Option<&str> {
     let mut rest = input;
     let mut stack = Vec::new();
@@ -128,16 +152,14 @@ fn skip_json_value(input: &str) -> Option<&str> {
         rest = trim_json_whitespace_start(rest);
         match rest.as_bytes().first()? {
             b'"' => {
-                let (_, after) = parse_json_string(rest)?;
-                rest = after;
+                rest = skip_json_string(rest)?;
             }
             b'{' => {
                 rest = trim_json_whitespace_start(&rest[1..]);
                 if let Some(after) = rest.strip_prefix('}') {
                     rest = after;
                 } else {
-                    let (_, after_key) = parse_json_string(rest)?;
-                    rest = trim_json_whitespace_start(after_key).strip_prefix(':')?;
+                    rest = skip_object_key(rest)?;
                     stack.push(Container::Object);
                     continue 'value;
                 }
@@ -169,8 +191,7 @@ fn skip_json_value(input: &str) -> Option<&str> {
             rest = trim_json_whitespace_start(rest);
             match (container, rest.as_bytes().first()?) {
                 (Container::Object, b',') => {
-                    let (_, after_key) = parse_json_string(trim_json_whitespace_start(&rest[1..]))?;
-                    rest = trim_json_whitespace_start(after_key).strip_prefix(':')?;
+                    rest = skip_object_key(trim_json_whitespace_start(&rest[1..]))?;
                     continue 'value;
                 }
                 (Container::Array, b',') => {
@@ -187,6 +208,13 @@ fn skip_json_value(input: &str) -> Option<&str> {
     }
 }
 
+fn consume_digits(bytes: &[u8], mut i: usize) -> usize {
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    i
+}
+
 fn is_json_number(token: &str) -> bool {
     let bytes = token.as_bytes();
     let mut i = 0;
@@ -195,12 +223,7 @@ fn is_json_number(token: &str) -> bool {
     }
     match bytes.get(i) {
         Some(b'0') => i += 1,
-        Some(b'1'..=b'9') => {
-            i += 1;
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                i += 1;
-            }
-        }
+        Some(b'1'..=b'9') => i = consume_digits(bytes, i + 1),
         _ => return false,
     }
     if bytes.get(i) == Some(&b'.') {
@@ -208,9 +231,7 @@ fn is_json_number(token: &str) -> bool {
         if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
             return false;
         }
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
+        i = consume_digits(bytes, i);
     }
     if matches!(bytes.get(i), Some(b'e' | b'E')) {
         i += 1;
@@ -220,9 +241,7 @@ fn is_json_number(token: &str) -> bool {
         if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
             return false;
         }
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
+        i = consume_digits(bytes, i);
     }
     i == bytes.len()
 }

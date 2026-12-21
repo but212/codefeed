@@ -1,7 +1,8 @@
 //! Test fixtures and temporary directory guard for shell unit tests.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
@@ -11,6 +12,18 @@ use tar::{Builder, EntryType};
 
 mod temp_dir;
 pub(super) use temp_dir::TempDirGuard;
+
+#[cfg(any(unix, windows))]
+pub(super) fn symlink_file(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+}
 
 /// Builds a gzipped tarball by letting `fill` append entries, for cases that need raw entry headers.
 pub(super) fn gzip_archive(fill: impl FnOnce(&mut Builder<&mut GzEncoder<Vec<u8>>>)) -> Vec<u8> {

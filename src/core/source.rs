@@ -56,6 +56,11 @@ macro_rules! impl_str_newtype {
     };
 }
 
+/// Suffix stripped from a remote repository name at the *parse* boundary only.
+///
+/// Pasting a `…/<repo>.git` URL is common, so parsing normalizes it away. The constructors
+/// accept `.git`-suffixed names and `repo_url()` keeps them, so such names do not round-trip
+/// through [`FromStr`] — that asymmetry is intentional input normalization.
 const GIT_URL_SUFFIX: &str = ".git";
 const UNSUPPORTED_SCHEME_MESSAGE: &str =
     "only local paths and public HTTPS GitHub/GitLab/Codeberg URLs are supported";
@@ -70,18 +75,6 @@ fn is_url_path_segment(value: &str) -> bool {
             .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
 }
 
-/// Validates a single URL path segment, returning `DomainError::InvalidSource` on failure.
-fn validate_url_segment(
-    value: impl Into<String>,
-    err_msg: &'static str,
-) -> Result<String, DomainError> {
-    let string = value.into();
-    if !is_url_path_segment(&string) {
-        return Err(DomainError::invalid_source(err_msg));
-    }
-    Ok(string)
-}
-
 /// Validated single URL path segment identifying a repository name or owner on remote providers.
 ///
 /// Unifies the former distinct `RepoName`/`RepoOwner` newtypes (identical validation and internal
@@ -90,6 +83,17 @@ fn validate_url_segment(
 pub struct UrlSegment(String);
 
 impl UrlSegment {
+    fn parse_with_error(
+        value: impl Into<String>,
+        err_msg: &'static str,
+    ) -> Result<Self, DomainError> {
+        let string = value.into();
+        if !is_url_path_segment(&string) {
+            return Err(DomainError::invalid_source(err_msg));
+        }
+        Ok(Self(string))
+    }
+
     /// Creates a validated repository-name segment.
     ///
     /// # Errors
@@ -97,7 +101,7 @@ impl UrlSegment {
     /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
     /// or contains URL path delimiters (`/`, `\`, `?`, `#`, `%`), whitespace, or control characters.
     pub fn repo_name(value: impl Into<String>) -> Result<Self, DomainError> {
-        validate_url_segment(value, "invalid repository name").map(Self)
+        Self::parse_with_error(value, "invalid repository name")
     }
 
     /// Creates a validated repository-owner segment.
@@ -118,7 +122,7 @@ impl UrlSegment {
     /// Returns [`DomainError::InvalidSource`] if `value` is empty, `.`, or `..`,
     /// or contains URL path delimiters (`/`, `\`, `?`, `#`, `%`), whitespace, or control characters.
     pub fn repo_owner(value: impl Into<String>) -> Result<Self, DomainError> {
-        validate_url_segment(value, "invalid repository owner name").map(Self)
+        Self::parse_with_error(value, "invalid repository owner name")
     }
 }
 
@@ -136,10 +140,12 @@ impl GitRef {
         let value = value.into();
         let trimmed = value.trim_ascii();
         if trimmed.is_empty() {
-            return Err(DomainError::invalid_source("--ref cannot be empty"));
+            return Err(DomainError::invalid_source("reference cannot be empty"));
         }
         if trimmed == "." || trimmed == ".." {
-            return Err(DomainError::invalid_source("--ref cannot be '.' or '..'"));
+            return Err(DomainError::invalid_source(
+                "reference cannot be '.' or '..'",
+            ));
         }
         if trimmed.len() == value.len() {
             Ok(Self(value))
@@ -162,7 +168,7 @@ impl GitlabNamespace {
     /// or any segment is empty, `.`, `..`, or contains URL path delimiters, whitespace, or control characters.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let namespace = value.into();
-        if namespace.is_empty() || !namespace.split('/').all(is_url_path_segment) {
+        if !namespace.split('/').all(is_url_path_segment) {
             return Err(DomainError::invalid_source("invalid GitLab namespace"));
         }
         Ok(Self(namespace))
@@ -173,14 +179,17 @@ impl_str_newtype!(UrlSegment, GitlabNamespace, GitRef);
 
 /// Classifies and parses a remote URL into a validated [`Source`].
 ///
-/// Returns `Ok(None)` for Windows absolute paths or when `value` starts with neither
-/// `git@` nor a URL scheme followed by `://`. A leading `://` is a malformed URL,
-/// not a local path.
+/// Returns `Ok(None)` for Windows absolute paths or when `value` is not an SCP-style
+/// `git@host:path` remote and starts with neither `git@host:path` nor a URL scheme followed
+/// by `://`. A leading `://` is a malformed URL, not a local path.
 fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
+    // `git@host:path` is SCP-style SSH shorthand; only that exact shape is a remote.
+    // A bare `git@…` prefix without a `:` is a valid local path (e.g. `git@notes`).
     if value
         .as_bytes()
         .get(..4)
         .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
+        && value.as_bytes().get(4..).is_some_and(|r| r.contains(&b':'))
     {
         return Err(DomainError::unsupported_source(UNSUPPORTED_SCHEME_MESSAGE));
     }
@@ -215,6 +224,12 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
     parse_https_remote_url(remainder).map(Some)
 }
 
+/// Parses the remainder after `https://` into a validated [`Source`].
+///
+/// The host may carry an explicit `:443` port or a trailing root-label dot (`example.com.`).
+/// Path segments are normalized: a trailing `.git` suffix is stripped from the repository
+/// segment, and repeated or trailing `/` separators are collapsed. These are parse-only
+/// conveniences; `repo_url()` emits the canonical (unnormalized) names.
 fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
     let (authority, rest) = remainder
         .find(['/', '?', '#'])
@@ -243,6 +258,8 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
         }
         None => authority,
     };
+    // A trailing root-label dot (`example.com.`) names the same DNS host.
+    let host = host.strip_suffix('.').unwrap_or(host);
     let Some(provider) = RemoteProvider::from_web_host(host) else {
         return Err(DomainError::unsupported_source(
             UNSUPPORTED_REMOTE_URL_MESSAGE,
@@ -254,11 +271,15 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
         ));
     }
 
-    let host_ctor = match provider {
-        RemoteProvider::Github => RemoteHost::Github,
-        RemoteProvider::Codeberg => RemoteHost::Codeberg,
+    fn strip_git(segment: &str) -> &str {
+        segment.strip_suffix(GIT_URL_SUFFIX).unwrap_or(segment)
+    }
+    let mut parts = rest.split('/').filter(|part| !part.is_empty());
+    let ctor: fn(&str, &str) -> Result<Source, DomainError> = match provider {
+        RemoteProvider::Github => |owner, repo| Source::github(owner, repo, None),
+        RemoteProvider::Codeberg => |owner, repo| Source::codeberg(owner, repo, None),
         RemoteProvider::Gitlab => {
-            let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+            let parts: Vec<&str> = parts.collect();
             let Some((repo_segment, ns_parts)) =
                 parts.split_last().filter(|(_, ns)| !ns.is_empty())
             else {
@@ -266,33 +287,22 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
                     "expected https://gitlab.com/<namespace>/<repo>",
                 ));
             };
+            // Reject GitLab web-UI paths (e.g. `<ns>/<repo>/-/tree/<ref>`, `<ns>/<repo>/-/issues`).
             if ns_parts.contains(&"-") {
                 return Err(DomainError::invalid_source(
                     "GitLab web paths containing '/-/' are not supported",
                 ));
             }
-            let namespace = ns_parts.join("/");
-            let repo = repo_segment
-                .strip_suffix(GIT_URL_SUFFIX)
-                .unwrap_or(repo_segment);
-            return Source::gitlab(namespace, repo, None);
+            return Source::gitlab(ns_parts.join("/"), strip_git(repo_segment), None);
         }
     };
-    let mut parts = rest.split('/').filter(|part| !part.is_empty());
     let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err(DomainError::invalid_source(format!(
             "expected https://{}/<owner>/<repo>",
             provider.web_host()
         )));
     };
-    let repo = repo_segment
-        .strip_suffix(GIT_URL_SUFFIX)
-        .unwrap_or(repo_segment);
-    Ok(Source::Remote(RemoteSource {
-        host: host_ctor(UrlSegment::repo_owner(owner)?),
-        repo: UrlSegment::repo_name(repo)?,
-        reference: None,
-    }))
+    ctor(owner, strip_git(repo_segment))
 }
 
 /// Remote Git repository coordinates: hosting provider, repository name, and optional revision.
@@ -333,11 +343,12 @@ impl RemoteSource {
     /// Canonical public web URL for this repository, used as the digest label for remote sources.
     #[must_use]
     pub(crate) fn repo_url(&self) -> String {
-        let (owner, repo): (&str, &UrlSegment) = match &self.host {
-            RemoteHost::Github(owner) | RemoteHost::Codeberg(owner) => (owner, &self.repo),
-            RemoteHost::Gitlab(namespace) => (namespace, &self.repo),
+        let (provider, owner): (RemoteProvider, &str) = match &self.host {
+            RemoteHost::Github(owner) => (RemoteProvider::Github, owner),
+            RemoteHost::Gitlab(namespace) => (RemoteProvider::Gitlab, namespace),
+            RemoteHost::Codeberg(owner) => (RemoteProvider::Codeberg, owner),
         };
-        format!("https://{}/{owner}/{repo}", self.provider().web_host())
+        format!("https://{}/{owner}/{}", provider.web_host(), self.repo)
     }
 }
 
@@ -426,36 +437,31 @@ impl Source {
     /// ```
     /// use codefeed::{GitRef, Source};
     ///
-    /// let reference = Box::<str>::from(" main ");
-    /// let git_ref = GitRef::new(reference.clone())?;
-    /// assert_eq!(&*git_ref, "main");
-    ///
     /// let source = Source::github("owner", "repo", None)?;
+    /// let updated = source.with_reference(Some(GitRef::new("main")?))?;
     /// assert_eq!(
-    ///     source.with_reference(Some(reference))?,
-    ///     Source::github("owner", "repo", Some(git_ref))?,
+    ///     updated,
+    ///     Source::github("owner", "repo", Some(GitRef::new("main")?))?,
     /// );
     /// # Ok::<(), codefeed::DomainError>(())
     /// ```
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `reference` is [`Some`] when called on a [`Source::Local`] variant,
-    /// or if the reference string is empty, only whitespace, `.`, or `..`.
-    pub fn with_reference(self, reference: Option<impl Into<String>>) -> Result<Self, DomainError> {
-        let parse_ref = |r: Option<_>| r.map(GitRef::new).transpose();
+    /// Returns [`DomainError::InvalidSource`] if `reference` is [`Some`] when called on a [`Source::Local`] variant.
+    pub fn with_reference(self, reference: Option<GitRef>) -> Result<Self, DomainError> {
         match self {
             Self::Local(_) => {
                 if reference.is_some() {
                     Err(DomainError::invalid_source(
-                        "--ref is only valid for remote sources",
+                        "reference is only valid for remote sources",
                     ))
                 } else {
                     Ok(self)
                 }
             }
             Self::Remote(mut remote) => {
-                remote.reference = parse_ref(reference)?;
+                remote.reference = reference;
                 Ok(Self::Remote(remote))
             }
         }
@@ -492,10 +498,10 @@ mod tests {
         assert!(GitRef::new("   ").is_err());
         assert!(GitRef::new("\t\n").is_err());
         assert!(
-            matches!(GitRef::new("."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
+            matches!(GitRef::new("."), Err(DomainError::InvalidSource(m)) if m.contains("reference cannot be '.' or '..'"))
         );
         assert!(
-            matches!(GitRef::new(".."), Err(DomainError::InvalidSource(m)) if m.contains("--ref cannot be '.' or '..'"))
+            matches!(GitRef::new(".."), Err(DomainError::InvalidSource(m)) if m.contains("reference cannot be '.' or '..'"))
         );
 
         let mut padded = String::from("  main");
@@ -508,32 +514,28 @@ mod tests {
     #[test]
     fn source_with_reference_validates_and_updates_reference() {
         let gh = Source::github("rust-lang", "rust", None).unwrap();
-        let updated = gh.clone().with_reference(Some("main")).unwrap();
+        let updated = gh
+            .clone()
+            .with_reference(Some(GitRef::new("main").unwrap()))
+            .unwrap();
         assert_eq!(
             updated,
             Source::github("rust-lang", "rust", Some(GitRef::new("main").unwrap())).unwrap()
         );
 
-        let cleared: Source = updated.with_reference(None::<&str>).unwrap();
+        let cleared: Source = updated.with_reference(None).unwrap();
         assert_eq!(cleared, Source::github("rust-lang", "rust", None).unwrap());
 
         let local = Source::Local(PathBuf::from("."));
-        let local_ok: Source = local.clone().with_reference(None::<&str>).unwrap();
+        let local_ok: Source = local.clone().with_reference(None).unwrap();
         assert_eq!(local_ok, local);
 
-        let local_err = local.clone().with_reference(Some("main")).unwrap_err();
+        let local_err = local
+            .clone()
+            .with_reference(Some(GitRef::new("main").unwrap()))
+            .unwrap_err();
         assert!(
-            matches!(local_err, DomainError::InvalidSource(msg) if msg.contains("--ref is only valid for remote sources"))
-        );
-
-        let local_empty_err = local.with_reference(Some("")).unwrap_err();
-        assert!(
-            matches!(local_empty_err, DomainError::InvalidSource(msg) if msg.contains("--ref is only valid for remote sources"))
-        );
-
-        let gh_empty_err = gh.with_reference(Some("")).unwrap_err();
-        assert!(
-            matches!(gh_empty_err, DomainError::InvalidSource(msg) if msg.contains("--ref cannot be empty"))
+            matches!(local_err, DomainError::InvalidSource(msg) if msg.contains("reference is only valid for remote sources"))
         );
     }
 
@@ -560,6 +562,8 @@ mod tests {
             ("https://github.com/-/test", "-", "test"),
             ("https://github.com/owner/.github", "owner", ".github"),
             ("https://github.com:443/owner/repo", "owner", "repo"),
+            ("https://github.com.:443/owner/repo", "owner", "repo"),
+            ("https://github.com./owner/repo", "owner", "repo"),
             ("HTTPS://github.com/owner/repo", "owner", "repo"),
             ("Https://GitHub.com/owner/repo", "owner", "repo"),
         ];
@@ -584,6 +588,8 @@ mod tests {
             ("HTTPS://GitLab.com/group/repo", "group", "repo"),
             ("https://gitlab.com/group/-", "group", "-"),
             ("https://gitlab.com/group/-.git", "group", "-"),
+            ("https://gitlab.com/group/-/", "group", "-"),
+            ("https://gitlab.com./group/repo", "group", "repo"),
         ];
         for (url, expected_ns, expected_repo) in gitlab_cases {
             assert_eq!(
@@ -597,6 +603,7 @@ mod tests {
             ("https://codeberg.org/owner/repo", "owner", "repo"),
             ("https://codeberg.org/owner/repo.git", "owner", "repo"),
             ("https://codeberg.org/owner/repo/", "owner", "repo"),
+            ("https://codeberg.org./owner/repo", "owner", "repo"),
             ("https://codeberg.org:443/owner/repo", "owner", "repo"),
             ("HTTPS://Codeberg.org/owner/repo", "owner", "repo"),
         ];
@@ -613,6 +620,8 @@ mod tests {
             "./cache://repo",
             "./://repo",
             "/tmp/cache://repo",
+            "git@notes",
+            "GIT@backup/repo",
         ] {
             assert_eq!(parse_remote_url(path)?, None);
             assert_eq!(path.parse::<Source>()?, Source::Local(PathBuf::from(path)));
@@ -694,6 +703,9 @@ mod tests {
             "https://github.com/a/b/c",
             "https://gitlab.com/only-group",
             "https://gitlab.com/group/repo/-/tree/main",
+            "https://gitlab.com/group/repo/-/tree",
+            "https://gitlab.com/group/repo/-/blob/main",
+            "https://gitlab.com/group/-/tree/main",
             "https://gitlab.com/group/-/repo",
             "https://gitlab.com/group/repo?plain=1",
             "https://gitlab.com/group/repo#L1",

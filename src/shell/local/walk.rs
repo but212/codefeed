@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     use crate::core::error::DomainError;
     use crate::core::policy::{MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_PATH_DEPTH};
-    use crate::shell::testing::TempDirGuard;
+    use crate::shell::testing::{TempDirGuard, symlink_file};
     use ignore::WalkBuilder;
 
     static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
@@ -686,10 +686,7 @@ mod tests {
         let root = TempDirGuard::new("symlinked_gitignore")?;
         let rules = root.join("rules.txt");
         fs::write(&rules, "secret.txt\n")?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&rules, root.join(".gitignore"))?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&rules, root.join(".gitignore"))?;
+        symlink_file(&rules, &root.join(".gitignore"))?;
 
         let err = read_rules(&root, MAX_FILE_SIZE).unwrap_err();
         assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");

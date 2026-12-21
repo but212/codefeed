@@ -70,10 +70,10 @@ codefeed -- -my-directory
 ## Output
 
 - **Buffered delivery**: Collection and rendering finish in memory before anything is emitted; failures produce no digest.
-  - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> files, <N> skipped, ~<N> tokens)` to stdout (`<PATH>` as given).
+  - **File** (`-o <PATH>`): Atomic replacement preserving Unix permissions (parent-directory sync failure warns without failing; [`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)). Prints `Wrote <PATH> (<N> file(s), <N> skipped, ~<N> token(s))` to stdout (`<PATH>` as given).
   - **Stream** (`-o -`): Digest to stdout, summary to stderr (a downstream write failure can leave a partial stream).
 - **Header**: `Repository: <directory name>` for local sources; `Repository: https://github.com/{owner}/{repo}` for GitHub sources; `Repository: https://gitlab.com/{namespace}/{repo}` for GitLab sources; `Repository: https://codeberg.org/{owner}/{repo}` for Codeberg sources. When `--path` is set, emits `Subpath: <path>` (text) or `subpath="<path>"` on `<repository>` (XML).
-- **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with full XML 1.0 escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
+- **Formats**: `text` emits verbatim UTF-8 file bodies (ANSI preserved) with escaped headers and paths; `xml` emits `<repository>`, `<directory_structure>`, and `<files>` with minimal XML 1.0-conforming escaping ([`context.md`](context.md#32-non-reducible-domain--pipeline-contracts)).
 - **Token count**: Heuristic estimate (`floor(ASCII bytes / ratio)` from [`src/core/render.rs`](src/core/render.rs) + 1 per non-ASCII character; at least 1 for non-empty digest, 0 for empty), not an exact tokenizer count.
 - **Exit status**: `0` on success, help, version, or broken stdout pipe; `1` on usage or ingest error.
 

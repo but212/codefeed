@@ -1,21 +1,25 @@
 use std::fmt::{self, Display, Formatter};
 use std::ops::Deref;
 
-/// Replaces line breaks with spaces and other control characters with `U+FFFD` so diagnostics
-/// stay single-line without terminal escape injection (I-04).
+/// Replaces tabs, CR, and LF with spaces and all other control characters with `U+FFFD`, so
+/// embedded user/remote text renders on one line without terminal escape injection (I-04).
 #[must_use]
 pub(crate) fn sanitize_single_line(text: impl Into<String>) -> String {
     let text = text.into();
-    if !text.chars().any(char::is_control) {
+    // Fast path: no control characters, so return the input unchanged (zero allocation).
+    let Some((first, _)) = text.char_indices().find(|(_, c)| c.is_control()) else {
         return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first]);
+    for c in text[first..].chars() {
+        match c {
+            '\t' | '\r' | '\n' => out.push(' '),
+            c if c.is_control() => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
     }
-    text.chars()
-        .map(|c| match c {
-            '\t' | '\r' | '\n' => ' ',
-            c if c.is_control() => '\u{FFFD}',
-            c => c,
-        })
-        .collect()
+    out
 }
 
 /// Error text that may echo user input or a remote payload. It holds no control character (I-04):
@@ -24,8 +28,8 @@ pub(crate) fn sanitize_single_line(text: impl Into<String>) -> String {
 pub struct ErrorDetail(String);
 
 impl ErrorDetail {
-    /// Creates a detail from `text`, replacing line breaks with spaces and other control characters
-    /// with `U+FFFD` (unlike digest header escaping, keeping stderr diagnostics single-line).
+    /// Creates a detail from `text`, replacing tabs, CR, and LF with spaces and all other control
+    /// characters with `U+FFFD` (unlike digest header escaping, keeping stderr diagnostics single-line).
     ///
     /// # Examples
     ///
@@ -102,6 +106,7 @@ const _: () = assert!(size_of::<DomainError>() <= 32);
 impl DomainError {
     /// Constructs a [`Usage`](Self::Usage) error. The message is sanitized because it may echo user input.
     #[cold]
+    #[must_use]
     pub(crate) fn usage(message: impl Into<String>) -> Self {
         Self::Usage(ErrorDetail::new(message))
     }
@@ -109,27 +114,28 @@ impl DomainError {
     /// Constructs a [`CandidateLimitExceeded`](Self::CandidateLimitExceeded) error with diagnostic directory counts.
     /// The directory names are sanitized.
     #[cold]
+    #[must_use]
     pub(crate) fn candidate_limit_exceeded(limit: usize, largest_dirs: &[(&str, usize)]) -> Self {
-        Self::CandidateLimitExceeded(Box::new(LimitExceededError {
-            limit: limit as u64,
-            largest: sanitized_counts(largest_dirs),
-        }))
+        Self::CandidateLimitExceeded(boxed_limit_exceeded(limit as u64, largest_dirs))
     }
 
     /// Constructs an [`InvalidSource`](Self::InvalidSource) error. The message is sanitized because it may echo user input.
     #[cold]
+    #[must_use]
     pub(crate) fn invalid_source(message: impl Into<String>) -> Self {
         Self::InvalidSource(ErrorDetail::new(message))
     }
 
     /// Constructs an [`UnsupportedSource`](Self::UnsupportedSource) error. The message is sanitized because it may echo user input.
     #[cold]
+    #[must_use]
     pub(crate) fn unsupported_source(message: impl Into<String>) -> Self {
         Self::UnsupportedSource(ErrorDetail::new(message))
     }
 
     /// Constructs an [`InvalidMetadata`](Self::InvalidMetadata) error. The message is sanitized because it may echo remote payload.
     #[cold]
+    #[must_use]
     pub(crate) fn invalid_metadata(message: impl Into<String>) -> Self {
         Self::InvalidMetadata(ErrorDetail::new(message))
     }
@@ -137,74 +143,81 @@ impl DomainError {
     /// Constructs an [`OutputTooLarge`](Self::OutputTooLarge) error with diagnostic largest file entries.
     /// The file names are sanitized.
     #[cold]
+    #[must_use]
     pub(crate) fn output_too_large(limit: u64, largest_files: &[(&str, usize)]) -> Self {
-        Self::OutputTooLarge(Box::new(LimitExceededError {
-            limit,
-            largest: sanitized_counts(largest_files),
-        }))
+        Self::OutputTooLarge(boxed_limit_exceeded(limit, largest_files))
     }
 }
 
-fn sanitized_counts(entries: &[(&str, usize)]) -> Vec<(ErrorDetail, usize)> {
-    entries
-        .iter()
-        .map(|&(name, count)| (ErrorDetail::new(name), count))
-        .collect()
+fn boxed_limit_exceeded(limit: u64, entries: &[(&str, usize)]) -> Box<LimitExceededError> {
+    Box::new(LimitExceededError {
+        limit,
+        largest: entries
+            .iter()
+            .map(|&(name, count)| (ErrorDetail::new(name), count))
+            .collect(),
+    })
 }
 
 impl Display for DomainError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Usage(message) => write!(f, "{message}"),
+            Self::Usage(message) => f.write_str(message),
             Self::CandidateLimitExceeded(err) => {
                 write!(f, "repository contains more than {} files", err.limit)?;
-                if !err.largest.is_empty() {
-                    f.write_str("\nlargest directories:")?;
-                    for (dir, count) in &err.largest {
-                        write!(f, "\n  - {dir} ({count} files)")?;
-                    }
-                }
-                Ok(())
+                fmt_largest(f, "largest directories", &err.largest, |f, count| {
+                    write!(f, "{count} files")
+                })
             }
             Self::InvalidSource(message) => write!(f, "invalid source: {message}"),
             Self::UnsupportedSource(message) => write!(f, "unsupported source: {message}"),
             Self::InvalidMetadata(message) => write!(f, "invalid repository metadata: {message}"),
             Self::OutputTooLarge(err) => {
                 f.write_str("digest exceeds the ")?;
-                fmt_size(f, u128::from(err.limit))?;
+                fmt_size(f, err.limit)?;
                 f.write_str(" output limit")?;
-                if !err.largest.is_empty() {
-                    write!(f, "\nlargest files:")?;
-                    for (path, size) in &err.largest {
-                        write!(f, "\n  - {path} (")?;
-                        fmt_size(f, *size as u128)?;
-                        f.write_str(")")?;
-                    }
-                }
-                Ok(())
+                fmt_largest(f, "largest files", &err.largest, |f, size| {
+                    fmt_size(f, size as u64)
+                })
             }
         }
     }
 }
 
+fn fmt_largest(
+    f: &mut Formatter<'_>,
+    heading: &str,
+    entries: &[(ErrorDetail, usize)],
+    fmt_value: impl Fn(&mut Formatter<'_>, usize) -> fmt::Result,
+) -> fmt::Result {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    write!(f, "\n{heading}:")?;
+    for (name, value) in entries {
+        write!(f, "\n  - {name} (")?;
+        fmt_value(f, *value)?;
+        f.write_str(")")?;
+    }
+    Ok(())
+}
+
 impl std::error::Error for DomainError {}
 
 /// Formats `bytes` as a human-readable size (B/KiB/MiB, one decimal, exact ties rounded to even).
-fn fmt_size(f: &mut impl fmt::Write, bytes: u128) -> fmt::Result {
+fn fmt_size(f: &mut impl fmt::Write, bytes: u64) -> fmt::Result {
     const KIB: u128 = 1024;
     const MIB: u128 = 1024 * 1024;
 
+    let bytes = u128::from(bytes);
     if bytes < KIB {
         return write!(f, "{bytes} B");
     }
 
-    // Match the previous one-decimal formatter: round exact ties to even.
+    // Round exact ties to even.
     let tenths = |unit: u128| {
         let (quotient, remainder) = (bytes * 10 / unit, bytes * 10 % unit);
-        quotient
-            + u128::from(
-                remainder > unit / 2 || (remainder == unit / 2 && !quotient.is_multiple_of(2)),
-            )
+        quotient + u128::from(remainder > unit / 2 || (remainder == unit / 2 && quotient % 2 != 0))
     };
 
     let kib_tenths = tenths(KIB);
@@ -223,12 +236,6 @@ mod tests {
 
     #[test]
     fn format_size_boundary_cases() {
-        fn formatted_size(bytes: usize) -> String {
-            let mut out = String::new();
-            fmt_size(&mut out, bytes as u128).expect("format into String");
-            out
-        }
-
         let cases = [
             (0, "0 B"),
             (1023, "1023 B"),
@@ -246,9 +253,13 @@ mod tests {
         ];
 
         for (bytes, expected) in cases {
-            assert_eq!(formatted_size(bytes), expected, "failed for {bytes} bytes");
+            let mut out = String::new();
+            fmt_size(&mut out, bytes as u64).expect("format into String");
+            assert_eq!(out, expected, "failed for {bytes} bytes");
         }
-        assert!(formatted_size(usize::MAX).ends_with(" MiB"));
+        let mut max_out = String::new();
+        fmt_size(&mut max_out, usize::MAX as u64).expect("format into String");
+        assert!(max_out.ends_with(" MiB"));
     }
 
     #[test]

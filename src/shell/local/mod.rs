@@ -305,9 +305,9 @@ fn settle(selector: Selector, kind: SlotKind) -> Result<Selector, IngestError> {
         SlotKind::Outcome { path, outcome } => match outcome {
             ReadOutcome::NotRegular => Ok(selector),
             ReadOutcome::Skipped => Ok(selector.admit(path)?.observe(None)?),
-            ReadOutcome::Bytes(bytes) => Ok(selector
-                .admit(path)?
-                .observe_nul_free(Some(bytes.as_nul_free()))?),
+            ReadOutcome::Bytes(bytes) => {
+                Ok(selector.admit(path)?.observe_nul_free(Some(&bytes))?)
+            }
         },
     }
 }
@@ -406,7 +406,7 @@ mod tests {
     use std::time::Duration;
 
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::config::{DigestFormat, OutputTarget, RunConfig};
+    use crate::core::config::{OutputTarget, RunConfig};
     use crate::core::error::DomainError;
     use crate::core::path::{AdmittedDir, Candidate, classify_leaf};
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
@@ -415,7 +415,7 @@ mod tests {
     use crate::shell::error::IngestError;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
-    use crate::shell::testing::TempDirGuard;
+    use crate::shell::testing::{TempDirGuard, symlink_file};
 
     /// Upper bound for [`run_with_timeout`]. Generous, so a slow runner never trips it.
     const HANG_TIMEOUT: Duration = Duration::from_secs(30);
@@ -459,6 +459,22 @@ mod tests {
         )
     }
 
+    fn read_candidate_default(path: &Path) -> Result<ReadOutcome, IngestError> {
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        read_candidate(path, crate::core::policy::MAX_FILE_SIZE, &mut chunk)
+    }
+
+    fn observe_text(buf: &NulFreeBuf) -> String {
+        let collection = Selector::with_limits(Limits::default())
+            .admit(crate::core::normalized_path("f.txt"))
+            .unwrap()
+            .observe_nul_free(Some(buf))
+            .unwrap()
+            .finish("f".into(), None, None)
+            .unwrap();
+        collection.iter().next().unwrap().content.to_owned()
+    }
+
     #[cfg(any(unix, windows))]
     #[cfg_attr(
         windows,
@@ -476,10 +492,7 @@ mod tests {
         let target = root.join("target.txt");
         let link = root.join("link.txt");
         fs::write(&target, "content")?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, &link)?;
-        #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target, &link)?;
+        symlink_file(&target, &link)?;
 
         let res = collect_default(&root)?;
         assert_eq!(res.len(), 1, "only the regular target is collected");
@@ -563,7 +576,6 @@ mod tests {
         let report = ingest(&RunConfig::new(
             Source::Local(root.to_path_buf()),
             OutputTarget::File(output),
-            DigestFormat::Text,
         ))?;
         let digest = fs::read_to_string(root.join("DIGEST.TXT"))?;
 
@@ -728,29 +740,28 @@ mod tests {
         fs::write(&over, vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
         fs::write(&kib, &kib_payload)?;
 
-        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         // Exact-limit file is read in full; one byte over the limit is skipped at metadata.
         assert!(matches!(
-            read_candidate(&exact, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
-            ReadOutcome::Bytes(bytes) if bytes.as_bytes().len() == MAX_FILE_SIZE_USIZE
+            read_candidate_default(&exact)?,
+            ReadOutcome::Bytes(bytes) if observe_text(&bytes).len() == MAX_FILE_SIZE_USIZE
         ));
         assert!(matches!(
-            read_candidate(&over, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
+            read_candidate_default(&over)?,
             ReadOutcome::Skipped
         ));
         assert!(matches!(
-            read_candidate(&kib, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
-            ReadOutcome::Bytes(bytes) if bytes.as_bytes() == kib_payload
+            read_candidate_default(&kib)?,
+            ReadOutcome::Bytes(bytes) if observe_text(&bytes).as_bytes() == kib_payload
         ));
         // Unlinked after discovery is unavailable, not an abort.
         assert!(matches!(
-            read_candidate(&missing, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
+            read_candidate_default(&missing)?,
             ReadOutcome::Skipped
         ));
         let sub = root.join("subdir");
         fs::create_dir(&sub)?;
         assert!(matches!(
-            read_candidate(&sub, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
+            read_candidate_default(&sub)?,
             ReadOutcome::NotRegular
         ));
         Ok(())
@@ -824,7 +835,7 @@ mod tests {
             &mut buf,
             &mut chunk,
         )?);
-        assert_eq!(buf.as_bytes(), body);
+        assert_eq!(observe_text(&buf).as_bytes(), body);
         Ok(())
     }
 
@@ -835,9 +846,8 @@ mod tests {
         let mut data = vec![b'x'; 128 * 1024];
         data.push(0);
         fs::write(&path, data)?;
-        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         assert!(matches!(
-            read_candidate(&path, crate::core::policy::MAX_FILE_SIZE, &mut chunk),
+            read_candidate_default(&path),
             Ok(ReadOutcome::Skipped)
         ));
         Ok(())
@@ -865,9 +875,7 @@ mod tests {
         make_fifo(&fifo)?;
 
         let is_not_regular = run_with_timeout(move || {
-            let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-            read_candidate(&fifo, crate::core::policy::MAX_FILE_SIZE, &mut chunk)
-                .map(|obs| matches!(obs, ReadOutcome::NotRegular))
+            read_candidate_default(&fifo).map(|obs| matches!(obs, ReadOutcome::NotRegular))
         });
         assert!(is_not_regular?, "a FIFO is not a candidate");
         Ok(())

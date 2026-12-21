@@ -9,26 +9,20 @@ use crate::core::selector::{Collection, output_too_large_error};
 /// Fast byte-level token heuristic constant for English text and source code.
 const ASCII_BYTES_PER_TOKEN: usize = 4;
 
-const _: () = assert!(ASCII_BYTES_PER_TOKEN > 0);
-
 /// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
 #[must_use]
 fn estimate_tokens(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    let (ascii_bytes, non_ascii_chars) =
-        bytes
-            .iter()
-            .fold((0usize, 0usize), |(ascii, non_ascii), &b| {
-                if b < 0x80 {
-                    (ascii + 1, non_ascii)
-                } else if b >= 0xC0 {
-                    (ascii, non_ascii + 1)
-                } else {
-                    (ascii, non_ascii)
-                }
-            });
+    let (mut ascii_bytes, mut non_ascii_chars) = (0usize, 0usize);
+    for &b in bytes {
+        if b.is_ascii() {
+            ascii_bytes += 1;
+        } else if b >= 0xC0 {
+            non_ascii_chars += 1;
+        }
+    }
 
     let ascii_tokens = ascii_bytes / ASCII_BYTES_PER_TOKEN;
     let total = ascii_tokens + non_ascii_chars;
@@ -51,7 +45,8 @@ fn push_bounded(buf: &mut Vec<u8>, limit: u64, slice: impl AsRef<[u8]>) -> Optio
 /// # Output Size Invariant
 ///
 /// 1. `Selector::push_file` checks the stored-byte total against `max_output_size` early.
-/// 2. The bounded `push_bounded` writer enforces `max_output_size` during rendering.
+/// 2. [`collection`] fails fast when `total_bytes() > max_output_size` (rendering can only grow bytes).
+/// 3. The bounded `push_bounded` writer enforces `max_output_size` during rendering.
 ///
 /// Soundness requires `rendered_bytes >= raw_bytes` (`files.total_bytes()`): text adds framing/headers/tree,
 /// and XML escapes or sanitizes bytes without shrinking length.
@@ -64,6 +59,9 @@ pub(crate) fn collection(
     format: DigestFormat,
     max_output_size: u64,
 ) -> Result<(Vec<u8>, usize), DomainError> {
+    if u64::try_from(collection.total_bytes()).unwrap_or(u64::MAX) > max_output_size {
+        return Err(output_too_large_error(max_output_size, collection.iter()));
+    }
     let extra = match format {
         DigestFormat::Text => collection.len().saturating_mul(128).saturating_add(4096),
         DigestFormat::Xml => (collection.total_bytes() / 16)
@@ -82,9 +80,6 @@ pub(crate) fn collection(
     Ok((buf, estimated_tokens))
 }
 
-const NEWLINE: &str = "\n";
-const XML_TAG_CLOSE: &str = "\">\n";
-
 fn render_digest(
     buf: &mut Vec<u8>,
     limit: u64,
@@ -96,7 +91,7 @@ fn render_digest(
         DigestFormat::Text => {
             push_bounded(buf, limit, "Repository: ")?;
             write_escaped(buf, limit, collection.label(), &HEADER_ESCAPE)?;
-            push_bounded(buf, limit, NEWLINE)?;
+            push_bounded(buf, limit, "\n")?;
             for (prefix, value) in [
                 ("Revision: ", collection.revision()),
                 ("Subpath: ", subpath),
@@ -104,15 +99,14 @@ fn render_digest(
                 if let Some(val) = value {
                     push_bounded(buf, limit, prefix)?;
                     write_escaped(buf, limit, val, &HEADER_ESCAPE)?;
-                    push_bounded(buf, limit, NEWLINE)?;
+                    push_bounded(buf, limit, "\n")?;
                 }
             }
             push_bounded(buf, limit, "Files: ")?;
             push_bounded(buf, limit, collection.len().to_string())?;
             push_bounded(buf, limit, "\nSkipped: ")?;
             push_bounded(buf, limit, collection.skipped().to_string())?;
-            push_bounded(buf, limit, "\n\n")?;
-            push_bounded(buf, limit, "Directory structure:\n")?;
+            push_bounded(buf, limit, "\n\nDirectory structure:\n")?;
             render_tree(buf, limit, collection, &HEADER_ESCAPE)?;
             push_bounded(buf, limit, "\nFiles:\n\n")?;
             for file in collection.iter() {
@@ -130,9 +124,9 @@ fn render_digest(
                 if !file.content.is_empty() {
                     push_bounded(buf, limit, file.content.as_bytes())?;
                     if !file.content.ends_with('\n') {
-                        push_bounded(buf, limit, NEWLINE)?;
+                        push_bounded(buf, limit, "\n")?;
                     }
-                    push_bounded(buf, limit, NEWLINE)?;
+                    push_bounded(buf, limit, "\n")?;
                 }
             }
             Some(())
@@ -149,25 +143,22 @@ fn render_digest(
                     write_escaped(buf, limit, val, &XML_SINGLE_LINE_ESCAPE)?;
                 }
             }
-            push_bounded(buf, limit, XML_TAG_CLOSE)?;
-            push_bounded(buf, limit, "<directory_structure>\n")?;
-            render_tree(buf, limit, collection, &XML_SINGLE_LINE_ESCAPE)?;
-            push_bounded(buf, limit, "</directory_structure>\n")?;
-            push_bounded(buf, limit, "<files>\n")?;
+            push_bounded(buf, limit, "\">\n<directory_structure>\n")?;
+            render_tree(buf, limit, collection, &XML_TREE_ESCAPE)?;
+            push_bounded(buf, limit, "</directory_structure>\n<files>\n")?;
             for file in collection.iter() {
                 push_bounded(buf, limit, "<file path=\"")?;
                 write_escaped(buf, limit, file.path, &XML_SINGLE_LINE_ESCAPE)?;
-                push_bounded(buf, limit, XML_TAG_CLOSE)?;
+                push_bounded(buf, limit, "\">\n")?;
                 if !file.content.is_empty() {
                     write_escaped(buf, limit, file.content, &XML_BODY_ESCAPE)?;
                     if !file.content.ends_with('\n') {
-                        push_bounded(buf, limit, NEWLINE)?;
+                        push_bounded(buf, limit, "\n")?;
                     }
                 }
                 push_bounded(buf, limit, "</file>\n")?;
             }
-            push_bounded(buf, limit, "</files>\n")?;
-            push_bounded(buf, limit, "</repository>\n")
+            push_bounded(buf, limit, "</files>\n</repository>\n")
         }
     }
 }
@@ -182,7 +173,6 @@ enum Escape {
     Replacement,
     Quot,
     Amp,
-    Apos,
     Lt,
     Gt,
     XmlTab,
@@ -200,7 +190,6 @@ impl Escape {
             Self::Replacement => "\u{FFFD}",
             Self::Quot => "&quot;",
             Self::Amp => "&amp;",
-            Self::Apos => "&apos;",
             Self::Lt => "&lt;",
             Self::Gt => "&gt;",
             Self::XmlTab => "&#9;",
@@ -226,9 +215,7 @@ const fn header_tag(b: u8) -> Escape {
 const fn xml_body_tag(b: u8) -> Escape {
     match b {
         0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => Escape::Replacement,
-        b'"' => Escape::Quot,
         b'&' => Escape::Amp,
-        b'\'' => Escape::Apos,
         b'<' => Escape::Lt,
         b'>' => Escape::Gt,
         0xEF => Escape::NoncharacterLead,
@@ -240,6 +227,19 @@ const fn xml_body_tag(b: u8) -> Escape {
 const fn xml_single_line_tag(b: u8) -> Escape {
     match b {
         b'\t' => Escape::XmlTab,
+        b'\n' => Escape::XmlLf,
+        b'\r' => Escape::XmlCr,
+        b'"' => Escape::Quot,
+        b'>' => Escape::Pass,
+        _ => xml_body_tag(b),
+    }
+}
+
+/// Element-content escaping for tree labels (`<directory_structure>`): escape `\n`/`\r` to
+/// preserve the single-line tree invariant, and reuse the body table for `&`/`<`/`>` and
+/// disallowed XML characters. Tabs and quotes pass through verbatim.
+const fn xml_tree_tag(b: u8) -> Escape {
+    match b {
         b'\n' => Escape::XmlLf,
         b'\r' => Escape::XmlCr,
         _ => xml_body_tag(b),
@@ -267,6 +267,7 @@ macro_rules! escape_table {
 const HEADER_ESCAPE: [Escape; 256] = escape_table!(header_tag);
 const XML_BODY_ESCAPE: [Escape; 256] = escape_table!(xml_body_tag);
 const XML_SINGLE_LINE_ESCAPE: [Escape; 256] = escape_table!(xml_single_line_tag);
+const XML_TREE_ESCAPE: [Escape; 256] = escape_table!(xml_tree_tag);
 
 fn find_special(bytes: &[u8], mut i: usize, escape_table: &[Escape; 256]) -> usize {
     while let Some(chunk) = bytes.get(i..i + 8) {
@@ -278,7 +279,7 @@ fn find_special(bytes: &[u8], mut i: usize, escape_table: &[Escape; 256]) -> usi
         }
         i += 8;
     }
-    while i < bytes.len() && (escape_table[bytes[i] as usize] as u8) == 0 {
+    while i < bytes.len() && escape_table[bytes[i] as usize] == Escape::Pass {
         i += 1;
     }
     i
@@ -298,21 +299,20 @@ fn write_escaped(
             break;
         }
         let tag = escape_table[bytes[i] as usize];
-        if tag == Escape::NoncharacterLead {
-            if let Some(&[0xBF, 0xBE | 0xBF]) = bytes.get(i + 1..i + 3) {
-                push_bounded(buf, limit, &bytes[last..i])?;
-                push_bounded(buf, limit, "\u{FFFD}")?;
-                i += 3;
-                last = i;
+        let (repl, width) = if tag == Escape::NoncharacterLead {
+            if matches!(bytes.get(i + 1..i + 3), Some(&[0xBF, 0xBE | 0xBF])) {
+                ("\u{FFFD}", 3)
             } else {
                 i += 1;
+                continue;
             }
         } else {
-            push_bounded(buf, limit, &bytes[last..i])?;
-            push_bounded(buf, limit, tag.replacement())?;
-            i += 1;
-            last = i;
-        }
+            (tag.replacement(), 1)
+        };
+        push_bounded(buf, limit, &bytes[last..i])?;
+        push_bounded(buf, limit, repl)?;
+        i += width;
+        last = i;
     }
     push_bounded(buf, limit, &bytes[last..])
 }
@@ -421,15 +421,6 @@ mod tests {
     };
     use crate::core::selector::{FileRecord, Selector};
 
-    fn collection_from(
-        label: &str,
-        revision: Option<&str>,
-        files: &[FileRecord<'_>],
-        skipped: usize,
-    ) -> Result<Collection, DomainError> {
-        collection_with_subpath(label, revision, None, files, skipped)
-    }
-
     fn collection_with_subpath(
         label: &str,
         revision: Option<&str>,
@@ -452,9 +443,10 @@ mod tests {
     #[test]
     fn render_fails_at_every_write_position_within_its_limit() -> Result<(), DomainError> {
         // Every write (framing, header, tree, escaped body) must propagate a limit failure.
-        let collection = collection_from(
+        let collection = collection_with_subpath(
             "repo",
             Some("abc123"),
+            None,
             &[
                 FileRecord {
                     path: "src/main.rs",
@@ -522,28 +514,29 @@ mod tests {
         Ok(())
     }
 
+    fn render_collection_str(
+        collection: &Collection,
+        format: DigestFormat,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let (bytes, _) = super::collection(collection, format, MAX_OUTPUT_SIZE)?;
+        Ok(String::from_utf8(bytes)?)
+    }
+
     #[test]
     fn format_escaping_and_control_character_policy() -> Result<(), Box<dyn std::error::Error>> {
         let raw_ansi = "\x1b[31mRed Alert\x1b[0m\tTabbed\r\nNewline";
-        let collection = collection_from(
-            "repo",
-            None,
-            &[FileRecord {
-                path: "ansi.txt",
-                content: raw_ansi,
-            }],
-            0,
-        )?;
+        let files = [FileRecord {
+            path: "ansi.txt",
+            content: raw_ansi,
+        }];
 
-        let (text_bytes, _) = super::collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
-        let text_rendered = std::str::from_utf8(&text_bytes)?;
+        let text_rendered = render_digest_str(DigestFormat::Text, "repo", None, &files, 0).unwrap();
         assert!(
             text_rendered.contains(raw_ansi),
             "Text format must preserve raw ANSI/control characters for LLM fidelity"
         );
 
-        let (xml_bytes, _) = super::collection(&collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
-        let xml_str = std::str::from_utf8(&xml_bytes)?;
+        let xml_str = render_digest_str(DigestFormat::Xml, "repo", None, &files, 0).unwrap();
         assert!(
             !xml_str.contains('\x1b'),
             "XML format must not emit raw ASCII ESC"
@@ -557,19 +550,12 @@ mod tests {
             "repo",
             None,
             Some(Subpath::new("crates/core").unwrap()),
-            &[FileRecord {
-                path: "ansi.txt",
-                content: raw_ansi,
-            }],
+            &files,
             0,
         )?;
-        let (scoped_text_bytes, _) =
-            super::collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
-        let scoped_text = String::from_utf8(scoped_text_bytes)?;
+        let scoped_text = render_collection_str(&scoped_collection, DigestFormat::Text)?;
         assert!(scoped_text.contains("Repository: repo\nSubpath: crates/core\n"));
-        let (scoped_xml_bytes, _) =
-            super::collection(&scoped_collection, DigestFormat::Xml, MAX_OUTPUT_SIZE)?;
-        let scoped_xml = String::from_utf8(scoped_xml_bytes)?;
+        let scoped_xml = render_collection_str(&scoped_collection, DigestFormat::Xml)?;
         assert!(scoped_xml.contains("<repository name=\"repo\" subpath=\"crates/core\">"));
 
         let tree_files = [FileRecord {
@@ -626,18 +612,69 @@ mod tests {
         let expected_xml_attr = "\
 <repository name=\"my&#9;repo&#10;\" revision=\"rev&#13;&#10;1\">
 <directory_structure>
-└── dir&#10;name&#13;&#9;\\back/
+└── dir&#10;name&#13;\t\\back/
     └── file.rs
 </directory_structure>
 <files>
 <file path=\"dir&#10;name&#13;&#9;\\back/file.rs\">
-fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
+fn main() {\n\tprintln!(\"hello\");\r\n}
 </file>
 </files>
 </repository>
 ";
         assert_eq!(xml_attr_str, expected_xml_attr);
 
+        Ok(())
+    }
+
+    #[test]
+    fn xml_body_keeps_quotes_literal_and_tree_keeps_tabs() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Regression for minimal escaping: element content must not escape `"`/`'`
+        // (allowed verbatim in XML 1.0 content), and tree labels must not escape `\t`
+        // (no attribute whitespace normalization applies to element content).
+        let xml = render_digest_str(
+            DigestFormat::Xml,
+            "repo",
+            None,
+            &[FileRecord {
+                path: "a\tb.txt",
+                content: "say \"hi\" and 'bye'\n",
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(
+            xml.contains("say \"hi\" and 'bye'"),
+            "body quotes must stay literal: {xml}"
+        );
+        assert!(
+            xml.contains("└── a\tb.txt"),
+            "tree tab must stay literal: {xml}"
+        );
+        assert!(!xml.contains("&quot;"));
+        assert!(!xml.contains("&apos;"));
+        Ok(())
+    }
+
+    #[test]
+    fn collection_fails_fast_when_raw_bytes_exceed_limit() -> Result<(), DomainError> {
+        // rendered_bytes >= raw_bytes, so a limit below `total_bytes()` must fail without rendering.
+        let big = "x".repeat(100);
+        let collection = collection_with_subpath(
+            "repo",
+            None,
+            None,
+            &[FileRecord {
+                path: "big.txt",
+                content: &big,
+            }],
+            0,
+        )?;
+        match super::collection(&collection, DigestFormat::Text, 50) {
+            Err(DomainError::OutputTooLarge(_)) => {}
+            other => panic!("expected OutputTooLarge, got {other:?}"),
+        }
         Ok(())
     }
 
@@ -702,7 +739,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
             (
                 &XML_BODY_ESCAPE,
                 "<tag attr=\"val\">'hello'</tag>",
-                "&lt;tag attr=&quot;val&quot;&gt;&apos;hello&apos;&lt;/tag&gt;",
+                "&lt;tag attr=\"val\"&gt;'hello'&lt;/tag&gt;",
             ),
             (&XML_BODY_ESCAPE, "hello\x0Cworld", "hello\u{FFFD}world"),
             (
@@ -740,7 +777,13 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
             (
                 &XML_SINGLE_LINE_ESCAPE,
                 "tab\tnewline\r\nquote\"amp&apos'<tag>",
-                "tab&#9;newline&#13;&#10;quote&quot;amp&amp;apos&apos;&lt;tag&gt;",
+                "tab&#9;newline&#13;&#10;quote&quot;amp&amp;apos'&lt;tag>",
+            ),
+            (&XML_TREE_ESCAPE, "a\tb\nc\rd\n", "a\tb&#10;c&#13;d&#10;"),
+            (
+                &XML_TREE_ESCAPE,
+                "let x = a && b; \"q\" 's' <t>",
+                "let x = a &amp;&amp; b; \"q\" 's' &lt;t&gt;",
             ),
         ];
 
@@ -775,9 +818,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 
         fn model_xml_body(c: char) -> String {
             match c {
-                '"' => "&quot;".into(),
                 '&' => "&amp;".into(),
-                '\'' => "&apos;".into(),
                 '<' => "&lt;".into(),
                 '>' => "&gt;".into(),
                 '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\u{FFFE}' | '\u{FFFF}' => {
@@ -790,6 +831,16 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         fn model_xml_single_line(c: char) -> String {
             match c {
                 '\t' => "&#9;".into(),
+                '\n' => "&#10;".into(),
+                '\r' => "&#13;".into(),
+                '"' => "&quot;".into(),
+                '>' => c.to_string(),
+                c => model_xml_body(c),
+            }
+        }
+
+        fn model_xml_tree(c: char) -> String {
+            match c {
                 '\n' => "&#10;".into(),
                 '\r' => "&#13;".into(),
                 c => model_xml_body(c),
@@ -808,17 +859,16 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
 
         type Escaper = (&'static str, &'static [Escape; 256], fn(char) -> String);
 
-        fn escapers() -> [Escaper; 3] {
-            [
-                ("header", &HEADER_ESCAPE, model_header),
-                ("xml body", &XML_BODY_ESCAPE, model_xml_body),
-                (
-                    "xml single line",
-                    &XML_SINGLE_LINE_ESCAPE,
-                    model_xml_single_line,
-                ),
-            ]
-        }
+        const ESCAPERS: [Escaper; 4] = [
+            ("header", &HEADER_ESCAPE, model_header),
+            ("xml body", &XML_BODY_ESCAPE, model_xml_body),
+            (
+                "xml single line",
+                &XML_SINGLE_LINE_ESCAPE,
+                model_xml_single_line,
+            ),
+            ("xml tree", &XML_TREE_ESCAPE, model_xml_tree),
+        ];
 
         proptest! {
             #![proptest_config(crate::core::proptest_config())]
@@ -826,7 +876,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
             /// Each escaper maps every character independently, as its documented table says.
             #[test]
             fn escaping_matches_the_per_character_table(value in text()) {
-                for (name, escape_table, model) in escapers() {
+                for (name, escape_table, model) in ESCAPERS {
                     let expected: String = value.chars().map(model).collect();
                     prop_assert_eq!(escape_with(escape_table, &value), expected, "{}", name);
                 }
@@ -838,7 +888,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
             #[test]
             fn escaping_commutes_with_concatenation(a in text(), b in text()) {
                 let joined = format!("{a}{b}");
-                for (name, special_at, _) in escapers() {
+                for (name, special_at, _) in ESCAPERS {
                     prop_assert_eq!(
                         escape_with(special_at, &joined),
                         format!(
@@ -861,7 +911,8 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
         files: &[FileRecord<'_>],
         skipped: usize,
     ) -> Option<String> {
-        let collection = collection_from(label, revision, files, skipped).expect("valid fixture");
+        let collection =
+            collection_with_subpath(label, revision, None, files, skipped).expect("valid fixture");
         let mut buf = Vec::new();
         render_digest(&mut buf, MAX_OUTPUT_SIZE, &collection, format)?;
         Some(String::from_utf8(buf).unwrap())
@@ -883,7 +934,7 @@ fn main() {\n\tprintln!(&quot;hello&quot;);\r\n}
                 content: "world",
             },
         ];
-        let collection = collection_from("my-repo", Some("v1.0"), &files, 2).unwrap();
+        let collection = collection_with_subpath("my-repo", Some("v1.0"), None, &files, 2).unwrap();
         let (digest_bytes, estimated_tokens) =
             super::collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE).unwrap();
         assert_eq!(estimated_tokens, estimate_tokens(&digest_bytes));
@@ -1044,7 +1095,7 @@ FILE: newline.txt
                 .iter()
                 .map(|&path| FileRecord { path, content: "" })
                 .collect();
-            let collection = collection_from("repo", None, &records, 0).unwrap();
+            let collection = collection_with_subpath("repo", None, None, &records, 0).unwrap();
             let mut buf = Vec::new();
             render_tree(&mut buf, MAX_OUTPUT_SIZE, &collection, &[Escape::Pass; 256]).unwrap();
             assert_eq!(std::str::from_utf8(&buf).unwrap(), expected);

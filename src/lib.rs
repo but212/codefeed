@@ -18,12 +18,11 @@
 //!
 //! ```no_run
 //! use std::path::PathBuf;
-//! use codefeed::{ingest, DigestFormat, OutputTarget, RunConfig, Source};
+//! use codefeed::{ingest, OutputTarget, RunConfig, Source};
 //!
 //! let config = RunConfig::new(
 //!     Source::Local(PathBuf::from(".")),
 //!     OutputTarget::Stdout,
-//!     DigestFormat::Text,
 //! );
 //!
 //! let report = ingest(&config).expect("ingestion succeeded");
