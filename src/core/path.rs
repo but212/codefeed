@@ -1,5 +1,6 @@
 //! Relative path normalization, depth enforcement, and segment classification.
 
+use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::ops::Deref;
 use std::str;
 
@@ -7,6 +8,62 @@ use memchr::memchr;
 
 use crate::core::error::DomainError;
 use crate::core::policy::{ExcludePatterns, MAX_PATH_BYTES, is_sensitive_filename};
+
+/// Validated relative directory subpath for structural root scoping (`I-07`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Subpath(String);
+
+impl Subpath {
+    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, whitespace-only, absolute
+    /// (starts with `/`), contains `\`, NUL, or ASCII control characters, or contains `..`
+    /// segments.
+    pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
+        let raw = value.into();
+        if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20 || b == 0x7F)
+        {
+            return Err(DomainError::invalid_source(
+                "--path must be a relative slash-separated path without control characters",
+            ));
+        }
+        let mut segments = Vec::new();
+        for seg in raw.split('/') {
+            if seg == ".." {
+                return Err(DomainError::invalid_source("invalid --path subpath"));
+            }
+            if !seg.is_empty() && seg != "." {
+                segments.push(seg);
+            }
+        }
+        if segments.is_empty() || segments.iter().all(|seg| seg.trim_ascii().is_empty()) {
+            return Err(DomainError::invalid_source("invalid --path subpath"));
+        }
+        let normalized_len =
+            segments.iter().map(|seg| seg.len()).sum::<usize>() + segments.len() - 1;
+        if normalized_len == raw.len() {
+            Ok(Self(raw))
+        } else {
+            Ok(Self(segments.join("/")))
+        }
+    }
+}
+
+impl Deref for Subpath {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Display for Subpath {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(&self.0)
+    }
+}
 
 /// Non-empty, normalized slash-separated relative UTF-8 path of at most `MAX_PATH_BYTES` bytes (I-03).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,6 +234,43 @@ mod tests {
             .split(|&b| b == b'/')
             .filter(|seg| !seg.is_empty() && *seg != b".");
         classify_segments(segments, exclude, MAX_PATH_DEPTH)
+    }
+
+    #[test]
+    fn subpath_validates_and_normalizes_segments() {
+        assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
+        assert_eq!(
+            Subpath::new("a/b/c")
+                .unwrap()
+                .split('/')
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        let long = "a".repeat(5000);
+        assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
+
+        for rejected in [
+            "",
+            "   ",
+            "/",
+            ".",
+            "./.",
+            "..",
+            "crates/../core",
+            "crates/..",
+            "a/../../b",
+            "/crates/core",
+            "crates\\core",
+            "crates\0core",
+            "crates\ncore",
+            "crates\x7fcore",
+        ] {
+            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
+        }
     }
 
     #[test]

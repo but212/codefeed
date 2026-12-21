@@ -6,8 +6,13 @@ use std::time::{Duration, UNIX_EPOCH};
 use httpdate::parse_http_date;
 
 use crate::core::error::{ErrorDetail, sanitize_single_line};
-use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RETRY_INITIAL_DELAY_MS};
-use crate::core::source::RemoteProvider;
+
+/// Maximum total HTTP request attempts.
+pub(crate) const MAX_ATTEMPTS: usize = 3;
+/// Base initial delay in milliseconds for exponential backoff.
+const RETRY_INITIAL_DELAY_MS: u64 = 250;
+/// Maximum delay cap in milliseconds for exponential backoff.
+pub(crate) const MAX_RETRY_DELAY_MS: u64 = 5_000;
 
 /// Non-success remote API response. `Display` renders the message without the error-kind prefix.
 ///
@@ -46,7 +51,7 @@ impl std::error::Error for RemoteApiError {}
 /// The token hint appears only for an anonymous 403 or 429: a token that was sent is not the fix.
 #[must_use]
 pub(crate) fn api_error(
-    provider: RemoteProvider,
+    token_env_vars: &[&str],
     status: u16,
     body: &[u8],
     retry_after: Option<Duration>,
@@ -58,7 +63,7 @@ pub(crate) fn api_error(
         let _ = write!(message, " (retry available in {}s)", d.as_secs());
     }
     if !authenticated && matches!(status, 429 | 403) {
-        let vars = provider.token_env_vars().join(" or ");
+        let vars = token_env_vars.join(" or ");
         let _ = write!(
             message,
             " (set {vars} to authenticate or increase rate limits)"
@@ -75,7 +80,7 @@ pub(crate) fn api_error(
 /// Warning printed before retrying a transient remote failure.
 #[must_use]
 pub(crate) fn retry_warning(
-    provider: RemoteProvider,
+    provider_label: &str,
     reason: impl Display,
     attempt: u32,
     url: &str,
@@ -83,9 +88,8 @@ pub(crate) fn retry_warning(
 ) -> String {
     let reason = sanitize_single_line(reason.to_string());
     let url = sanitize_single_line(url);
-    let label = provider.label();
     format!(
-        "warning: {label} {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
+        "warning: {provider_label} {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
     )
 }
 
@@ -241,8 +245,9 @@ mod tests {
 
     #[test]
     fn api_error_message_keeps_literal_contract_text() {
+        let env_vars = &["GITHUB_TOKEN", "GH_TOKEN"];
         let err = api_error(
-            RemoteProvider::Github,
+            env_vars,
             400,
             b"error\twith\nnewlines\r\nand\x1b[31mANSI\x07bell\x7fdel\x80c1",
             None,
@@ -259,7 +264,7 @@ mod tests {
             (Duration::from_millis(1000), 1),
         ] {
             assert_eq!(
-                api_error(RemoteProvider::Github, 404, b"x", Some(retry), false).to_string(),
+                api_error(env_vars, 404, b"x", Some(retry), false).to_string(),
                 format!("HTTP 404: x (retry available in {expected_secs}s)"),
                 "retry {retry:?}"
             );
@@ -268,50 +273,45 @@ mod tests {
 
     #[test]
     fn api_error_message_is_exact_for_every_http_status_code_and_auth() {
-        let expected_message = |provider: RemoteProvider,
-                                status: u16,
-                                authenticated: bool,
-                                detail: &str,
-                                retry: &str| {
-            let token_hint = match provider {
-                RemoteProvider::Github => {
-                    "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)"
-                }
-                RemoteProvider::Gitlab => {
-                    "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)"
-                }
-                RemoteProvider::Codeberg => {
-                    "(set CODEBERG_TOKEN to authenticate or increase rate limits)"
+        let expected_message =
+            |token_hint: &str, status: u16, authenticated: bool, detail: &str, retry: &str| {
+                if !authenticated && matches!(status, 403 | 429) {
+                    format!("HTTP {status}: {detail}{retry} {token_hint}")
+                } else {
+                    format!("HTTP {status}: {detail}{retry}")
                 }
             };
-            if !authenticated && matches!(status, 403 | 429) {
-                format!("HTTP {status}: {detail}{retry} {token_hint}")
-            } else {
-                format!("HTTP {status}: {detail}{retry}")
-            }
-        };
-        for provider in [
-            RemoteProvider::Github,
-            RemoteProvider::Gitlab,
-            RemoteProvider::Codeberg,
+        for (vars, token_hint) in [
+            (
+                &["GITHUB_TOKEN", "GH_TOKEN"][..],
+                "(set GITHUB_TOKEN or GH_TOKEN to authenticate or increase rate limits)",
+            ),
+            (
+                &["GITLAB_TOKEN", "GL_TOKEN"][..],
+                "(set GITLAB_TOKEN or GL_TOKEN to authenticate or increase rate limits)",
+            ),
+            (
+                &["CODEBERG_TOKEN"][..],
+                "(set CODEBERG_TOKEN to authenticate or increase rate limits)",
+            ),
         ] {
             for authenticated in [false, true] {
                 for status in 100..=599_u16 {
-                    let err = api_error(provider, status, b"x", None, authenticated);
+                    let err = api_error(vars, status, b"x", None, authenticated);
                     assert_eq!(err.status(), status);
                     assert_eq!(
                         err.retry_after(),
                         None,
-                        "{provider:?} status {status} {authenticated}"
+                        "{vars:?} status {status} {authenticated}"
                     );
                     assert_eq!(
                         err.to_string(),
-                        expected_message(provider, status, authenticated, "x", ""),
-                        "{provider:?} status {status} {authenticated}"
+                        expected_message(token_hint, status, authenticated, "x", ""),
+                        "{vars:?} status {status} {authenticated}"
                     );
 
                     let err = api_error(
-                        provider,
+                        vars,
                         status,
                         b"x",
                         Some(Duration::from_millis(1900)),
@@ -321,13 +321,13 @@ mod tests {
                     assert_eq!(
                         err.to_string(),
                         expected_message(
-                            provider,
+                            token_hint,
                             status,
                             authenticated,
                             "x",
                             " (retry available in 1s)"
                         ),
-                        "{provider:?} status {status} {authenticated} with retry"
+                        "{vars:?} status {status} {authenticated} with retry"
                     );
                 }
             }
@@ -339,7 +339,7 @@ mod tests {
         let url = "https://api.github.com/repos/o/r/tarball";
         assert_eq!(
             retry_warning(
-                RemoteProvider::Github,
+                "GitHub",
                 format_args!("HTTP status {}", 503),
                 1,
                 url,
@@ -351,7 +351,7 @@ mod tests {
         );
         assert_eq!(
             retry_warning(
-                RemoteProvider::Github,
+                "GitHub",
                 format_args!("transport error: {}", "connection\treset\nby peer"),
                 2,
                 url,
@@ -363,7 +363,7 @@ mod tests {
         );
         assert_eq!(
             retry_warning(
-                RemoteProvider::Github,
+                "GitHub",
                 "HTTP status 503",
                 1,
                 "https://api.github.com/\x1b[31m\nspoof",

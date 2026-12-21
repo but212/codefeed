@@ -8,17 +8,26 @@ use std::str;
 use memchr::memchr;
 
 use crate::core::error::DomainError;
-use crate::core::path::NormalizedPath;
-use crate::core::policy::{Limits, OVERFLOW_LARGEST_DIRS, OVERFLOW_LARGEST_FILES};
-use crate::core::source::Subpath;
+use crate::core::path::{NormalizedPath, Subpath};
+use crate::core::policy::Limits;
+
+/// Largest files listed by the `MAX_OUTPUT_SIZE` overflow diagnostic.
+const OVERFLOW_LARGEST_FILES: usize = 5;
+/// Largest directories listed by the `MAX_FILE_COUNT` overflow diagnostic.
+const OVERFLOW_LARGEST_DIRS: usize = 3;
+
+const _: () = {
+    assert!(OVERFLOW_LARGEST_FILES > 0);
+    assert!(OVERFLOW_LARGEST_DIRS > 0);
+};
 
 /// Raw files and metadata collected by the shell before digest rendering.
 #[derive(Debug)]
 #[must_use]
 pub(crate) struct Collection {
-    pub(crate) label: String,
-    pub(crate) revision: Option<String>,
-    pub(crate) subpath: Option<Subpath>,
+    label: String,
+    revision: Option<String>,
+    subpath: Option<Subpath>,
     files: Vec<(NormalizedPath, String)>,
     stored_bytes: usize,
     skipped: usize,
@@ -44,6 +53,21 @@ impl Collection {
             stored_bytes,
             skipped,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+
+    #[must_use]
+    pub(crate) fn revision(&self) -> Option<&str> {
+        self.revision.as_deref()
+    }
+
+    #[must_use]
+    pub(crate) const fn subpath(&self) -> Option<&Subpath> {
+        self.subpath.as_ref()
     }
 
     #[must_use]
@@ -358,7 +382,6 @@ mod tests {
     use crate::core::normalized_path;
     use crate::core::policy::{
         MAX_FILE_COUNT, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
-        OVERFLOW_LARGEST_FILES,
     };
 
     #[test]

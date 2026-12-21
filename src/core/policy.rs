@@ -1,12 +1,140 @@
-//! User exclusion patterns (`--exclude`) and `.gitignore` rule compilation.
+//! Single source of truth for ingestion policies, limits, user exclusions (`--exclude`), and `.gitignore` rule compilation.
 
 use std::path::Path;
 use std::str;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use memchr::memrchr;
 
-use crate::core::error::DomainError;
-use crate::core::policy::NOISE;
+use crate::core::error::{DomainError, ErrorDetail};
+
+/// Known sensitive file extensions (case-insensitive) excluded prior to reading or download.
+///
+/// Note: `credentials` is matched as an extension here (`*.credentials`, e.g., `aws.credentials`),
+/// and is also matched as a filename prefix in [`SENSITIVE_PREFIXES`] (`credentials*`, e.g., `credentials.json`).
+const SENSITIVE_EXTENSIONS: &[&str] = &["pem", "key", "p12", "pkcs12", "pfx", "credentials"];
+
+/// Known sensitive filename prefixes (case-insensitive) excluded prior to reading or download.
+const SENSITIVE_PREFIXES: &[&str] = &[
+    ".env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "credentials",
+];
+
+/// Returns `true` if `file_name` matches a sensitive credentials pattern (T1).
+#[must_use]
+pub(crate) fn is_sensitive_filename(file_name: &[u8]) -> bool {
+    let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
+        let prefix_bytes = prefix.as_bytes();
+        file_name.len() >= prefix_bytes.len()
+            && file_name[..prefix_bytes.len()].eq_ignore_ascii_case(prefix_bytes)
+    });
+    if has_sensitive_prefix {
+        return true;
+    }
+
+    let Some(dot_idx) = memrchr(b'.', file_name) else {
+        return false;
+    };
+
+    let extension = &file_name[dot_idx + 1..];
+    SENSITIVE_EXTENSIONS
+        .iter()
+        .any(|&target| extension.eq_ignore_ascii_case(target.as_bytes()))
+}
+
+/// Maximum individual file size accepted. Larger files are skipped.
+pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
+/// Companion `usize` constant for [`MAX_FILE_SIZE`] used in tests.
+#[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_FILE_SIZE fits in usize on all supported targets"
+)]
+pub(crate) const MAX_FILE_SIZE_USIZE: usize = MAX_FILE_SIZE as usize;
+/// Maximum rendered digest size. Overflows return [`DomainError::OutputTooLarge`](crate::core::error::DomainError::OutputTooLarge).
+pub(crate) const MAX_OUTPUT_SIZE: u64 = 20 * 1024 * 1024;
+/// Companion `usize` constant for [`MAX_OUTPUT_SIZE`] used in buffer allocations and tests.
+#[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "MAX_OUTPUT_SIZE fits in usize on all supported targets"
+)]
+pub(crate) const MAX_OUTPUT_SIZE_USIZE: usize = MAX_OUTPUT_SIZE as usize;
+/// Maximum candidate files evaluated before candidate budget overflows.
+pub(crate) const MAX_FILE_COUNT: usize = 10_000;
+/// Maximum directory nesting depth for local descent and classified archive files.
+pub(crate) const MAX_PATH_DEPTH: usize = 256;
+/// Maximum allowable path length in bytes. Paths exceeding this limit are skipped.
+pub(crate) const MAX_PATH_BYTES: usize = 4096;
+/// Maximum entries one local directory may list, hidden and ignored ones included. Overflow fails the run.
+pub(crate) const MAX_DIR_ENTRIES: usize = 20_000;
+/// Maximum decompressed archive stream length, entry bodies included. Overflow fails the run.
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+/// Bytes one tar entry-header read may consume from the decompressed archive stream. Covers the
+/// previous entry's padding plus the GNU `L`/`K` and PAX `x` extension bodies and the header itself.
+pub(crate) const MAX_ARCHIVE_HEADER_BYTES: u64 = 64 * 1024;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "compile-time assertion specifically verifies that these limits fit in usize without truncation"
+)]
+const _: () = {
+    assert!(MAX_FILE_SIZE <= MAX_OUTPUT_SIZE);
+    assert!(MAX_FILE_COUNT > 0);
+    assert!(MAX_PATH_DEPTH > 0);
+    assert!(MAX_DIR_ENTRIES > 0);
+    assert!(MAX_ARCHIVE_BYTES >= MAX_OUTPUT_SIZE);
+    assert!(MAX_FILE_SIZE as usize as u64 == MAX_FILE_SIZE);
+    assert!(MAX_OUTPUT_SIZE as usize as u64 == MAX_OUTPUT_SIZE);
+    assert!(MAX_ARCHIVE_HEADER_BYTES as usize as u64 == MAX_ARCHIVE_HEADER_BYTES);
+};
+
+/// Configurable finite resource limits for repository ingestion (T2).
+///
+/// Construct via [`Default::default`] or struct update syntax (`Limits { ..Limits::default() }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum individual file size accepted in bytes. Larger files are skipped.
+    pub max_file_size: u64,
+    /// Maximum rendered digest size in bytes.
+    pub max_output_size: u64,
+    /// Maximum candidate files evaluated before candidate budget overflows.
+    pub max_file_count: usize,
+    /// Maximum directory nesting depth.
+    pub max_path_depth: usize,
+    /// Maximum entries one local directory may list, hidden and ignored ones included.
+    pub max_dir_entries: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_file_size: MAX_FILE_SIZE,
+            max_output_size: MAX_OUTPUT_SIZE,
+            max_file_count: MAX_FILE_COUNT,
+            max_path_depth: MAX_PATH_DEPTH,
+            max_dir_entries: MAX_DIR_ENTRIES,
+        }
+    }
+}
+
+/// Conventional lockfiles excluded by default unless re-included via `--exclude '!<name>'`.
+const NOISE: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "go.sum",
+    "poetry.lock",
+    "Pipfile.lock",
+    "composer.lock",
+    "Gemfile.lock",
+];
 
 /// Validated user exclusion patterns, matched with `.gitignore` semantics.
 ///
@@ -140,20 +268,23 @@ impl ExcludePatterns {
 /// Compiles `bytes` as the `.gitignore` rules of `dir` after stripping leading UTF-8 BOMs.
 ///
 /// Invalid UTF-8, unsupported POSIX named character classes, invalid globs (except unclosed `[`,
-/// which Git treats as literal/non-matching), and rule-set compilation failures return an error.
-pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, String> {
-    let text = str::from_utf8(bytes).map_err(|err| err.to_string())?;
+/// which Git treats as literal/non-matching), and rule-set compilation failures return a sanitized
+/// [`ErrorDetail`].
+pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, ErrorDetail> {
+    let text = str::from_utf8(bytes).map_err(|err| ErrorDetail::new(err.to_string()))?;
     // Matches `ignore::gitignore`: every leading BOM on the first line is stripped.
     let text = text.trim_start_matches('\u{feff}');
     let mut builder = GitignoreBuilder::new(dir);
     for (index, line) in text.lines().enumerate() {
-        let trimmed =
-            normalize_rule(line).map_err(|reason| format!("line {}: {reason}", index + 1))?;
+        let trimmed = normalize_rule(line)
+            .map_err(|reason| ErrorDetail::new(format!("line {}: {reason}", index + 1)))?;
         builder
             .add_line(None, trimmed)
-            .map_err(|err| format!("line {}: {err}", index + 1))?;
+            .map_err(|err| ErrorDetail::new(format!("line {}: {err}", index + 1)))?;
     }
-    builder.build().map_err(|err| err.to_string())
+    builder
+        .build()
+        .map_err(|err| ErrorDetail::new(err.to_string()))
 }
 
 /// Rejects POSIX character classes and trims unescaped trailing whitespace.
@@ -306,7 +437,40 @@ fn invalid_pattern(pattern: &str, reason: impl std::fmt::Display) -> DomainError
 mod tests {
     use super::*;
     use crate::core::path::{AdmittedDir, admit_dir, classify_segments};
-    use crate::core::policy::{MAX_PATH_BYTES, MAX_PATH_DEPTH};
+
+    #[test]
+    fn is_sensitive_filename_applies_each_rule() {
+        // Sensitive prefixes match the start of the name, ignoring ASCII case.
+        for prefix in SENSITIVE_PREFIXES {
+            for name in [
+                (*prefix).to_string(),
+                prefix.to_ascii_uppercase(),
+                format!("{prefix}.pub"),
+            ] {
+                assert!(is_sensitive_filename(name.as_bytes()), "{name}");
+            }
+            assert!(
+                !is_sensitive_filename(format!("x{prefix}").as_bytes()),
+                "x{prefix}"
+            );
+        }
+        // Sensitive extensions match after the final dot, ignoring ASCII case.
+        for ext in SENSITIVE_EXTENSIONS {
+            for name in [
+                format!("x.{ext}"),
+                format!("X.{}", ext.to_ascii_uppercase()),
+            ] {
+                assert!(is_sensitive_filename(name.as_bytes()), "{name}");
+            }
+            assert!(
+                !is_sensitive_filename(format!("x.{ext}s").as_bytes()),
+                "x.{ext}s"
+            );
+        }
+        for name in ["Cargo.toml", "main.rs", "Makefile", "environment.rs"] {
+            assert!(!is_sensitive_filename(name.as_bytes()), "{name}");
+        }
+    }
 
     /// Whether `patterns` reject the path as the walk and the classifier apply it: a directory is
     /// rejected when admitting it returns `Ok(None)`, and a file when it classifies as `None` (Ignored).
@@ -591,10 +755,7 @@ mod tests {
         ));
 
         let err = compile_gitignore(dir, b"ok\n\xff\n").expect_err("non-UTF-8 line is rejected");
-        assert_eq!(
-            err.clone(),
-            "invalid utf-8 sequence of 1 bytes from index 3"
-        );
+        assert_eq!(&*err, "invalid utf-8 sequence of 1 bytes from index 3");
 
         for rules in [
             b"/config[[:digit:]].txt\n".as_slice(),
@@ -604,10 +765,7 @@ mod tests {
         ] {
             let posix_err =
                 compile_gitignore(dir, rules).expect_err("POSIX character class is rejected");
-            assert!(
-                posix_err.clone().contains("POSIX character classes"),
-                "{posix_err}"
-            );
+            assert!(posix_err.contains("POSIX character classes"), "{posix_err}");
         }
         assert!(compile_gitignore(dir, b"# /config[[:digit:]].txt\n").is_ok());
 

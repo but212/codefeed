@@ -76,20 +76,20 @@ codefeed -- -my-directory
   - **스트림** (`-o -`): 다이제스트는 stdout, 요약은 stderr로 출력합니다(전송 중 쓰기 실패 시 부분 스트림이 남을 수 있음).
 - **헤더**: 로컬 소스는 `Repository: <디렉터리 이름>`, GitHub 소스는 `Repository: https://github.com/{owner}/{repo}`, GitLab 소스는 `Repository: https://gitlab.com/{namespace}/{repo}`, Codeberg 소스는 `Repository: https://codeberg.org/{owner}/{repo}`. `--path` 지정 시 `Subpath: <path>`(text) 또는 `<repository>`의 `subpath="<path>"` 속성(XML)을 함께 출력합니다.
 - **포맷**: `text`는 헤더와 경로만 이스케이프하고 UTF-8 파일 본문을 원문 그대로 출력합니다(ANSI 유지). `xml`은 `<repository>`, `<directory_structure>`, `<files>` 구조에 XML 1.0 전체 이스케이프를 적용합니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)).
-- **토큰 수**: 휴리스틱 추정치(`floor(ASCII 바이트 / 비율)`([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)) + 비-ASCII 문자당 1토큰; 비어 있지 않은 다이제스트는 최소 1, 빈 다이제스트는 0)이며 엄밀한 토크나이저 카운트가 아닙니다.
+- **토큰 수**: 휴리스틱 추정치(`floor(ASCII 바이트 / 비율)`([`src/core/render.rs`](../src/core/render.rs)) + 비-ASCII 문자당 1토큰; 비어 있지 않은 다이제스트는 최소 1, 빈 다이제스트는 0)이며 엄밀한 토크나이저 카운트가 아닙니다.
 - **종료 코드**: 성공, 도움말, 버전 출력, 또는 broken stdout pipe 시 `0`; 사용법 또는 수집 오류 시 `1`.
 
 ## 포함 및 제외 규칙
 
 모든 항목은 상호 배타적인 세 가지 결과 중 하나로 분류됩니다([`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts)):
 
-- **제외(Excluded)** (경고 없이 생략, skipped 미집계, 내용 미읽기): 비정규 항목(심볼릭 링크 등)과 경로·이름 기반 제외 규칙 — 숨김 세그먼트(`.` 접두사, 소스 루트 제외) 및 의존성 잠금 파일(`--exclude '!<pattern>'`으로 재포함 가능), `.env*`를 포함한 민감한 인증 정보·키 파일명([`src/core/policy/mod.rs`](../src/core/policy/mod.rs)), 저장소 내 `.gitignore`(로컬 전용), `--exclude`. 필터링은 파일 내용을 검사하지 않으므로 평범한 이름의 파일에 든 비밀은 `.gitignore` 또는 `--exclude`로 제외하십시오([`SECURITY.md`](../SECURITY.md#non-goals)).
+- **제외(Excluded)** (경고 없이 생략, skipped 미집계, 내용 미읽기): 비정규 항목(심볼릭 링크 등)과 경로·이름 기반 제외 규칙 — 숨김 세그먼트(`.` 접두사, 소스 루트 제외) 및 의존성 잠금 파일(`--exclude '!<pattern>'`으로 재포함 가능), `.env*`를 포함한 민감한 인증 정보·키 파일명([`src/core/policy.rs`](../src/core/policy.rs)), 저장소 내 `.gitignore`(로컬 전용), `--exclude`. 필터링은 파일 내용을 검사하지 않으므로 평범한 이름의 파일에 든 비밀은 `.gitignore` 또는 `--exclude`로 제외하십시오([`SECURITY.md`](../SECURITY.md#non-goals)).
 - **건너뜀(Skipped)** (요약에 집계): 항목별 검사에 실패한 정규 파일 — `MAX_FILE_SIZE` 또는 `MAX_PATH_BYTES` 초과, 비-UTF-8 경로, 바이너리(NUL) 또는 유효하지 않은 UTF-8 본문, 읽기 불가·잠금 파일.
 - **포함(Included)**: 나머지 모든 유효한 UTF-8 정규 파일.
 
 ## 제한값
 
-수치와 적용 세부사항: [`src/core/policy/mod.rs`](../src/core/policy/mod.rs). 타임아웃 및 재시도: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts).
+수치와 적용 세부사항: [`src/core/policy.rs`](../src/core/policy.rs). 타임아웃 및 재시도: [`context.md`](../context.md#32-non-reducible-domain--pipeline-contracts).
 
 - **항목별 한도는 건너뜀** (요약에 집계): `MAX_FILE_SIZE`, `MAX_PATH_BYTES`.
 - **구조·아카이브·전역 한도는 실행 중단**: `MAX_PATH_DEPTH`(무시되지 않은 후보 파일 도달 시), `MAX_DIR_ENTRIES`, `MAX_FILE_COUNT`(오류에 가장 큰 디렉터리 목록 표시), `MAX_OUTPUT_SIZE`(오류에 가장 큰 파일 목록 표시), `MAX_ARCHIVE_HEADER_BYTES`(제외 대상 항목에도 적용), `MAX_ARCHIVE_BYTES`.

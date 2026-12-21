@@ -5,10 +5,11 @@ mod client;
 
 use std::borrow::Cow;
 
-use crate::core::policy::{ExcludePatterns, Limits, REMOTE_METADATA_BODY_BYTES};
-use crate::core::remote::{FetchPlan, codeberg_archive_url, parse_default_branch};
+use crate::core::path::Subpath;
+use crate::core::policy::{ExcludePatterns, Limits};
+use crate::core::remote::{FetchPlan, REMOTE_METADATA_BODY_BYTES, parse_default_branch};
 use crate::core::selector::Collection;
-use crate::core::source::{RemoteSource, Subpath};
+use crate::core::source::RemoteSource;
 use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
@@ -24,16 +25,17 @@ pub(super) fn collect(
     let (url, effective_ref): (String, Option<Cow<'_, str>>) =
         match FetchPlan::for_source(target, api_base, subpath) {
             FetchPlan::Archive(url) => (url, reference.map(Cow::Borrowed)),
-            FetchPlan::ResolveDefaultBranch { metadata_url } => {
-                let bytes =
-                    client::fetch_bytes(provider, &metadata_url, REMOTE_METADATA_BODY_BYTES)?
-                        .ok_or_else(|| {
-                            IngestError::invalid_metadata(
-                                "remote repository metadata exceeds size limit",
-                            )
-                        })?;
+            FetchPlan::ResolveDefaultBranch(pending) => {
+                let bytes = client::fetch_bytes(
+                    provider,
+                    pending.metadata_url(),
+                    REMOTE_METADATA_BODY_BYTES,
+                )?
+                .ok_or_else(|| {
+                    IngestError::invalid_metadata("remote repository metadata exceeds size limit")
+                })?;
                 let branch = (*parse_default_branch(&bytes)?).to_owned();
-                let url = codeberg_archive_url(metadata_url, &branch);
+                let url = pending.into_archive_url(&branch);
                 (url, Some(Cow::Owned(branch)))
             }
         };
@@ -92,8 +94,8 @@ mod tests {
         };
         let basic = collect_remote(&server, &gh(Some("main")), &ExcludePatterns::default())
             .expect("github collection succeeds");
-        assert_eq!(basic.label, "https://github.com/test-owner/test-repo");
-        assert_eq!(basic.revision.as_deref(), Some("main"));
+        assert_eq!(basic.label(), "https://github.com/test-owner/test-repo");
+        assert_eq!(basic.revision(), Some("main"));
         let basic_files: Vec<_> = basic.iter().map(|file| (file.path, file.content)).collect();
         assert_eq!(basic_files, [("file.txt", "hello github")]);
 
@@ -101,7 +103,7 @@ mod tests {
         let with_pax = collect_remote(&server, &gh(Some("feature/x")), &exclude)
             .expect("github collection succeeds");
         assert_eq!(
-            with_pax.revision.as_deref(),
+            with_pax.revision(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
         );
         let pax_files: Vec<_> = with_pax.iter().map(|file| file.path).collect();
@@ -152,9 +154,9 @@ mod tests {
         };
         let gl_res =
             collect_remote(&gl_server, &gl_target, &exclude).expect("gitlab collection succeeds");
-        assert_eq!(gl_res.label, "https://gitlab.com/group/sub/my-proj");
+        assert_eq!(gl_res.label(), "https://gitlab.com/group/sub/my-proj");
         assert_eq!(
-            gl_res.revision.as_deref(),
+            gl_res.revision(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
         );
         let gl_requests = gl_server.join();
@@ -194,8 +196,8 @@ mod tests {
             &ExcludePatterns::default(),
         )
         .expect("explicit ref collection succeeds");
-        assert_eq!(explicit.label, "https://codeberg.org/forge/app");
-        assert_eq!(explicit.revision.as_deref(), Some("v1.0"));
+        assert_eq!(explicit.label(), "https://codeberg.org/forge/app");
+        assert_eq!(explicit.revision(), Some("v1.0"));
 
         let default_ref = collect_remote(
             &cb_server,
@@ -207,8 +209,8 @@ mod tests {
             &ExcludePatterns::default(),
         )
         .expect("default branch lookup + collection succeeds");
-        assert_eq!(default_ref.label, "https://codeberg.org/forge/app");
-        assert_eq!(default_ref.revision.as_deref(), Some("trunk"));
+        assert_eq!(default_ref.label(), "https://codeberg.org/forge/app");
+        assert_eq!(default_ref.revision(), Some("trunk"));
 
         let requests = cb_server.join();
         assert_eq!(requests.len(), 3);

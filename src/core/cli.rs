@@ -3,8 +3,9 @@ use std::path::PathBuf;
 
 use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 use crate::core::error::{DomainError, sanitize_single_line};
+use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::{Source, Subpath};
+use crate::core::source::Source;
 
 pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--ref <REF>] [--path <SUBPATH>] [--format <text|xml>] [--exclude <PATTERN>]...";
 

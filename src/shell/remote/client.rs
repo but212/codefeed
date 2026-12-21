@@ -11,10 +11,9 @@ use ureq::http::HeaderValue;
 use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
-use crate::core::policy::REMOTE_ERROR_BODY_BYTES;
 use crate::core::remote::{
-    RateLimitHeaders, RequestAuth, RequestOutcome, api_error, is_html_content_type,
-    next_retry_delay, retry_warning,
+    REMOTE_ERROR_BODY_BYTES, RateLimitHeaders, RequestAuth, RequestOutcome, api_error,
+    is_html_content_type, next_retry_delay, provider_label, provider_token_env_vars, retry_warning,
 };
 use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
@@ -84,7 +83,7 @@ pub(super) fn stream_url(
                 if is_html_content_type(content_type) {
                     return Err(IngestError::http(format!(
                         "{} returned an HTML page instead of expected content (authentication may be required)",
-                        provider.label()
+                        provider_label(provider)
                     )));
                 }
                 return Ok(resp.into_body().into_reader());
@@ -113,14 +112,14 @@ pub(super) fn stream_url(
             attempt_count += 1;
             let message = match &attempt {
                 Ok((resp, _)) => retry_warning(
-                    provider,
+                    provider_label(provider),
                     format_args!("HTTP status {}", resp.status().as_u16()),
                     attempt_count,
                     url,
                     delay,
                 ),
                 Err(err) => retry_warning(
-                    provider,
+                    provider_label(provider),
                     format_args!("transport error: {err}"),
                     attempt_count,
                     url,
@@ -141,7 +140,7 @@ pub(super) fn stream_url(
                         .take(REMOTE_ERROR_BODY_BYTES)
                         .read_to_end(&mut body_bytes);
                     IngestError::Api(Box::new(api_error(
-                        provider,
+                        provider_token_env_vars(provider),
                         status.as_u16(),
                         &body_bytes,
                         rate_limit.retry_after(),
@@ -174,8 +173,7 @@ mod tests {
 
     use ureq::http::{HeaderMap, StatusCode};
 
-    use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS};
-    use crate::core::remote::RemoteApiError;
+    use crate::core::remote::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RemoteApiError};
     use crate::shell::testing::{MockServer, http_response};
 
     fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
@@ -290,7 +288,7 @@ mod tests {
         // (case, response, status, exact message): a 4xx is terminal, with or without remaining quota.
         let token_hint = format!(
             "(set {} to authenticate or increase rate limits)",
-            RemoteProvider::Github.token_env_vars().join(" or ")
+            provider_token_env_vars(RemoteProvider::Github).join(" or ")
         );
         let cases = [
             (

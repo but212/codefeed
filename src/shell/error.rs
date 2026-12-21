@@ -82,7 +82,6 @@ impl std::error::Error for IngestError {}
 mod tests {
     use super::*;
     use crate::core::remote::api_error;
-    use crate::core::source::RemoteProvider;
 
     #[test]
     fn display_matches_each_variant() {
@@ -94,7 +93,7 @@ mod tests {
         let cases: [(IngestError, String); 4] = [
             (
                 IngestError::Api(Box::new(api_error(
-                    RemoteProvider::Github,
+                    &["GITHUB_TOKEN", "GH_TOKEN"],
                     500,
                     b"boom",
                     None,

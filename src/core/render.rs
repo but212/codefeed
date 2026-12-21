@@ -4,8 +4,12 @@ use std::ops::Range;
 
 use crate::core::config::DigestFormat;
 use crate::core::error::DomainError;
-use crate::core::policy::ASCII_BYTES_PER_TOKEN;
 use crate::core::selector::{Collection, output_too_large_error};
+
+/// Fast byte-level token heuristic constant for English text and source code.
+const ASCII_BYTES_PER_TOKEN: usize = 4;
+
+const _: () = assert!(ASCII_BYTES_PER_TOKEN > 0);
 
 /// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
 #[must_use]
@@ -46,7 +50,7 @@ fn push_bounded(buf: &mut Vec<u8>, limit: u64, slice: impl AsRef<[u8]>) -> Optio
 ///
 /// # Output Size Invariant
 ///
-/// 1. `PendingFile::observe` checks the stored-byte total against `max_output_size` early.
+/// 1. `Selector::push_file` checks the stored-byte total against `max_output_size` early.
 /// 2. The bounded `push_bounded` writer enforces `max_output_size` during rendering.
 ///
 /// Soundness requires `rendered_bytes >= raw_bytes` (`files.total_bytes()`): text adds framing/headers/tree,
@@ -87,14 +91,14 @@ fn render_digest(
     collection: &Collection,
     format: DigestFormat,
 ) -> Option<()> {
-    let subpath = collection.subpath.as_deref();
+    let subpath = collection.subpath().map(std::ops::Deref::deref);
     match format {
         DigestFormat::Text => {
             push_bounded(buf, limit, "Repository: ")?;
-            write_escaped(buf, limit, &collection.label, &HEADER_ESCAPE)?;
+            write_escaped(buf, limit, collection.label(), &HEADER_ESCAPE)?;
             push_bounded(buf, limit, NEWLINE)?;
             for (prefix, value) in [
-                ("Revision: ", collection.revision.as_deref()),
+                ("Revision: ", collection.revision()),
                 ("Subpath: ", subpath),
             ] {
                 if let Some(val) = value {
@@ -135,9 +139,9 @@ fn render_digest(
         }
         DigestFormat::Xml => {
             push_bounded(buf, limit, "<repository name=\"")?;
-            write_escaped(buf, limit, &collection.label, &XML_SINGLE_LINE_ESCAPE)?;
+            write_escaped(buf, limit, collection.label(), &XML_SINGLE_LINE_ESCAPE)?;
             for (attr, value) in [
-                ("\" revision=\"", collection.revision.as_deref()),
+                ("\" revision=\"", collection.revision()),
                 ("\" subpath=\"", subpath),
             ] {
                 if let Some(val) = value {
@@ -411,15 +415,25 @@ mod tests {
 
     use crate::ErrorDetail;
     use crate::core::normalized_path;
+    use crate::core::path::Subpath;
     use crate::core::policy::{
-        ASCII_BYTES_PER_TOKEN, Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
+        Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
     };
     use crate::core::selector::{FileRecord, Selector};
-    use crate::core::source::Subpath;
 
     fn collection_from(
         label: &str,
         revision: Option<&str>,
+        files: &[FileRecord<'_>],
+        skipped: usize,
+    ) -> Result<Collection, DomainError> {
+        collection_with_subpath(label, revision, None, files, skipped)
+    }
+
+    fn collection_with_subpath(
+        label: &str,
+        revision: Option<&str>,
+        subpath: Option<Subpath>,
         files: &[FileRecord<'_>],
         skipped: usize,
     ) -> Result<Collection, DomainError> {
@@ -432,7 +446,7 @@ mod tests {
         for _ in 0..skipped {
             selector = selector.admit_unstorable();
         }
-        selector.finish(label.to_string(), revision.map(str::to_string), None)
+        selector.finish(label.to_string(), revision.map(str::to_string), subpath)
     }
 
     #[test]
@@ -539,8 +553,16 @@ mod tests {
             "XML format must sanitize ESC to replacement char while preserving valid whitespace"
         );
 
-        let mut scoped_collection = collection;
-        scoped_collection.subpath = Some(Subpath::new("crates/core").unwrap());
+        let scoped_collection = collection_with_subpath(
+            "repo",
+            None,
+            Some(Subpath::new("crates/core").unwrap()),
+            &[FileRecord {
+                path: "ansi.txt",
+                content: raw_ansi,
+            }],
+            0,
+        )?;
         let (scoped_text_bytes, _) =
             super::collection(&scoped_collection, DigestFormat::Text, MAX_OUTPUT_SIZE)?;
         let scoped_text = String::from_utf8(scoped_text_bytes)?;

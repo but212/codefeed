@@ -2,8 +2,9 @@
 
 use std::path::PathBuf;
 
+use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::source::{Source, Subpath};
+use crate::core::source::Source;
 
 /// Where the digest is delivered. Distinguishes a filesystem path from the
 /// standard output stream at the type level; there is no sentinel path.

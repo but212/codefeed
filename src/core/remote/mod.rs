@@ -8,15 +8,107 @@ use std::fmt::Write as _;
 
 pub(crate) use metadata::parse_default_branch;
 pub use retry::RemoteApiError;
+#[cfg(test)]
+pub(crate) use retry::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS};
 pub(crate) use retry::{
     RateLimitHeaders, RequestOutcome, api_error, next_retry_delay, retry_warning,
 };
 
 use zeroize::Zeroizing;
 
-use crate::core::source::{
-    GitlabNamespace, RemoteHost, RemoteProvider, RemoteSource, Subpath, UrlSegment,
+use crate::core::path::Subpath;
+use crate::core::source::{GitlabNamespace, RemoteHost, RemoteProvider, RemoteSource, UrlSegment};
+
+/// Bytes of a non-success remote API response body kept for the error message.
+pub(crate) const REMOTE_ERROR_BODY_BYTES: u64 = 4 * 1024;
+/// Maximum bytes read from a remote repository metadata JSON response (e.g. `default_branch` lookup).
+pub(crate) const REMOTE_METADATA_BODY_BYTES: u64 = 64 * 1024;
+
+const GITHUB_TOKEN_ENV_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+const GITLAB_TOKEN_ENV_VARS: [&str; 2] = ["GITLAB_TOKEN", "GL_TOKEN"];
+const CODEBERG_TOKEN_ENV_VARS: [&str; 1] = ["CODEBERG_TOKEN"];
+
+const GITHUB_API_BASE_URL: &str = "https://api.github.com";
+const GITHUB_API_VERSION: &str = "2022-11-28";
+const GITLAB_API_BASE_URL: &str = "https://gitlab.com/api/v4";
+const CODEBERG_API_BASE_URL: &str = "https://codeberg.org/api/v1";
+
+struct ProviderSpec {
+    label: &'static str,
+    token_env_vars: &'static [&'static str],
+    api_base_url: &'static str,
+    api_headers: &'static [(&'static str, &'static str)],
+}
+
+const GITHUB_SPEC: ProviderSpec = ProviderSpec {
+    label: "GitHub",
+    token_env_vars: &GITHUB_TOKEN_ENV_VARS,
+    api_base_url: GITHUB_API_BASE_URL,
+    api_headers: &[("X-Github-Api-Version", GITHUB_API_VERSION)],
 };
+
+const GITLAB_SPEC: ProviderSpec = ProviderSpec {
+    label: "GitLab",
+    token_env_vars: &GITLAB_TOKEN_ENV_VARS,
+    api_base_url: GITLAB_API_BASE_URL,
+    api_headers: &[],
+};
+
+const CODEBERG_SPEC: ProviderSpec = ProviderSpec {
+    label: "Codeberg",
+    token_env_vars: &CODEBERG_TOKEN_ENV_VARS,
+    api_base_url: CODEBERG_API_BASE_URL,
+    api_headers: &[],
+};
+
+const fn provider_spec(provider: RemoteProvider) -> &'static ProviderSpec {
+    match provider {
+        RemoteProvider::Github => &GITHUB_SPEC,
+        RemoteProvider::Gitlab => &GITLAB_SPEC,
+        RemoteProvider::Codeberg => &CODEBERG_SPEC,
+    }
+}
+
+/// Display name used in warnings and diagnostics.
+#[must_use]
+pub(crate) const fn provider_label(provider: RemoteProvider) -> &'static str {
+    provider_spec(provider).label
+}
+
+/// Default API base URL for this provider.
+#[must_use]
+pub(crate) const fn provider_api_base_url(provider: RemoteProvider) -> &'static str {
+    provider_spec(provider).api_base_url
+}
+
+/// Environment variable names searched for a token, in priority order.
+#[must_use]
+pub(crate) const fn provider_token_env_vars(provider: RemoteProvider) -> &'static [&'static str] {
+    provider_spec(provider).token_env_vars
+}
+
+/// Validated Codeberg repository metadata URL awaiting default-branch resolution.
+///
+/// The private inner string ensures archive URL construction only extends a URL built by
+/// [`FetchPlan::for_source`].
+pub(crate) struct PendingCodebergUrl(String);
+
+impl PendingCodebergUrl {
+    /// Returns the repository metadata API URL to fetch `default_branch` from.
+    #[must_use]
+    pub(crate) fn metadata_url(&self) -> &str {
+        &self.0
+    }
+
+    /// Extends the metadata URL into the Codeberg archive download URL for `reference`.
+    #[must_use]
+    pub(crate) fn into_archive_url(mut self, reference: &str) -> String {
+        self.0.push_str("/archive/");
+        push_percent_encoded(&mut self.0, reference);
+        self.0.push_str(".tar.gz");
+        self.0
+    }
+}
 
 /// Download plan for a remote source, encoding the Codeberg default-branch resolution step in the
 /// type system so archive URL construction never panics.
@@ -25,7 +117,7 @@ pub(crate) enum FetchPlan {
     Archive(String),
     /// Codeberg without an explicit ref must fetch repository metadata first to resolve the
     /// default branch before constructing the archive URL.
-    ResolveDefaultBranch { metadata_url: String },
+    ResolveDefaultBranch(PendingCodebergUrl),
 }
 
 impl FetchPlan {
@@ -51,10 +143,10 @@ impl FetchPlan {
                 subpath,
             )),
             RemoteHost::Codeberg(owner) => {
-                let metadata_url = repo_metadata_url(api_base, owner, &source.repo);
+                let pending = PendingCodebergUrl(repo_metadata_url(api_base, owner, &source.repo));
                 match source.reference.as_deref() {
-                    Some(reference) => Self::Archive(codeberg_archive_url(metadata_url, reference)),
-                    None => Self::ResolveDefaultBranch { metadata_url },
+                    Some(reference) => Self::Archive(pending.into_archive_url(reference)),
+                    None => Self::ResolveDefaultBranch(pending),
                 }
             }
         }
@@ -80,15 +172,14 @@ impl RequestAuth {
     /// Resolves origin-bound authentication for `url`, calling `lookup` only for trusted API
     /// origins (I-06) so external origins never trigger token lookup or appear authenticated.
     #[must_use]
-    pub(crate) fn resolve<F, S>(provider: RemoteProvider, url: &str, lookup: F) -> Self
+    pub(crate) fn resolve<F>(provider: RemoteProvider, url: &str, lookup: F) -> Self
     where
-        F: FnMut(&str) -> Option<S>,
-        S: AsRef<str>,
+        F: FnMut(&str) -> Option<Zeroizing<String>>,
     {
         if is_api_url(provider, url) {
             Self(RequestAuthInner::Api {
                 provider,
-                token: resolve_token_with(provider.token_env_vars(), lookup),
+                token: resolve_token_with(provider_token_env_vars(provider), lookup),
             })
         } else {
             Self(RequestAuthInner::External)
@@ -104,9 +195,10 @@ impl RequestAuth {
     /// Headers permitted for this request origin (I-06).
     pub(crate) fn headers(&self) -> impl Iterator<Item = (&'static str, &str)> {
         let (api_headers, token) = match &self.0 {
-            RequestAuthInner::Api { provider, token } => {
-                (provider.api_headers(), token.as_deref().map(String::as_str))
-            }
+            RequestAuthInner::Api { provider, token } => (
+                provider_spec(*provider).api_headers,
+                token.as_deref().map(String::as_str),
+            ),
             RequestAuthInner::External => (&[][..], None),
         };
         api_headers
@@ -117,14 +209,13 @@ impl RequestAuth {
 }
 
 /// Resolves the first non-blank bearer token from `env_vars` using `lookup`.
-fn resolve_token_with<F, S>(env_vars: &[&str], mut lookup: F) -> Option<Zeroizing<String>>
+fn resolve_token_with<F>(env_vars: &[&str], mut lookup: F) -> Option<Zeroizing<String>>
 where
-    F: FnMut(&str) -> Option<S>,
-    S: AsRef<str>,
+    F: FnMut(&str) -> Option<Zeroizing<String>>,
 {
     env_vars
         .iter()
-        .find_map(|key| format_bearer_token(lookup(key)?.as_ref()))
+        .find_map(|key| format_bearer_token(lookup(key)?.as_str()))
 }
 
 /// Repository metadata API URL (`GET /repos/{owner}/{repo}`), used for GitHub and Codeberg.
@@ -184,15 +275,6 @@ fn gitlab_archive_url(
     url
 }
 
-/// Constructs the Codeberg archive download URL from a resolved repository `metadata_url`.
-#[must_use]
-pub(crate) fn codeberg_archive_url(mut metadata_url: String, reference: &str) -> String {
-    metadata_url.push_str("/archive/");
-    push_percent_encoded(&mut metadata_url, reference);
-    metadata_url.push_str(".tar.gz");
-    metadata_url
-}
-
 /// Returns `true` when `seg` is a literal or percent-encoded parent-directory segment (`..`).
 fn is_dot_dot_segment(seg: &str) -> bool {
     seg == ".."
@@ -233,7 +315,7 @@ fn has_traversal_segment(path: &str) -> bool {
 /// Returns `true` when `url` targets the trusted API origin for `provider`.
 #[must_use]
 fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
-    let base = provider.api_base_url();
+    let base = provider_api_base_url(provider);
     url.strip_prefix(base).is_some_and(|rest| {
         if rest.is_empty() {
             return true;
@@ -393,26 +475,24 @@ mod tests {
         );
         assert_eq!(
             repo_metadata_url(
-                RemoteProvider::Codeberg.api_base_url(),
+                provider_api_base_url(RemoteProvider::Codeberg),
                 &owner("forge"),
                 &name("repo"),
             ),
             "https://codeberg.org/api/v1/repos/forge/repo"
         );
         assert_eq!(
-            codeberg_archive_url(
-                repo_metadata_url(
-                    RemoteProvider::Codeberg.api_base_url(),
-                    &owner("forge"),
-                    &name("repo"),
-                ),
-                "feature/1",
-            ),
+            PendingCodebergUrl(repo_metadata_url(
+                provider_api_base_url(RemoteProvider::Codeberg),
+                &owner("forge"),
+                &name("repo"),
+            ))
+            .into_archive_url("feature/1"),
             "https://codeberg.org/api/v1/repos/forge/repo/archive/feature%2F1.tar.gz"
         );
         assert_eq!(
             github_archive_url(
-                RemoteProvider::Github.api_base_url(),
+                provider_api_base_url(RemoteProvider::Github),
                 &owner("rust-lang"),
                 &name("cargo"),
                 None,
@@ -421,7 +501,7 @@ mod tests {
         );
         assert_eq!(
             github_archive_url(
-                RemoteProvider::Github.api_base_url(),
+                provider_api_base_url(RemoteProvider::Github),
                 &owner("rust-lang"),
                 &name("cargo"),
                 Some("main"),
@@ -430,7 +510,7 @@ mod tests {
         );
         assert_eq!(
             github_archive_url(
-                RemoteProvider::Github.api_base_url(),
+                provider_api_base_url(RemoteProvider::Github),
                 &owner("owner"),
                 &name("repo"),
                 Some("feature/test"),
@@ -448,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             gitlab_archive_url(
-                RemoteProvider::Gitlab.api_base_url(),
+                provider_api_base_url(RemoteProvider::Gitlab),
                 &ns("group/sub"),
                 &name("repo"),
                 None,
@@ -458,7 +538,7 @@ mod tests {
         );
         assert_eq!(
             gitlab_archive_url(
-                RemoteProvider::Gitlab.api_base_url(),
+                provider_api_base_url(RemoteProvider::Gitlab),
                 &ns("group/sub"),
                 &name("repo"),
                 Some("feature/1"),
@@ -468,7 +548,7 @@ mod tests {
         );
         assert_eq!(
             gitlab_archive_url(
-                RemoteProvider::Gitlab.api_base_url(),
+                provider_api_base_url(RemoteProvider::Gitlab),
                 &ns("group/sub"),
                 &name("repo"),
                 None,
@@ -478,7 +558,7 @@ mod tests {
         );
         assert_eq!(
             gitlab_archive_url(
-                RemoteProvider::Gitlab.api_base_url(),
+                provider_api_base_url(RemoteProvider::Gitlab),
                 &ns("group/sub"),
                 &name("repo"),
                 Some("main"),
@@ -505,7 +585,7 @@ mod tests {
             };
             assert_eq!(
                 github_archive_url(
-                    RemoteProvider::Github.api_base_url(),
+                    provider_api_base_url(RemoteProvider::Github),
                     &o,
                     &r,
                     Some(&c.to_string()),
@@ -516,7 +596,7 @@ mod tests {
         }
         assert_eq!(
             github_archive_url(
-                RemoteProvider::Github.api_base_url(),
+                provider_api_base_url(RemoteProvider::Github),
                 &o,
                 &r,
                 Some("\u{e9}")
@@ -525,7 +605,7 @@ mod tests {
         );
         assert_eq!(
             github_archive_url(
-                RemoteProvider::Github.api_base_url(),
+                provider_api_base_url(RemoteProvider::Github),
                 &owner("caf\u{e9}"),
                 &name("repo"),
                 None,
@@ -535,7 +615,7 @@ mod tests {
         let encoded_repo = concat!("r{", "c}");
         assert_eq!(
             github_archive_url(
-                RemoteProvider::Github.api_base_url(),
+                provider_api_base_url(RemoteProvider::Github),
                 &owner("a<b>"),
                 &name(encoded_repo),
                 Some("v1"),
@@ -549,12 +629,12 @@ mod tests {
         use std::collections::HashMap;
 
         let mock_env = |map: HashMap<&'static str, &'static str>| {
-            move |key: &str| map.get(key).copied().map(String::from)
+            move |key: &str| map.get(key).copied().map(|v| Zeroizing::new(v.to_owned()))
         };
 
-        let github_vars = RemoteProvider::Github.token_env_vars();
-        let gitlab_vars = RemoteProvider::Gitlab.token_env_vars();
-        let codeberg_vars = RemoteProvider::Codeberg.token_env_vars();
+        let github_vars = provider_token_env_vars(RemoteProvider::Github);
+        let gitlab_vars = provider_token_env_vars(RemoteProvider::Gitlab);
+        let codeberg_vars = provider_token_env_vars(RemoteProvider::Codeberg);
 
         let env = HashMap::from([("GITHUB_TOKEN", "token_a"), ("GH_TOKEN", "token_b")]);
         assert_eq!(
@@ -662,7 +742,7 @@ mod tests {
                     expected_authed || tok.is_none(),
                     "lookup must not be called for external origin: {url}"
                 );
-                tok
+                tok.map(|v| Zeroizing::new(v.to_owned()))
             });
             assert_eq!(auth.is_authenticated(), expected_authed, "{url}");
             assert_eq!(

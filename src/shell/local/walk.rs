@@ -11,11 +11,12 @@ use std::vec;
 
 use ignore::gitignore::Gitignore;
 
-use crate::core::path::{AdmittedDir, Candidate, NormalizedPath, admit_dir, classify_leaf};
+use crate::core::path::{
+    AdmittedDir, Candidate, NormalizedPath, Subpath, admit_dir, classify_leaf,
+};
 use crate::core::policy::{
     ExcludePatterns, Limits, MAX_FILE_SIZE, compile_gitignore, is_ignored_by_layers,
 };
-use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
 

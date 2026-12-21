@@ -6,13 +6,13 @@ use std::io::{self, BufReader, Read};
 use flate2::bufread::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 
-use crate::core::path::Candidate;
-use crate::core::policy::{ARCHIVE_PAX_GLOBAL_BYTES, ExcludePatterns, Limits};
+use crate::core::path::{Candidate, Subpath};
+use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::remote::archive::{
-    MeterState, Overrun, TarEntry, TarEntryKind, classify_tar_entry, parse_pax_comment,
+    ARCHIVE_PAX_GLOBAL_BYTES, MeterState, Overrun, ScopedEntryKind, TarEntry,
+    classify_regular_entry, classify_scoped_entry, parse_pax_comment,
 };
 use crate::core::selector::{Collection, Selector};
-use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
 
@@ -176,42 +176,63 @@ pub(super) fn collect<R: Read>(
             }
             entry_type => {
                 // Skip non-regular entries (and directories/symlinks without `--path`) before path decoding.
-                let kind = match (entry_type, subpath) {
-                    (EntryType::Regular | EntryType::Continuous, _) => {
-                        Some(TarEntryKind::Regular(subpath))
+                let outcome = match (entry_type, subpath) {
+                    (EntryType::Regular | EntryType::Continuous, None) => {
+                        match classify_regular_entry(
+                            &entry.path_bytes(),
+                            exclude,
+                            limits.max_path_depth,
+                        )? {
+                            Some(candidate) => TarEntry::Candidate(candidate),
+                            None => TarEntry::Outside,
+                        }
                     }
-                    (EntryType::Directory, Some(subpath)) => Some(TarEntryKind::Directory(subpath)),
-                    (EntryType::Symlink, Some(subpath)) => Some(TarEntryKind::Symlink(subpath)),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
-                    match classify_tar_entry(
+                    (EntryType::Regular | EntryType::Continuous, Some(subpath)) => {
+                        classify_scoped_entry(
+                            &entry.path_bytes(),
+                            ScopedEntryKind::Regular,
+                            subpath,
+                            exclude,
+                            limits.max_path_depth,
+                        )?
+                    }
+                    (EntryType::Directory, Some(subpath)) => classify_scoped_entry(
                         &entry.path_bytes(),
-                        kind,
+                        ScopedEntryKind::Directory,
+                        subpath,
                         exclude,
                         limits.max_path_depth,
-                    )? {
-                        TarEntry::Candidate(Candidate::Unstorable) => {
-                            saw_subpath = true;
-                            selector = selector.admit_unstorable();
-                        }
-                        TarEntry::Candidate(Candidate::Valid(path)) => {
-                            saw_subpath = true;
-                            let pending = selector.admit(path)?;
-                            let bytes = if entry.size() > limits.max_file_size {
-                                None
-                            } else {
-                                read_capped(&mut entry, limits.max_file_size, &mut content_scratch)
-                                    .map_err(|err| meter.stream_error(&err))?;
-                                Some(content_scratch.as_slice())
-                            };
-                            selector = pending.observe(bytes)?;
-                        }
-                        TarEntry::SubpathPresent => {
-                            saw_subpath = true;
-                        }
-                        TarEntry::Outside => {}
+                    )?,
+                    (EntryType::Symlink, Some(subpath)) => classify_scoped_entry(
+                        &entry.path_bytes(),
+                        ScopedEntryKind::Symlink,
+                        subpath,
+                        exclude,
+                        limits.max_path_depth,
+                    )?,
+                    _ => TarEntry::Outside,
+                };
+                match outcome {
+                    TarEntry::Candidate(Candidate::Unstorable) => {
+                        saw_subpath = true;
+                        selector = selector.admit_unstorable();
                     }
+                    TarEntry::Candidate(Candidate::Valid(path)) => {
+                        saw_subpath = true;
+                        let pending = selector.admit(path)?;
+                        let bytes = if entry.size() > limits.max_file_size {
+                            None
+                        } else {
+                            read_capped(&mut entry, limits.max_file_size, &mut content_scratch)
+                                .map_err(|err| meter.stream_error(&err))?;
+                            Some(content_scratch.as_slice())
+                        };
+                        selector = pending.observe(bytes)?;
+                    }
+                    TarEntry::SubpathPresent => {
+                        saw_subpath = true;
+                    }
+                    TarEntry::Outside => {}
                 }
             }
         }
@@ -296,10 +317,10 @@ mod tests {
         .expect("collection should succeed");
 
         assert_eq!(
-            result.revision.as_deref(),
+            result.revision(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
         );
-        assert_eq!(result.label, "https://github.com/but212/codefeed");
+        assert_eq!(result.label(), "https://github.com/but212/codefeed");
 
         let paths: Vec<&str> = result.iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["Cargo.toml", "src/main.rs"]);
@@ -320,7 +341,7 @@ mod tests {
         let first = named_result.iter().next().unwrap();
         assert_eq!(first.path, "pax_global_header");
         assert_eq!(first.content, "hello content");
-        assert_eq!(named_result.revision, None);
+        assert_eq!(named_result.revision(), None);
 
         let hidden_non_utf8 = gzip_archive(|tar| {
             let header = gnu_header(EntryType::Regular, b"repo-root/.git/\xff", 5, 0o644);
@@ -350,7 +371,7 @@ mod tests {
         )
         .expect("collection should succeed");
         assert_eq!(
-            trailing_result.revision.as_deref(),
+            trailing_result.revision(),
             Some("c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950")
         );
         assert_eq!(trailing_result.len(), 1);

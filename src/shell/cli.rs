@@ -6,8 +6,8 @@ use std::io::Write as _;
 
 use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
 use crate::core::config::OutputTarget;
+use crate::shell::ingest;
 use crate::shell::io::write_stderr_line;
-use crate::shell::pipeline::ingest;
 
 /// Executes the command-line interface entry point.
 ///

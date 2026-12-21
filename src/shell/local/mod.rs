@@ -20,9 +20,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::core::path::NormalizedPath;
+use crate::core::path::Subpath;
 use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::selector::{Collection, NulFreeBuf, Selector};
-use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
 
@@ -509,7 +509,8 @@ mod tests {
         let root_paths: Vec<&str> = root_res.iter().map(|f| f.path).collect();
         assert_eq!(root_paths, vec!["x.txt"]);
         assert_eq!(
-            root_res.label, "real_repo",
+            root_res.label(),
+            "real_repo",
             "label is the canonical target basename"
         );
         Ok(())
