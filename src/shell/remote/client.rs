@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use crate::core::policy::REMOTE_ERROR_BODY_BYTES;
 use crate::core::remote::{
-    RateLimitHeaders, RequestAuth, RequestOutcome, api_error, is_api_url, is_html_content_type,
-    next_retry_delay, resolve_token_with, retry_warning,
+    RateLimitHeaders, RequestAuth, RequestOutcome, api_error, is_html_content_type,
+    next_retry_delay, retry_warning,
 };
 use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
@@ -69,20 +69,11 @@ pub(super) fn stream_url(
 ) -> Result<impl Read + Send + use<>, IngestError> {
     let agent = build_agent();
     let mut attempt_count = 0_u32;
-    let api_origin = is_api_url(provider, url);
-    let token = if api_origin {
-        resolve_token_with(provider.token_env_vars(), |k| {
-            env::var(k).ok().map(Zeroizing::new)
-        })
-    } else {
-        None
-    };
-    let auth = RequestAuth::new(api_origin, token.as_deref().map(String::as_str));
-    let headers = auth.headers(provider);
+    let auth = RequestAuth::resolve(provider, url, |k| env::var(k).ok().map(Zeroizing::new));
     loop {
         let mut req = agent.get(url);
-        for (name, value) in &headers {
-            req = req.header(*name, *value);
+        for (name, value) in auth.headers() {
+            req = req.header(name, value);
         }
         let attempt = match req.call() {
             Ok(resp) if resp.status().is_success() => {

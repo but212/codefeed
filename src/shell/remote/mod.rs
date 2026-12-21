@@ -24,10 +24,7 @@ pub(super) fn collect(
     let (url, effective_ref): (String, Option<Cow<'_, str>>) =
         match FetchPlan::for_source(target, api_base, subpath) {
             FetchPlan::Archive(url) => (url, reference.map(Cow::Borrowed)),
-            FetchPlan::ResolveDefaultBranch {
-                metadata_url,
-                owner,
-            } => {
+            FetchPlan::ResolveDefaultBranch { metadata_url } => {
                 let bytes =
                     client::fetch_bytes(provider, &metadata_url, REMOTE_METADATA_BODY_BYTES)?
                         .ok_or_else(|| {
@@ -36,7 +33,7 @@ pub(super) fn collect(
                             )
                         })?;
                 let branch = (*parse_default_branch(&bytes)?).to_owned();
-                let url = codeberg_archive_url(api_base, owner, &target.repo, &branch);
+                let url = codeberg_archive_url(metadata_url, &branch);
                 (url, Some(Cow::Owned(branch)))
             }
         };

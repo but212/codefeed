@@ -156,7 +156,7 @@ fn skip_json_value(input: &str) -> Option<&str> {
                     .find([',', '}', ']', ' ', '\t', '\r', '\n'])
                     .unwrap_or(rest.len());
                 let token = &rest[..end];
-                if !(is_json_literal(token) || is_json_number(token)) {
+                if !(matches!(token, "true" | "false" | "null") || is_json_number(token)) {
                     return None;
                 }
                 rest = &rest[end..];
@@ -185,10 +185,6 @@ fn skip_json_value(input: &str) -> Option<&str> {
             }
         }
     }
-}
-
-fn is_json_literal(token: &str) -> bool {
-    matches!(token, "true" | "false" | "null")
 }
 
 fn is_json_number(token: &str) -> bool {

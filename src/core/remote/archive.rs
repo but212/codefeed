@@ -12,17 +12,36 @@ use crate::core::source::Subpath;
 /// Parses a 40- or 64-hex-character commit SHA from a `comment=<sha>` PAX record.
 #[must_use]
 pub(crate) fn parse_pax_comment(bytes: &[u8]) -> Option<String> {
-    str::from_utf8(bytes).ok()?.lines().find_map(|line| {
-        let trimmed = line.trim_ascii();
-        let payload = match trimmed.split_once(' ') {
-            Some((len, rest)) if len.bytes().all(|b| b.is_ascii_digit()) => rest,
-            _ => trimmed,
+    let text = str::from_utf8(bytes).ok()?;
+    let is_sha = |s: &str| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut rest = text.as_bytes();
+    let mut saw_framed = false;
+    while !rest.is_empty() {
+        let Some(sp) = memchr(b' ', rest) else {
+            break;
         };
-        let comment = payload.strip_prefix("comment=")?.trim_ascii();
-
-        (matches!(comment.len(), 40 | 64) && comment.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| comment.to_owned())
-    })
+        let len_bytes = &rest[..sp];
+        if len_bytes.is_empty() || !len_bytes.iter().all(u8::is_ascii_digit) {
+            break;
+        }
+        saw_framed = true;
+        let len: usize = str::from_utf8(len_bytes).ok()?.parse().ok()?;
+        if len <= sp + 1 || len > rest.len() || rest[len - 1] != b'\n' {
+            return None;
+        }
+        let payload = str::from_utf8(&rest[sp + 1..len - 1]).ok()?;
+        if let Some(comment) = payload.strip_prefix("comment=").map(str::trim_ascii)
+            && is_sha(comment)
+        {
+            return Some(comment.to_owned());
+        }
+        rest = &rest[len..];
+    }
+    if saw_framed {
+        return None;
+    }
+    let comment = text.trim_ascii().strip_prefix("comment=")?.trim_ascii();
+    is_sha(comment).then(|| comment.to_owned())
 }
 
 /// Archive entry kind and `--path` scope relevant to path classification and subpath probing.
@@ -54,42 +73,19 @@ fn reduce_segments(raw_bytes: &[u8]) -> Result<Option<Vec<&[u8]>>, DomainError> 
             "Tar entry path contains NUL byte",
         ));
     }
-    let start = raw_bytes
-        .iter()
-        .position(|&b| b != b'/')
-        .unwrap_or(raw_bytes.len());
-    let end = raw_bytes
-        .iter()
-        .rposition(|&b| b != b'/')
-        .map_or(start, |i| i + 1);
-    let mut trimmed = &raw_bytes[start..end];
-    while let Some(rest) = trimmed.strip_prefix(b"./") {
-        let next = rest.iter().position(|&b| b != b'/').unwrap_or(rest.len());
-        trimmed = &rest[next..];
-    }
-    if trimmed.is_empty() || trimmed == b"." {
-        return Ok(None);
-    }
-
-    let Some(slash_index) = memchr(b'/', trimmed) else {
-        if trimmed == b".." {
-            return Err(DomainError::invalid_metadata(
-                "Tar entry contains directory traversal (..)",
-            ));
-        }
+    let mut segments = raw_bytes
+        .split(|&b| b == b'/')
+        .filter(|seg| !seg.is_empty() && *seg != b".");
+    let Some(root) = segments.next() else {
         return Ok(None);
     };
-    if &trimmed[..slash_index] == b".." {
+    if root == b".." {
         return Err(DomainError::invalid_metadata(
             "Tar entry contains directory traversal (..)",
         ));
     }
-    let rel = &trimmed[slash_index + 1..];
-    let mut reduced: Vec<&[u8]> = Vec::new();
-    for seg in rel
-        .split(|&b| b == b'/')
-        .filter(|seg| !seg.is_empty() && *seg != b".")
-    {
+    let mut reduced = Vec::new();
+    for seg in segments {
         if seg == b".." {
             if reduced.pop().is_none() {
                 return Err(DomainError::invalid_metadata(
@@ -100,7 +96,7 @@ fn reduce_segments(raw_bytes: &[u8]) -> Result<Option<Vec<&[u8]>>, DomainError> 
             reduced.push(seg);
         }
     }
-    Ok(Some(reduced))
+    Ok((!reduced.is_empty()).then_some(reduced))
 }
 
 /// Strips `subpath` segments from `reduced`, returning the remaining relative segments.
@@ -198,22 +194,16 @@ impl Overrun {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "compile-time assertion verifies MAX_ARCHIVE_HEADER_BYTES fits in u32"
-)]
-const HEADER_BUDGET_U32: u32 = {
-    assert!(MAX_ARCHIVE_HEADER_BYTES <= u32::MAX as u64);
-    MAX_ARCHIVE_HEADER_BYTES as u32
-};
-
 /// Active metering state (`total <= MAX_ARCHIVE_BYTES`) or a latched overrun (I-05).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum MeterState {
+pub(crate) struct MeterState(MeterInner);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeterInner {
     /// Active stream metering within configured budgets.
     Active {
         /// Bytes left for the armed call, or `None` while disarmed (unmetered).
-        header_remaining: Option<u32>,
+        header_remaining: Option<u64>,
         /// Decompressed bytes and reconstructed sparse holes charged so far.
         total: u64,
     },
@@ -221,67 +211,65 @@ pub(crate) enum MeterState {
     Overrun(Overrun),
 }
 
-const _: () = assert!(size_of::<MeterState>() == 16);
-
 impl MeterState {
     /// Creates an initial disarmed metering state with zero charged bytes.
     #[must_use]
     pub(crate) const fn new() -> Self {
-        Self::Active {
+        Self(MeterInner::Active {
             header_remaining: None,
             total: 0,
-        }
+        })
     }
 
     /// Arms `MAX_ARCHIVE_HEADER_BYTES` while active; latched overruns remain unchanged.
     #[must_use]
     pub(crate) const fn arm_header(self) -> Self {
-        match self {
-            Self::Active { total, .. } => Self::Active {
-                header_remaining: Some(HEADER_BUDGET_U32),
+        match self.0 {
+            MeterInner::Active { total, .. } => Self(MeterInner::Active {
+                header_remaining: Some(MAX_ARCHIVE_HEADER_BYTES),
                 total,
-            },
-            Self::Overrun(_) => self,
+            }),
+            MeterInner::Overrun(_) => self,
         }
     }
 
     /// Disarms the header budget while active; latched overruns remain unchanged.
     #[must_use]
     pub(crate) const fn disarm_header(self) -> Self {
-        match self {
-            Self::Active { total, .. } => Self::Active {
+        match self.0 {
+            MeterInner::Active { total, .. } => Self(MeterInner::Active {
                 header_remaining: None,
                 total,
-            },
-            Self::Overrun(_) => self,
+            }),
+            MeterInner::Overrun(_) => self,
         }
     }
 
     /// Returns the latched [`Overrun`], if any.
     #[must_use]
     pub(crate) const fn overrun(self) -> Option<Overrun> {
-        match self {
-            Self::Overrun(overrun) => Some(overrun),
-            Self::Active { .. } => None,
+        match self.0 {
+            MeterInner::Overrun(overrun) => Some(overrun),
+            MeterInner::Active { .. } => None,
         }
     }
 
     /// Returns active `(header_remaining, total)` or the latched [`Overrun`].
-    const fn active(self) -> Result<(Option<u32>, u64), Overrun> {
-        match self {
-            Self::Active {
+    const fn active(self) -> Result<(Option<u64>, u64), Overrun> {
+        match self.0 {
+            MeterInner::Active {
                 header_remaining,
                 total,
             } => Ok((header_remaining, total)),
-            Self::Overrun(overrun) => Err(overrun),
+            MeterInner::Overrun(overrun) => Err(overrun),
         }
     }
 
     /// Decompressed bytes and reconstructed sparse holes charged so far.
     pub(crate) const fn total(self) -> Result<u64, Overrun> {
-        match self {
-            Self::Active { total, .. } => Ok(total),
-            Self::Overrun(overrun) => Err(overrun),
+        match self.0 {
+            MeterInner::Active { total, .. } => Ok(total),
+            MeterInner::Overrun(overrun) => Err(overrun),
         }
     }
 
@@ -295,9 +283,12 @@ impl MeterState {
         let total_cap = (MAX_ARCHIVE_BYTES - total) + 1;
         let cap = match header_remaining {
             Some(0) if requested > 0 => {
-                return (Self::Overrun(Overrun::Header), Err(Overrun::Header));
+                return (
+                    Self(MeterInner::Overrun(Overrun::Header)),
+                    Err(Overrun::Header),
+                );
             }
-            Some(remaining) => u64::from(remaining).min(total_cap),
+            Some(remaining) => remaining.min(total_cap),
             None => total_cap,
         };
         let allowed = cap.min(requested as u64);
@@ -316,30 +307,27 @@ impl MeterState {
         };
         if read > MAX_ARCHIVE_BYTES - total {
             return (
-                Self::Overrun(Overrun::Decompressed),
+                Self(MeterInner::Overrun(Overrun::Decompressed)),
                 Err(Overrun::Decompressed),
             );
         }
         let next_header = match header_remaining {
-            Some(remaining) => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "clamped to u32::MAX when read > u32::MAX"
-                )]
-                let used = if read > u32::MAX as u64 {
-                    u32::MAX
-                } else {
-                    read as u32
-                };
-                Some(remaining.saturating_sub(used))
-            }
+            Some(remaining) => match remaining.checked_sub(read) {
+                Some(left) => Some(left),
+                None => {
+                    return (
+                        Self(MeterInner::Overrun(Overrun::Header)),
+                        Err(Overrun::Header),
+                    );
+                }
+            },
             None => None,
         };
         (
-            Self::Active {
+            Self(MeterInner::Active {
                 header_remaining: next_header,
                 total: total + read,
-            },
+            }),
             Ok(()),
         )
     }
@@ -352,7 +340,7 @@ impl MeterState {
         };
         if size > MAX_ARCHIVE_BYTES - total {
             return (
-                Self::Overrun(Overrun::Decompressed),
+                Self(MeterInner::Overrun(Overrun::Decompressed)),
                 Err(Overrun::Decompressed),
             );
         }
@@ -409,6 +397,26 @@ mod tests {
         // Only a decimal length may precede the record; any other prefix word voids it.
         let prefixed = format!("ab comment={}\n", "a".repeat(40));
         assert_eq!(parse_pax_comment(prefixed.as_bytes()), None);
+
+        // A truncated length-prefixed record must not be accepted as a shorter SHA.
+        let truncated = b"76 comment=0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(parse_pax_comment(truncated), None);
+
+        // Embedded newlines inside another PAX keyword value must not spoof `comment=`.
+        let spoofed = b"68 path=docs/notes\ncomment=0123456789abcdef0123456789abcdef01234567\n52 comment=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+        assert_eq!(
+            parse_pax_comment(spoofed),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())
+        );
+
+        // A framed stream without a valid `comment=` record does not fall back to line splitting.
+        let framed_only_spoof =
+            b"68 path=docs/notes\ncomment=0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(parse_pax_comment(framed_only_spoof), None);
+
+        // Unframed input with extra lines must not spoof `comment=`.
+        let unframed_multiline = b"foo\ncomment=0123456789abcdef0123456789abcdef01234567\n";
+        assert_eq!(parse_pax_comment(unframed_multiline), None);
     }
 
     fn classify_regular(raw: &[u8], ex: &ExcludePatterns) -> Result<TarEntry, DomainError> {
@@ -609,6 +617,12 @@ mod tests {
         let (armed, res) = armed.record(MAX_ARCHIVE_HEADER_BYTES);
         assert_eq!(res, Ok(()));
         assert_eq!(armed.read_limit(1).1, Err(Overrun::Header));
+
+        let (over_header, res) = MeterState::new()
+            .arm_header()
+            .record(MAX_ARCHIVE_HEADER_BYTES + 1);
+        assert_eq!(res, Err(Overrun::Header));
+        assert_eq!(over_header.overrun(), Some(Overrun::Header));
 
         let budget = MeterState::new().arm_header().disarm_header();
         let (budget, res) = budget.record(MAX_ARCHIVE_BYTES - MAX_FILE_SIZE / 2);

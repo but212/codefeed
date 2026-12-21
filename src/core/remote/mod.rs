@@ -20,22 +20,19 @@ use crate::core::source::{
 
 /// Download plan for a remote source, encoding the Codeberg default-branch resolution step in the
 /// type system so archive URL construction never panics.
-pub(crate) enum FetchPlan<'a> {
+pub(crate) enum FetchPlan {
     /// Archive download URL is immediately known (GitHub, GitLab, or Codeberg with explicit ref).
     Archive(String),
     /// Codeberg without an explicit ref must fetch repository metadata first to resolve the
     /// default branch before constructing the archive URL.
-    ResolveDefaultBranch {
-        metadata_url: String,
-        owner: &'a UrlSegment,
-    },
+    ResolveDefaultBranch { metadata_url: String },
 }
 
-impl<'a> FetchPlan<'a> {
+impl FetchPlan {
     /// Builds the download plan for `source` against `api_base`.
     #[must_use]
     pub(crate) fn for_source(
-        source: &'a RemoteSource,
+        source: &RemoteSource,
         api_base: &str,
         subpath: Option<&Subpath>,
     ) -> Self {
@@ -53,69 +50,74 @@ impl<'a> FetchPlan<'a> {
                 source.reference.as_deref(),
                 subpath,
             )),
-            RemoteHost::Codeberg(owner) => match source.reference.as_deref() {
-                Some(reference) => Self::Archive(codeberg_archive_url(
-                    api_base,
-                    owner,
-                    &source.repo,
-                    reference,
-                )),
-                None => Self::ResolveDefaultBranch {
-                    metadata_url: repo_metadata_url(api_base, owner, &source.repo),
-                    owner,
-                },
-            },
+            RemoteHost::Codeberg(owner) => {
+                let metadata_url = repo_metadata_url(api_base, owner, &source.repo);
+                match source.reference.as_deref() {
+                    Some(reference) => Self::Archive(codeberg_archive_url(metadata_url, reference)),
+                    None => Self::ResolveDefaultBranch { metadata_url },
+                }
+            }
         }
     }
 }
 
 /// Origin-bound authentication state pairing permitted headers with whether a token was sent (I-06).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequestAuth<'a> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RequestAuth(RequestAuthInner);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestAuthInner {
     /// Request targets the provider's trusted API origin, optionally carrying a bearer token.
-    Api { token: Option<&'a str> },
+    Api {
+        provider: RemoteProvider,
+        token: Option<Zeroizing<String>>,
+    },
     /// Request targets an external/untrusted origin; no provider headers or tokens are sent.
     External,
 }
 
-impl<'a> RequestAuth<'a> {
-    /// Pairs `api_origin` with an optional token so external origins can never appear authenticated.
+impl RequestAuth {
+    /// Resolves origin-bound authentication for `url`, calling `lookup` only for trusted API
+    /// origins (I-06) so external origins never trigger token lookup or appear authenticated.
     #[must_use]
-    pub(crate) const fn new(api_origin: bool, token: Option<&'a str>) -> Self {
-        if api_origin {
-            Self::Api { token }
+    pub(crate) fn resolve<F, S>(provider: RemoteProvider, url: &str, lookup: F) -> Self
+    where
+        F: FnMut(&str) -> Option<S>,
+        S: AsRef<str>,
+    {
+        if is_api_url(provider, url) {
+            Self(RequestAuthInner::Api {
+                provider,
+                token: resolve_token_with(provider.token_env_vars(), lookup),
+            })
         } else {
-            Self::External
+            Self(RequestAuthInner::External)
         }
     }
 
     /// Returns `true` only when a bearer token is actually attached to a trusted API request.
     #[must_use]
     pub(crate) const fn is_authenticated(&self) -> bool {
-        matches!(self, Self::Api { token: Some(_) })
+        matches!(self.0, RequestAuthInner::Api { token: Some(_), .. })
     }
 
-    /// Headers permitted for this request origin (I-06). The shell resolves the token via
-    /// [`resolve_token_with`], never inside the core.
-    #[must_use]
-    pub(crate) fn headers(&self, provider: RemoteProvider) -> Vec<(&'static str, &'a str)> {
-        match *self {
-            Self::Api { token } => provider
-                .api_headers()
-                .iter()
-                .copied()
-                .chain(token.map(|value| ("Authorization", value)))
-                .collect(),
-            Self::External => Vec::new(),
-        }
+    /// Headers permitted for this request origin (I-06).
+    pub(crate) fn headers(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let (api_headers, token) = match &self.0 {
+            RequestAuthInner::Api { provider, token } => {
+                (provider.api_headers(), token.as_deref().map(String::as_str))
+            }
+            RequestAuthInner::External => (&[][..], None),
+        };
+        api_headers
+            .iter()
+            .copied()
+            .chain(token.map(|value| ("Authorization", value)))
     }
 }
 
 /// Resolves the first non-blank bearer token from `env_vars` using `lookup`.
-pub(crate) fn resolve_token_with<F, S>(
-    env_vars: &[&str],
-    mut lookup: F,
-) -> Option<Zeroizing<String>>
+fn resolve_token_with<F, S>(env_vars: &[&str], mut lookup: F) -> Option<Zeroizing<String>>
 where
     F: FnMut(&str) -> Option<S>,
     S: AsRef<str>,
@@ -182,34 +184,73 @@ fn gitlab_archive_url(
     url
 }
 
-/// Constructs the Codeberg archive download URL under `base` for a resolved `reference`.
+/// Constructs the Codeberg archive download URL from a resolved repository `metadata_url`.
 #[must_use]
-pub(crate) fn codeberg_archive_url(
-    base: &str,
-    owner: &UrlSegment,
-    repo: &UrlSegment,
-    reference: &str,
-) -> String {
-    let mut url = repo_metadata_url(base, owner, repo);
-    url.push_str("/archive/");
-    push_percent_encoded(&mut url, reference);
-    url.push_str(".tar.gz");
-    url
+pub(crate) fn codeberg_archive_url(mut metadata_url: String, reference: &str) -> String {
+    metadata_url.push_str("/archive/");
+    push_percent_encoded(&mut metadata_url, reference);
+    metadata_url.push_str(".tar.gz");
+    metadata_url
+}
+
+/// Returns `true` when `seg` is a literal or percent-encoded parent-directory segment (`..`).
+fn is_dot_dot_segment(seg: &str) -> bool {
+    seg == ".."
+        || seg.eq_ignore_ascii_case("%2e%2e")
+        || seg.eq_ignore_ascii_case(".%2e")
+        || seg.eq_ignore_ascii_case("%2e.")
+}
+
+/// Returns `true` when `path` contains a parent-directory segment split by `/`, `\`, `%2f`, or `%5c`.
+fn has_traversal_segment(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut seg_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let sep_len = match bytes[i] {
+            b'/' | b'\\' => 1,
+            b'%' if i + 2 < bytes.len()
+                && (bytes[i + 1..i + 3].eq_ignore_ascii_case(b"2f")
+                    || bytes[i + 1..i + 3].eq_ignore_ascii_case(b"5c")) =>
+            {
+                3
+            }
+            _ => 0,
+        };
+        if sep_len > 0 {
+            if is_dot_dot_segment(&path[seg_start..i]) {
+                return true;
+            }
+            i += sep_len;
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    is_dot_dot_segment(&path[seg_start..])
 }
 
 /// Returns `true` when `url` targets the trusted API origin for `provider`.
 #[must_use]
-pub(crate) fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
+fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
     let base = provider.api_base_url();
-    url.strip_prefix(base)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    url.strip_prefix(base).is_some_and(|rest| {
+        if rest.is_empty() {
+            return true;
+        }
+        if !rest.starts_with('/') {
+            return false;
+        }
+        let path = rest.split(['?', '#']).next().unwrap_or(rest);
+        !has_traversal_segment(path)
+    })
 }
 
 /// Returns `true` when a `Content-Type` header value has media type `text/html`.
 #[must_use]
 pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|ct| {
-        let media_type = ct.split(';').next().unwrap_or(ct).trim();
+        let media_type = ct.split_once(';').map_or(ct, |(media, _)| media).trim();
         media_type.eq_ignore_ascii_case("text/html")
     })
 }
@@ -249,6 +290,8 @@ mod tests {
             ("https://api.github.com@evil.example/x", false),
             ("http://127.0.0.1:8080/repos/owner/repo", false),
             ("https://codeload.github.com/foo/bar", false),
+            ("https://api.github.com/repos/owner/repo/..%5Cother", false),
+            ("https://api.github.com/repos/owner/repo/..\\other", false),
             (
                 "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz",
                 false,
@@ -270,6 +313,19 @@ mod tests {
             ("https://gitlab.com/api/v4", true),
             ("https://gitlab.com/api/v4.evil.example/x", false),
             ("https://gitlab.com/users/sign_in", false),
+            (
+                "https://gitlab.com/api/v4/../../group/repo/-/raw/main/file",
+                false,
+            ),
+            ("https://gitlab.com/api/v4/%2e%2e/%2E%2E/group/repo", false),
+            ("https://gitlab.com/api/v4/.%2e/group/repo", false),
+            ("https://gitlab.com/api/v4/%2e./group/repo", false),
+            ("https://gitlab.com/api/v4/..%2Fgroup%2Frepo", false),
+            ("https://gitlab.com/api/v4/%2e%2e%2fgroup%2Frepo", false),
+            (
+                "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz?path=..%2Fx",
+                true,
+            ),
             ("https://api.github.com/repos/owner/repo", false),
         ];
         for (url, expected) in gitlab_cases {
@@ -288,6 +344,8 @@ mod tests {
             ("https://codeberg.org/api/v1", true),
             ("https://codeberg.org/api/v1.evil.example/x", false),
             ("https://codeberg.org/owner/repo", false),
+            ("https://codeberg.org/api/v1/../owner/repo", false),
+            ("https://codeberg.org/api/v1/%2e%2e/owner/repo", false),
             ("https://api.github.com/repos/owner/repo", false),
         ];
         for (url, expected) in codeberg_cases {
@@ -300,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn builds_repository_and_tarball_urls() {
         let name = |s: &str| UrlSegment::repo_name(s).unwrap();
         let owner = |s: &str| UrlSegment::repo_owner(s).unwrap();
@@ -342,9 +401,11 @@ mod tests {
         );
         assert_eq!(
             codeberg_archive_url(
-                RemoteProvider::Codeberg.api_base_url(),
-                &owner("forge"),
-                &name("repo"),
+                repo_metadata_url(
+                    RemoteProvider::Codeberg.api_base_url(),
+                    &owner("forge"),
+                    &name("repo"),
+                ),
                 "feature/1",
             ),
             "https://codeberg.org/api/v1/repos/forge/repo/archive/feature%2F1.tar.gz"
@@ -539,39 +600,77 @@ mod tests {
 
     #[test]
     fn request_auth_attaches_headers_and_auth_flag_only_for_api_origins() {
-        let token = Some("Bearer test_token");
-
-        let external = RequestAuth::new(false, token);
-        assert!(!external.is_authenticated());
-        assert_eq!(external.headers(RemoteProvider::Github), vec![]);
-
-        let github_anon = RequestAuth::new(true, None);
-        assert!(!github_anon.is_authenticated());
-        assert_eq!(
-            github_anon.headers(RemoteProvider::Github),
-            vec![("X-Github-Api-Version", "2022-11-28")]
+        type Case<'a> = (
+            RemoteProvider,
+            &'a str,
+            Option<&'a str>,
+            bool,
+            &'a [(&'a str, &'a str)],
         );
+        let token = Some("test_token");
+        let cases: [Case<'_>; 6] = [
+            (
+                RemoteProvider::Github,
+                "https://example.com/archive",
+                token,
+                false,
+                &[],
+            ),
+            (
+                RemoteProvider::Gitlab,
+                "https://gitlab.com/api/v4/../../group/repo",
+                token,
+                false,
+                &[],
+            ),
+            (
+                RemoteProvider::Github,
+                "https://api.github.com/repos/o/r",
+                None,
+                false,
+                &[("X-Github-Api-Version", "2022-11-28")],
+            ),
+            (
+                RemoteProvider::Github,
+                "https://api.github.com/repos/o/r",
+                token,
+                true,
+                &[
+                    ("X-Github-Api-Version", "2022-11-28"),
+                    ("Authorization", "Bearer test_token"),
+                ],
+            ),
+            (
+                RemoteProvider::Gitlab,
+                "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz",
+                token,
+                true,
+                &[("Authorization", "Bearer test_token")],
+            ),
+            (
+                RemoteProvider::Gitlab,
+                "https://gitlab.com/api/v4/projects/a%2Fb/repository/archive.tar.gz",
+                None,
+                false,
+                &[],
+            ),
+        ];
 
-        let github_authed = RequestAuth::new(true, token);
-        assert!(github_authed.is_authenticated());
-        assert_eq!(
-            github_authed.headers(RemoteProvider::Github),
-            vec![
-                ("X-Github-Api-Version", "2022-11-28"),
-                ("Authorization", "Bearer test_token"),
-            ]
-        );
-
-        let gitlab_authed = RequestAuth::new(true, token);
-        assert!(gitlab_authed.is_authenticated());
-        assert_eq!(
-            gitlab_authed.headers(RemoteProvider::Gitlab),
-            vec![("Authorization", "Bearer test_token")]
-        );
-
-        let gitlab_anon = RequestAuth::new(true, None);
-        assert!(!gitlab_anon.is_authenticated());
-        assert_eq!(gitlab_anon.headers(RemoteProvider::Gitlab), vec![]);
+        for (provider, url, tok, expected_authed, expected_headers) in cases {
+            let auth = RequestAuth::resolve(provider, url, |_| {
+                assert!(
+                    expected_authed || tok.is_none(),
+                    "lookup must not be called for external origin: {url}"
+                );
+                tok
+            });
+            assert_eq!(auth.is_authenticated(), expected_authed, "{url}");
+            assert_eq!(
+                auth.headers().collect::<Vec<_>>(),
+                expected_headers,
+                "{url}"
+            );
+        }
     }
 
     #[test]

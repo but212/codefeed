@@ -289,6 +289,7 @@ mod tests {
     /// Nested rules, negation, anchoring, directory-only patterns, pruning, BOM, and an invalid glob.
     /// `build/` and `sub/cache/` hold non-UTF-8 `.gitignore` files that must never be read.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn walk_matches_ignore_crate_reference() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempDirGuard::new("walk_reference")?;
         fs::write(

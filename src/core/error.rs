@@ -157,13 +157,12 @@ impl Display for DomainError {
         match self {
             Self::Usage(message) => write!(f, "{message}"),
             Self::CandidateLimitExceeded(err) => {
-                write!(
-                    f,
-                    "repository contains more than {} files\nlargest directories:",
-                    err.limit
-                )?;
-                for (dir, count) in &err.largest {
-                    write!(f, "\n  - {dir} ({count} files)")?;
+                write!(f, "repository contains more than {} files", err.limit)?;
+                if !err.largest.is_empty() {
+                    f.write_str("\nlargest directories:")?;
+                    for (dir, count) in &err.largest {
+                        write!(f, "\n  - {dir} ({count} files)")?;
+                    }
                 }
                 Ok(())
             }
@@ -294,6 +293,10 @@ mod tests {
             "digest exceeds the 1.5 KiB output limit"
         );
 
+        assert_eq!(
+            DomainError::candidate_limit_exceeded(0, &[]).to_string(),
+            "repository contains more than 0 files"
+        );
         let candidates =
             DomainError::candidate_limit_exceeded(MAX_FILE_COUNT, &[("d\x1b]0;t\x07/", 3)])
                 .to_string();

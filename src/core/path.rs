@@ -50,7 +50,7 @@ pub(crate) struct AdmittedDir {
 fn advance_output_prefix(prefix: Option<String>, name: &[u8]) -> Option<String> {
     let mut prefix = prefix?;
     let segment = str::from_utf8(name).ok()?;
-    if prefix.len() + segment.len() >= MAX_PATH_BYTES {
+    if prefix.len().saturating_add(segment.len()).saturating_add(2) > MAX_PATH_BYTES {
         return None;
     }
     prefix.push_str(segment);
@@ -167,7 +167,6 @@ pub(crate) fn classify_segments<'a>(
 mod tests {
     use super::*;
     use crate::core::policy::MAX_PATH_DEPTH;
-    use crate::core::source::Subpath;
 
     /// Classifies raw relative path bytes into [`Option<Candidate>`] after dropping empty and `.` segments.
     fn classify_path_segments(
@@ -226,8 +225,8 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn classification_corpus_is_stable() {
-        // Pins the observable outcome of every check, including check order, the depth window, and the
-        // trailing separator of non-UTF-8 prefixes. Both the archive and the local walk rely on it.
+        // Pins the observable outcome of every check, including check order and the depth window.
+        // Both the archive and the local walk rely on it.
         fn deep(n: usize, tail: &[u8]) -> Vec<&[u8]> {
             std::iter::repeat_n(b"d".as_slice(), n)
                 .chain(std::iter::once(tail))
@@ -256,6 +255,7 @@ mod tests {
         let mut excluded_past_depth = vec![b"build".as_slice()];
         excluded_past_depth.extend(deep(max + 1, b"file.txt"));
         let max_dir = "d".repeat(MAX_PATH_BYTES);
+        let max_dir_minus_one = "d".repeat(MAX_PATH_BYTES - 1);
 
         let cases = vec![
             (
@@ -345,51 +345,19 @@ mod tests {
             (vec![b"notes\xff.txt".as_slice()], &none, unstorable()),
             // Noise names match exactly: an invalid byte makes `Cargo.lock` a different name.
             (vec![b"Cargo.lock\xff".as_slice()], &none, unstorable()),
-            // A directory segment at `MAX_PATH_BYTES` makes `DirPrefix` unstorable.
+            // A directory segment leaving no room for `/` plus a 1-byte leaf is unstorable.
             (vec![max_dir.as_bytes(), b"f"], &none, unstorable()),
+            (
+                vec![max_dir_minus_one.as_bytes(), b"f"],
+                &none,
+                unstorable(),
+            ),
         ];
         for (segments, exclude, expected) in cases {
             let joined = segments.join(&b'/');
             let actual = classify_path_segments(&joined, exclude)
                 .map_err(|err| assert!(matches!(err, DomainError::InvalidMetadata(_))));
             assert_eq!(actual, expected, "segments: {segments:?}");
-        }
-    }
-
-    #[test]
-    fn subpath_validates_and_normalizes_segments() {
-        assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
-        assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
-        assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
-        assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
-        assert_eq!(
-            Subpath::new("a/b/c")
-                .unwrap()
-                .split('/')
-                .collect::<Vec<_>>(),
-            ["a", "b", "c"]
-        );
-
-        let long = "a".repeat(5000);
-        assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
-
-        for rejected in [
-            "",
-            "   ",
-            "/",
-            ".",
-            "./.",
-            "..",
-            "crates/../core",
-            "crates/..",
-            "a/../../b",
-            "/crates/core",
-            "crates\\core",
-            "crates\0core",
-            "crates\ncore",
-            "crates\x7fcore",
-        ] {
-            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
         }
     }
 
@@ -414,8 +382,7 @@ mod tests {
             #![proptest_config(crate::core::proptest_config())]
 
             /// A valid candidate is the `/`-join of the input segments once empty and `.` segments are
-            /// dropped, so it never has an empty segment, a leading slash, or a trailing slash. A
-            /// non-UTF-8 candidate carries a prefix that is empty or ends in a single `/`.
+            /// dropped, so it never has an empty segment, a leading slash, or a trailing slash.
             #[test]
             fn classified_paths_are_normalized(
                 segments in prop::collection::vec(prop::sample::select(POOL), 0..8)

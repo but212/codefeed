@@ -149,9 +149,52 @@ fn top_largest<'a>(
     top
 }
 
-/// UTF-8 text predicate: NUL-free bytes within size limit, returning string slice.
-fn classify_content(bytes: &[u8], max_file_size: u64) -> Option<&str> {
-    if (bytes.len() as u64) > max_file_size || memchr(0, bytes).is_some() {
+/// Byte slice verified to contain no NUL (`0x00`) bytes, avoiding a redundant scan in `Selector`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NulFreeBytes<'a>(&'a [u8]);
+
+impl<'a> NulFreeBytes<'a> {
+    /// Returns `Some(self)` when `bytes` contains no NUL byte.
+    #[must_use]
+    fn check(bytes: &'a [u8]) -> Option<Self> {
+        memchr(0, bytes).is_none().then_some(Self(bytes))
+    }
+}
+
+/// Owned buffer guaranteed NUL-free by construction; every appended chunk is scanned once.
+#[derive(Debug)]
+pub(crate) struct NulFreeBuf(Vec<u8>);
+
+impl NulFreeBuf {
+    #[must_use]
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Vec::with_capacity(capacity))
+    }
+
+    /// Appends `chunk` if it contains no NUL byte; returns `false` without appending otherwise.
+    pub(crate) fn push_checked(&mut self, chunk: &[u8]) -> bool {
+        if memchr(0, chunk).is_some() {
+            return false;
+        }
+        self.0.extend_from_slice(chunk);
+        true
+    }
+
+    #[must_use]
+    pub(crate) fn as_nul_free(&self) -> NulFreeBytes<'_> {
+        NulFreeBytes(&self.0)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// UTF-8 text predicate for NUL-free bytes within size limit, returning a string slice.
+fn classify_nul_free(bytes: &[u8], max_file_size: u64) -> Option<&str> {
+    if (bytes.len() as u64) > max_file_size {
         return None;
     }
     str::from_utf8(bytes).ok()
@@ -288,11 +331,19 @@ pub(crate) struct PendingFile {
 }
 
 impl PendingFile {
-    /// Stores bounded UTF-8 text, or records the path alone if its body was skipped.
+    /// Stores bounded UTF-8 text, or records the path alone if its body was skipped or binary.
     pub(crate) fn observe(self, bytes: Option<&[u8]>) -> Result<Selector, DomainError> {
+        self.observe_nul_free(bytes.and_then(NulFreeBytes::check))
+    }
+
+    /// Like [`Self::observe`], skipping the NUL scan for bytes already verified by the caller.
+    pub(crate) fn observe_nul_free(
+        self,
+        bytes: Option<NulFreeBytes<'_>>,
+    ) -> Result<Selector, DomainError> {
         let Self { mut selector, path } = self;
         if let Some(bytes) = bytes
-            && let Some(content) = classify_content(bytes, selector.limits.max_file_size)
+            && let Some(content) = classify_nul_free(bytes.0, selector.limits.max_file_size)
         {
             selector = selector.push_file(&path, content)?;
         }

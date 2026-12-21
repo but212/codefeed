@@ -5,7 +5,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use httpdate::parse_http_date;
 
-use crate::core::error::sanitize_single_line;
+use crate::core::error::{ErrorDetail, sanitize_single_line};
 use crate::core::policy::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RETRY_INITIAL_DELAY_MS};
 use crate::core::source::RemoteProvider;
 
@@ -17,7 +17,7 @@ use crate::core::source::RemoteProvider;
 pub struct RemoteApiError {
     status: u16,
     retry_after: Option<Duration>,
-    message: String,
+    message: ErrorDetail,
 }
 
 impl RemoteApiError {
@@ -52,7 +52,7 @@ pub(crate) fn api_error(
     retry_after: Option<Duration>,
     authenticated: bool,
 ) -> RemoteApiError {
-    let detail = sanitize_single_line(String::from_utf8_lossy(body));
+    let detail = String::from_utf8_lossy(body);
     let mut message = format!("HTTP {status}: {detail}");
     if let Some(d) = retry_after {
         let _ = write!(message, " (retry available in {}s)", d.as_secs());
@@ -68,7 +68,7 @@ pub(crate) fn api_error(
     RemoteApiError {
         status,
         retry_after,
-        message,
+        message: ErrorDetail::new(message),
     }
 }
 
@@ -82,6 +82,7 @@ pub(crate) fn retry_warning(
     delay: Duration,
 ) -> String {
     let reason = sanitize_single_line(reason.to_string());
+    let url = sanitize_single_line(url);
     let label = provider.label();
     format!(
         "warning: {label} {reason} on attempt {attempt}/{MAX_ATTEMPTS} for {url}; retrying in {delay:?}"
@@ -194,12 +195,11 @@ impl RateLimitHeaders {
         lookup: impl Fn(&str) -> Option<&'a [u8]>,
         now_secs: u64,
     ) -> Self {
-        Self::parse(
-            lookup("retry-after"),
-            lookup("x-ratelimit-remaining").or_else(|| lookup("ratelimit-remaining")),
-            lookup("x-ratelimit-reset").or_else(|| lookup("ratelimit-reset")),
-            now_secs,
-        )
+        let (remaining, reset) = match lookup("x-ratelimit-remaining") {
+            Some(rem) => (Some(rem), lookup("x-ratelimit-reset")),
+            None => (lookup("ratelimit-remaining"), lookup("ratelimit-reset")),
+        };
+        Self::parse(lookup("retry-after"), remaining, reset, now_secs)
     }
 }
 
@@ -359,6 +359,18 @@ mod tests {
             ),
             format!(
                 "warning: GitHub transport error: connection reset by peer on attempt 2/{MAX_ATTEMPTS} for {url}; retrying in 1s"
+            )
+        );
+        assert_eq!(
+            retry_warning(
+                RemoteProvider::Github,
+                "HTTP status 503",
+                1,
+                "https://api.github.com/\x1b[31m\nspoof",
+                Duration::from_millis(250)
+            ),
+            format!(
+                "warning: GitHub HTTP status 503 on attempt 1/{MAX_ATTEMPTS} for https://api.github.com/\u{FFFD}[31m spoof; retrying in 250ms"
             )
         );
     }
@@ -535,6 +547,25 @@ mod tests {
             parse(Some(b"0"), None, None, 100),
             parse(None, Some(b"0"), Some(b"100"), 100)
         );
+        // `from_response` pairs `remaining` and `reset` from the same header prefix.
+        let mixed = RateLimitHeaders::from_response(
+            |name| match name {
+                "x-ratelimit-remaining" => Some(b"0"),
+                "ratelimit-reset" => Some(b"1002400"),
+                _ => None,
+            },
+            NOW,
+        );
+        assert_eq!(mixed, limited_unknown);
+        let unprefixed = RateLimitHeaders::from_response(
+            |name| match name {
+                "ratelimit-remaining" => Some(b"0"),
+                "ratelimit-reset" => Some(b"1002400"),
+                _ => None,
+            },
+            NOW,
+        );
+        assert_eq!(unprefixed, limited(2400));
     }
 
     #[test]

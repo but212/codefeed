@@ -20,13 +20,11 @@ pub struct ExcludePatterns {
 
 impl Default for ExcludePatterns {
     fn default() -> Self {
-        compile_patterns(Vec::new()).unwrap_or_else(|_| Self {
-            patterns: Vec::new(),
-            rules: Gitignore::empty(),
-        })
+        compile_patterns(Vec::new()).expect("default exclusion literals compile")
     }
 }
 
+/// Compares normalized user pattern lists in order (syntactic, not semantic equivalence).
 impl PartialEq for ExcludePatterns {
     fn eq(&self, other: &Self) -> bool {
         self.patterns == other.patterns
@@ -36,7 +34,9 @@ impl PartialEq for ExcludePatterns {
 impl Eq for ExcludePatterns {}
 
 impl ExcludePatterns {
-    /// Returns `true` when no exclusion patterns are configured.
+    /// Returns `true` when no user exclusion patterns are configured.
+    ///
+    /// Default exclusions (`.*` and `NOISE` lockfiles) still apply.
     ///
     /// # Examples
     ///
@@ -66,10 +66,8 @@ impl ExcludePatterns {
         let mut validated = Vec::new();
         for s in patterns {
             let pattern = s.into();
-            if has_posix_class(&pattern) {
-                return Err(invalid_pattern(&pattern, UNSUPPORTED_POSIX_CLASS));
-            }
-            let trimmed = trim_rule_end(&pattern);
+            let trimmed =
+                normalize_rule(&pattern).map_err(|reason| invalid_pattern(&pattern, reason))?;
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
@@ -120,8 +118,7 @@ impl ExcludePatterns {
     /// Excluded directories prune all descendants (`!` cannot re-include them).
     #[must_use]
     pub(crate) fn advance(&self, mut prefix: String, segment: &[u8]) -> Option<String> {
-        push_match_segment(&mut prefix, segment);
-        (!self.rules.matched(&prefix, true).is_ignore()).then_some(prefix)
+        (!self.matches_segment(&mut prefix, segment, true)).then_some(prefix)
     }
 
     /// Returns `true` if leaf file `segment` directly under `parent_prefix` is excluded by
@@ -131,8 +128,12 @@ impl ExcludePatterns {
         let sep = usize::from(!parent_prefix.is_empty());
         let mut path = String::with_capacity(parent_prefix.len() + sep + segment.len());
         path.push_str(parent_prefix);
-        push_match_segment(&mut path, segment);
-        self.rules.matched(&path, false).is_ignore()
+        self.matches_segment(&mut path, segment, false)
+    }
+
+    fn matches_segment(&self, path: &mut String, segment: &[u8], is_dir: bool) -> bool {
+        push_match_segment(path, segment);
+        self.rules.matched(path, is_dir).is_ignore()
     }
 }
 
@@ -146,14 +147,21 @@ pub(crate) fn compile_gitignore(dir: &Path, bytes: &[u8]) -> Result<Gitignore, S
     let text = text.trim_start_matches('\u{feff}');
     let mut builder = GitignoreBuilder::new(dir);
     for (index, line) in text.lines().enumerate() {
-        if has_posix_class(line) {
-            return Err(format!("line {}: {UNSUPPORTED_POSIX_CLASS}", index + 1));
-        }
+        let trimmed =
+            normalize_rule(line).map_err(|reason| format!("line {}: {reason}", index + 1))?;
         builder
-            .add_line(None, trim_rule_end(line))
+            .add_line(None, trimmed)
             .map_err(|err| format!("line {}: {err}", index + 1))?;
     }
     builder.build().map_err(|err| err.to_string())
+}
+
+/// Rejects POSIX character classes and trims unescaped trailing whitespace.
+fn normalize_rule(line: &str) -> Result<&str, &'static str> {
+    if has_posix_class(line) {
+        return Err(UNSUPPORTED_POSIX_CLASS);
+    }
+    Ok(trim_rule_end(line))
 }
 
 /// Returns `true` when the closest `.gitignore` layer in `innermost_first` matching `path`
@@ -275,7 +283,7 @@ fn compile_patterns(patterns: Vec<String>) -> Result<ExcludePatterns, DomainErro
     for default_rule in std::iter::once(".*").chain(NOISE.iter().copied()) {
         builder
             .add_line(None, default_rule)
-            .map_err(|err| invalid_pattern(default_rule, err))?;
+            .expect("default exclusion literals compile");
     }
     for pattern in &patterns {
         builder
@@ -394,6 +402,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn matching_rules_match_gitignore_semantics() {
         type MatchingCase<'a> = (&'a [&'a str], &'a [&'a [u8]], bool, bool);
         let cases: &[MatchingCase<'_>] = &[
@@ -583,7 +592,7 @@ mod tests {
 
         let err = compile_gitignore(dir, b"ok\n\xff\n").expect_err("non-UTF-8 line is rejected");
         assert_eq!(
-            err.to_string(),
+            err.clone(),
             "invalid utf-8 sequence of 1 bytes from index 3"
         );
 
@@ -596,7 +605,7 @@ mod tests {
             let posix_err =
                 compile_gitignore(dir, rules).expect_err("POSIX character class is rejected");
             assert!(
-                posix_err.to_string().contains("POSIX character classes"),
+                posix_err.clone().contains("POSIX character classes"),
                 "{posix_err}"
             );
         }

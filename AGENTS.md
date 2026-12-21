@@ -6,7 +6,7 @@
 2. **Core / Shell & Type Safety:** Keep `src/core/` pure and total (`self -> Self`, no I/O or `&mut self`, no single-impl/pass-through indirection) and isolate I/O in `src/shell/` per [`docs/coding_convention.md`](docs/coding_convention.md#3-architecture-functional-core-imperative-shell). Validate untrusted inputs at boundaries so invalid states are unrepresentable.
 3. **Single Source of Truth:** Every rule, invariant, and limit has one canonical owner; other documents link to it and never restate rules or copy limit values. Code reads constants directly from `src/core/policy/`.
 4. **Translation Parity:** Changes to `README.md`, `CONTRIBUTING.md`, or `CODE_OF_CONDUCT.md` must be mirrored in `docs/<NAME>.ko.md` (English source wins on conflict).
-5. **Verification & Changelog:** Follow TDD for logic changes, log observable behavior changes under `## [Unreleased]` in `CHANGELOG.md`, and pass all four checks of [`CONTRIBUTING.md`](CONTRIBUTING.md#verification-checklist) in exact order before reporting completion.
+5. **Verification & Changelog:** Follow TDD for logic changes, log observable behavior changes under `## [Unreleased]` in `CHANGELOG.md`, and pass all checks of [`CONTRIBUTING.md`](CONTRIBUTING.md#verification-checklist) in exact order (including `cargo kani` when touching `src/core/`) before reporting completion.
 
 ## 2. Canonical Document & Change Map
 

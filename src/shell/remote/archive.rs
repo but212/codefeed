@@ -131,8 +131,8 @@ fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(),
         // Physical data was already charged by Metered; charge only the synthesized holes.
         let physical = meter.total()? - before;
         meter
-            .record(drained - physical)
-            .map_err(|overrun| overrun.into_domain_error())?;
+            .record(drained.saturating_sub(physical))
+            .map_err(Overrun::into_domain_error)?;
     }
     Ok(())
 }

@@ -168,6 +168,9 @@ macro_rules! impl_str_newtype {
 }
 
 const GIT_URL_SUFFIX: &str = ".git";
+const UNSUPPORTED_SCHEME_MESSAGE: &str =
+    "only local paths and public HTTPS GitHub/GitLab/Codeberg URLs are supported";
+const UNSUPPORTED_REMOTE_URL_MESSAGE: &str = "only https://github.com/<owner>/<repo>, https://gitlab.com/<namespace>/<repo>, and https://codeberg.org/<owner>/<repo> are supported";
 
 /// Returns `true` when `value` is a non-empty URL path segment without `.`/`..`,
 /// delimiters (`/`, `\`, `?`, `#`, `%`), whitespace, or ASCII control characters.
@@ -290,9 +293,7 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
         .get(..4)
         .is_some_and(|h| h.eq_ignore_ascii_case(b"git@"))
     {
-        return Err(DomainError::unsupported_source(
-            "only local paths and public HTTPS GitHub/GitLab/Codeberg URLs are supported",
-        ));
+        return Err(DomainError::unsupported_source(UNSUPPORTED_SCHEME_MESSAGE));
     }
     // A drive-absolute Windows path can begin with a letter followed by `://`.
     if cfg!(windows) && Path::new(value).is_absolute() {
@@ -315,9 +316,9 @@ fn parse_remote_url(value: &str) -> Result<Option<Source>, DomainError> {
             return Ok(None);
         }
         let message = if scheme.eq_ignore_ascii_case("ssh") {
-            "only local paths and public HTTPS GitHub/GitLab/Codeberg URLs are supported"
+            UNSUPPORTED_SCHEME_MESSAGE
         } else {
-            "only https://github.com/<owner>/<repo>, https://gitlab.com/<namespace>/<repo>, and https://codeberg.org/<owner>/<repo> are supported"
+            UNSUPPORTED_REMOTE_URL_MESSAGE
         };
         return Err(DomainError::unsupported_source(message));
     }
@@ -355,7 +356,7 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
     };
     let Some(provider) = RemoteProvider::from_web_host(host) else {
         return Err(DomainError::unsupported_source(
-            "only https://github.com/<owner>/<repo>, https://gitlab.com/<namespace>/<repo>, and https://codeberg.org/<owner>/<repo> are supported",
+            UNSUPPORTED_REMOTE_URL_MESSAGE,
         ));
     };
     if rest.contains(['?', '#']) {
@@ -364,45 +365,45 @@ fn parse_https_remote_url(remainder: &str) -> Result<Source, DomainError> {
         ));
     }
 
-    match provider {
-        RemoteProvider::Github | RemoteProvider::Codeberg => {
-            let mut parts = rest.split('/').filter(|part| !part.is_empty());
-            let (Some(owner), Some(repo_segment), None) =
-                (parts.next(), parts.next(), parts.next())
+    let host_ctor = match provider {
+        RemoteProvider::Github => RemoteHost::Github,
+        RemoteProvider::Codeberg => RemoteHost::Codeberg,
+        RemoteProvider::Gitlab => {
+            let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
+            let Some((repo_segment, ns_parts)) =
+                parts.split_last().filter(|(_, ns)| !ns.is_empty())
             else {
-                return Err(DomainError::invalid_source(format!(
-                    "expected https://{}/<owner>/<repo>",
-                    provider.web_host()
-                )));
+                return Err(DomainError::invalid_source(
+                    "expected https://gitlab.com/<namespace>/<repo>",
+                ));
             };
+            if ns_parts.contains(&"-") {
+                return Err(DomainError::invalid_source(
+                    "GitLab web paths containing '/-/' are not supported",
+                ));
+            }
+            let namespace = ns_parts.join("/");
             let repo = repo_segment
                 .strip_suffix(GIT_URL_SUFFIX)
                 .unwrap_or(repo_segment);
-            return if provider == RemoteProvider::Github {
-                Source::github(owner, repo, None)
-            } else {
-                Source::codeberg(owner, repo, None)
-            };
+            return Source::gitlab(namespace, repo, None);
         }
-        RemoteProvider::Gitlab => {}
-    }
-
-    let parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
-    let Some((repo_segment, ns_parts)) = parts.split_last().filter(|(_, ns)| !ns.is_empty()) else {
-        return Err(DomainError::invalid_source(
-            "expected https://gitlab.com/<namespace>/<repo>",
-        ));
     };
-    if ns_parts.contains(&"-") {
-        return Err(DomainError::invalid_source(
-            "GitLab web paths containing '/-/' are not supported",
-        ));
-    }
-    let namespace = ns_parts.join("/");
+    let mut parts = rest.split('/').filter(|part| !part.is_empty());
+    let (Some(owner), Some(repo_segment), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(DomainError::invalid_source(format!(
+            "expected https://{}/<owner>/<repo>",
+            provider.web_host()
+        )));
+    };
     let repo = repo_segment
         .strip_suffix(GIT_URL_SUFFIX)
         .unwrap_or(repo_segment);
-    Source::gitlab(namespace, repo, None)
+    Ok(Source::Remote(RemoteSource {
+        host: host_ctor(UrlSegment::repo_owner(owner)?),
+        repo: UrlSegment::repo_name(repo)?,
+        reference: None,
+    }))
 }
 
 /// Remote Git repository coordinates: hosting provider, repository name, and optional revision.
@@ -935,6 +936,43 @@ mod tests {
         }
         for rejected in ["", ".."] {
             assert!(UrlSegment::repo_name(rejected).is_err(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn subpath_validates_and_normalizes_segments() {
+        assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
+        assert_eq!(
+            Subpath::new("a/b/c")
+                .unwrap()
+                .split('/')
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+
+        let long = "a".repeat(5000);
+        assert_eq!(&*Subpath::new(long.clone()).unwrap(), long);
+
+        for rejected in [
+            "",
+            "   ",
+            "/",
+            ".",
+            "./.",
+            "..",
+            "crates/../core",
+            "crates/..",
+            "a/../../b",
+            "/crates/core",
+            "crates\\core",
+            "crates\0core",
+            "crates\ncore",
+            "crates\x7fcore",
+        ] {
+            assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
         }
     }
 }

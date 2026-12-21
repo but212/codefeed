@@ -1,12 +1,13 @@
 //! Local directory collection: sorted walk, bounded reads, and in-order selection.
 //!
 //! - **Walk (`walk`):** Which entries are candidates, how their paths are classified, and `.gitignore` loading.
-//! - **Ordered Pipeline:** Producer walks in sorted order and emits slots; workers read concurrently
-//!   over `LOCAL_CHANNEL_CAPACITY`-bounded `sync_channel`s; main thread settles in `cmp_path` order.
+//! - **Ordered Pipeline:** Producer walks in sorted order and emits slots bounded by
+//!   `SequenceWindow` (`LOCAL_CHANNEL_CAPACITY`); workers read concurrently; main thread settles
+//!   in `cmp_path` order.
 //! - **FCIS Invariant:** Workers perform I/O and `fs::symlink_metadata` checks inside
 //!   `std::thread::scope`, keeping pure `Selector` accumulation on the main thread.
 //! - **Determinism & Cancellation:** Reports the first walk-order failure. Errors or budget
-//!   overflows set `AtomicBool` to short-circuit reads; dropping the receiver unblocks sends.
+//!   overflows close `SequenceWindow` to short-circuit walks and reads.
 
 mod walk;
 
@@ -15,48 +16,41 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex, PoisonError};
-
-use memchr::memchr;
 
 use crate::core::path::NormalizedPath;
 use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::selector::{Collection, Selector};
+use crate::core::selector::{Collection, NulFreeBuf, Selector};
 use crate::core::source::Subpath;
 use crate::shell::error::IngestError;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
 
-/// Maximum messages each local pipeline channel holds before blocking its sender.
+/// Maximum in-flight sequence span `[next_seq, next_seq + limit)` in the local pipeline.
 const LOCAL_CHANNEL_CAPACITY: usize = 64;
 /// Maximum concurrent local file readers; fewer available cores use fewer workers.
 const MAX_LOCAL_WORKERS: usize = 12;
 /// Bytes read per chunk while scanning a candidate body for an early NUL (binary) stop.
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Tracks the settled `next_seq` cursor and blocks the producer when `seq - next_seq >= limit`.
+/// Tracks the settled `next_seq` cursor and shutdown flag, blocking the producer when
+/// `seq - next_seq >= limit`.
 ///
 /// Guarantees that queued jobs, in-flight worker buffers, result-channel items, and out-of-order
 /// `pending` slots stay strictly bounded by `limit` even if `next_seq` stalls on slow I/O.
 struct SequenceWindow {
     limit: usize,
-    state: Mutex<WindowState>,
+    closed: AtomicBool,
+    next_seq: Mutex<usize>,
     changed: Condvar,
-}
-
-struct WindowState {
-    next_seq: usize,
-    closed: bool,
 }
 
 impl SequenceWindow {
     const fn new(limit: usize) -> Self {
         Self {
             limit,
-            state: Mutex::new(WindowState {
-                next_seq: 0,
-                closed: false,
-            }),
+            closed: AtomicBool::new(false),
+            next_seq: Mutex::new(0),
             changed: Condvar::new(),
         }
     }
@@ -64,27 +58,28 @@ impl SequenceWindow {
     /// Blocks until `seq` falls inside the active window `[next_seq, next_seq + limit)`.
     /// Returns `false` if the window was closed by an early abort.
     fn acquire(&self, seq: usize) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while !state.closed && seq.saturating_sub(state.next_seq) >= self.limit {
-            state = self
+        let mut next_seq = self.next_seq.lock().unwrap_or_else(PoisonError::into_inner);
+        while !self.closed.load(Ordering::Relaxed) && seq.saturating_sub(*next_seq) >= self.limit {
+            next_seq = self
                 .changed
-                .wait(state)
+                .wait(next_seq)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        !state.closed
+        !self.closed.load(Ordering::Relaxed)
     }
 
     /// Advances the settled sequence cursor and wakes the producer.
     fn advance(&self, next_seq: usize) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.next_seq = next_seq;
+        let mut guard = self.next_seq.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = next_seq;
         self.changed.notify_all();
     }
 
     /// Closes the window on abort or completion so a blocked producer wakes immediately.
     fn close(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.closed = true;
+        // Hold the cursor lock across the store so `acquire` cannot observe `false` and then sleep.
+        let _guard = self.next_seq.lock().unwrap_or_else(PoisonError::into_inner);
+        self.closed.store(true, Ordering::Relaxed);
         self.changed.notify_all();
     }
 }
@@ -109,35 +104,39 @@ pub(super) fn collect(
 ) -> Result<Collection, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = repo_name(&canonical_root).to_string();
-    let aborted = AtomicBool::new(false);
     let window = SequenceWindow::new(LOCAL_CHANNEL_CAPACITY);
-    let walker = Walk::new(&canonical_root, subpath, output, exclude, &aborted, limits)?;
-    let (job_tx, job_rx) = sync_channel::<Job>(LOCAL_CHANNEL_CAPACITY);
+    let walker = Walk::new(
+        &canonical_root,
+        subpath,
+        output,
+        exclude,
+        &window.closed,
+        limits,
+    )?;
+    let (job_tx, job_rx) = channel::<Job>();
     let jobs = Mutex::new(job_rx);
-    let (result_tx, result_rx) = sync_channel::<SeqSlot>(LOCAL_CHANNEL_CAPACITY);
+    let (result_tx, result_rx) = channel::<SeqSlot>();
     let max_file_size = limits.max_file_size;
     let worker_count =
         std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS));
     let selector = std::thread::scope(|s| {
         let jobs = &jobs;
-        let aborted = &aborted;
         let window = &window;
         for _ in 0..worker_count {
             let results = result_tx.clone();
             s.spawn(move || {
-                struct CloseOnPanic<'a>(&'a AtomicBool, &'a SequenceWindow);
+                struct CloseOnPanic<'a>(&'a SequenceWindow);
                 impl Drop for CloseOnPanic<'_> {
                     fn drop(&mut self) {
                         if std::thread::panicking() {
-                            self.0.store(true, Ordering::Relaxed);
-                            self.1.close();
+                            self.0.close();
                         }
                     }
                 }
-                let _guard = CloseOnPanic(aborted, window);
-                run_worker(jobs, aborted, &results, |path| {
-                    read_candidate(path, max_file_size)
-                })
+                let _guard = CloseOnPanic(window);
+                run_worker(jobs, &window.closed, &results, |path, chunk| {
+                    read_candidate(path, max_file_size, chunk)
+                });
             });
         }
         // Senders move into the producer, so they drop before the workers are joined.
@@ -169,9 +168,6 @@ pub(super) fn collect(
                     window.advance(next_seq);
                     Ok(updated)
                 });
-        if result.is_err() {
-            aborted.store(true, Ordering::Relaxed);
-        }
         window.close();
         result
     })?;
@@ -187,7 +183,7 @@ enum ReadOutcome {
     /// Unavailable at metadata, open, or read, or declared size over `MAX_FILE_SIZE`.
     Skipped,
     /// Bounded NUL-free read of at most `MAX_FILE_SIZE + 1` bytes.
-    Bytes(Vec<u8>),
+    Bytes(NulFreeBuf),
 }
 
 /// One regular file queued for a worker, stamped with its walk-order sequence number and
@@ -220,7 +216,7 @@ enum SlotKind {
 /// `None` for storable entries (their outcome arrives on the shared result channel).
 fn dispatch(
     entry: Result<WalkEntry, IngestError>,
-    jobs: &SyncSender<Job>,
+    jobs: &Sender<Job>,
     seq: usize,
 ) -> Option<SeqSlot> {
     match entry {
@@ -257,9 +253,11 @@ fn dispatch(
 fn run_worker(
     jobs: &Mutex<Receiver<Job>>,
     aborted: &AtomicBool,
-    results: &SyncSender<SeqSlot>,
-    read: impl Fn(&Path) -> Result<ReadOutcome, IngestError>,
+    results: &Sender<SeqSlot>,
+    read: impl Fn(&Path, &mut [u8]) -> Result<ReadOutcome, IngestError>,
 ) {
+    // Reused across every job on this worker thread to avoid per-file heap allocations and large stack frames.
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
     loop {
         // The statement drops the receiver lock before any file I/O.
         let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
@@ -267,7 +265,7 @@ fn run_worker(
         if aborted.load(Ordering::Relaxed) {
             continue;
         }
-        let kind = match read(&job.entry_path) {
+        let kind = match read(&job.entry_path, &mut chunk) {
             Ok(outcome) => SlotKind::Outcome {
                 path: job.path,
                 outcome,
@@ -307,7 +305,9 @@ fn settle(selector: Selector, kind: SlotKind) -> Result<Selector, IngestError> {
         SlotKind::Outcome { path, outcome } => match outcome {
             ReadOutcome::NotRegular => Ok(selector),
             ReadOutcome::Skipped => Ok(selector.admit(path)?.observe(None)?),
-            ReadOutcome::Bytes(bytes) => Ok(selector.admit(path)?.observe(Some(&bytes))?),
+            ReadOutcome::Bytes(bytes) => Ok(selector
+                .admit(path)?
+                .observe_nul_free(Some(bytes.as_nul_free()))?),
         },
     }
 }
@@ -316,7 +316,11 @@ fn settle(selector: Selector, kind: SlotKind) -> Result<Selector, IngestError> {
 /// symlink or non-file (no longer a regular file); `Err` aborts the run. A file unavailable at
 /// metadata, open, or read (`is_unavailable_file`) or over `max_file_size` is
 /// [`ReadOutcome::Skipped`].
-fn read_candidate(entry_path: &Path, max_file_size: u64) -> Result<ReadOutcome, IngestError> {
+fn read_candidate(
+    entry_path: &Path,
+    max_file_size: u64,
+    chunk: &mut [u8],
+) -> Result<ReadOutcome, IngestError> {
     let meta = match fs::symlink_metadata(entry_path) {
         Ok(m) => m,
         // Unlinked or locked after discovery: the selector counts it as skipped.
@@ -340,8 +344,8 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> Result<ReadOutcome, 
         Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
         Err(err) => return Err(IngestError::io_at(entry_path, &err)),
     };
-    let mut buf = Vec::with_capacity(capacity);
-    match read_body_checked(&mut file, max_file_size, &mut buf) {
+    let mut buf = NulFreeBuf::with_capacity(capacity);
+    match read_body_checked(&mut file, max_file_size, &mut buf, chunk) {
         Ok(true) => Ok(ReadOutcome::Bytes(buf)),
         Ok(false) => Ok(ReadOutcome::Skipped),
         Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
@@ -349,9 +353,10 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> Result<ReadOutcome, 
     }
 }
 
-/// Reads at most `max_bytes + 1` bytes from `reader` into `buf`, stopping immediately at the first
-/// NUL byte. Returns `true` when the body was consumed (or the cap reached) without a NUL; `false`
-/// when a NUL was found, meaning the body is binary and should be dropped by the caller.
+/// Reads at most `max_bytes + 1` bytes from `reader` into `buf` using caller-supplied `chunk`
+/// scratch space, stopping immediately at the first NUL byte. Returns `true` when the body was
+/// consumed (or the cap reached) without a NUL; `false` when a NUL was found, meaning the body is
+/// binary and should be dropped by the caller.
 ///
 /// Deliberate trade-off: stopping at the first NUL means I/O errors in the unread tail are never
 /// observed, so a binary file whose tail fails to read is reported as skipped instead of aborting
@@ -359,19 +364,17 @@ fn read_candidate(entry_path: &Path, max_file_size: u64) -> Result<ReadOutcome, 
 fn read_body_checked<R: io::Read>(
     reader: R,
     max_bytes: u64,
-    buf: &mut Vec<u8>,
+    buf: &mut NulFreeBuf,
+    chunk: &mut [u8],
 ) -> io::Result<bool> {
     let mut reader = reader.take(max_bytes.saturating_add(1));
-    // Fixed-size stack scratch avoids a per-candidate heap allocation for the read buffer.
-    let mut chunk = [0u8; READ_CHUNK_BYTES];
     loop {
-        match reader.read(&mut chunk) {
+        match reader.read(chunk) {
             Ok(0) => return Ok(true),
             Ok(n) => {
-                if memchr(0, &chunk[..n]).is_some() {
+                if !buf.push_checked(&chunk[..n]) {
                     return Ok(false);
                 }
-                buf.extend_from_slice(&chunk[..n]);
             }
             Err(err) => return Err(err),
         }
@@ -724,28 +727,29 @@ mod tests {
         fs::write(&over, vec![b'x'; MAX_FILE_SIZE_USIZE + 1])?;
         fs::write(&kib, &kib_payload)?;
 
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         // Exact-limit file is read in full; one byte over the limit is skipped at metadata.
         assert!(matches!(
-            read_candidate(&exact, crate::core::policy::MAX_FILE_SIZE)?,
-            ReadOutcome::Bytes(bytes) if bytes.len() == MAX_FILE_SIZE_USIZE
+            read_candidate(&exact, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
+            ReadOutcome::Bytes(bytes) if bytes.as_bytes().len() == MAX_FILE_SIZE_USIZE
         ));
         assert!(matches!(
-            read_candidate(&over, crate::core::policy::MAX_FILE_SIZE)?,
+            read_candidate(&over, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
             ReadOutcome::Skipped
         ));
         assert!(matches!(
-            read_candidate(&kib, crate::core::policy::MAX_FILE_SIZE)?,
-            ReadOutcome::Bytes(bytes) if bytes == kib_payload
+            read_candidate(&kib, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
+            ReadOutcome::Bytes(bytes) if bytes.as_bytes() == kib_payload
         ));
         // Unlinked after discovery is unavailable, not an abort.
         assert!(matches!(
-            read_candidate(&missing, crate::core::policy::MAX_FILE_SIZE)?,
+            read_candidate(&missing, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
             ReadOutcome::Skipped
         ));
         let sub = root.join("subdir");
         fs::create_dir(&sub)?;
         assert!(matches!(
-            read_candidate(&sub, crate::core::policy::MAX_FILE_SIZE)?,
+            read_candidate(&sub, crate::core::policy::MAX_FILE_SIZE, &mut chunk)?,
             ReadOutcome::NotRegular
         ));
         Ok(())
@@ -781,9 +785,14 @@ mod tests {
             inner: file,
             count: 0,
         };
-        let mut buf = Vec::new();
-        let complete =
-            read_body_checked(&mut counting, crate::core::policy::MAX_FILE_SIZE, &mut buf)?;
+        let mut buf = NulFreeBuf::with_capacity(0);
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        let complete = read_body_checked(
+            &mut counting,
+            crate::core::policy::MAX_FILE_SIZE,
+            &mut buf,
+            &mut chunk,
+        )?;
         assert!(!complete, "a NUL body must be reported as binary");
         assert!(
             counting.count < data.len(),
@@ -806,13 +815,15 @@ mod tests {
         let body = b"plain text, no NUL bytes";
         fs::write(&path, body)?;
         let file = fs::File::open(&path)?;
-        let mut buf = Vec::new();
+        let mut buf = NulFreeBuf::with_capacity(0);
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         assert!(read_body_checked(
             file,
             crate::core::policy::MAX_FILE_SIZE,
-            &mut buf
+            &mut buf,
+            &mut chunk,
         )?);
-        assert_eq!(buf, body);
+        assert_eq!(buf.as_bytes(), body);
         Ok(())
     }
 
@@ -823,8 +834,9 @@ mod tests {
         let mut data = vec![b'x'; 128 * 1024];
         data.push(0);
         fs::write(&path, data)?;
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         assert!(matches!(
-            read_candidate(&path, crate::core::policy::MAX_FILE_SIZE),
+            read_candidate(&path, crate::core::policy::MAX_FILE_SIZE, &mut chunk),
             Ok(ReadOutcome::Skipped)
         ));
         Ok(())
@@ -852,7 +864,8 @@ mod tests {
         make_fifo(&fifo)?;
 
         let is_not_regular = run_with_timeout(move || {
-            read_candidate(&fifo, crate::core::policy::MAX_FILE_SIZE)
+            let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+            read_candidate(&fifo, crate::core::policy::MAX_FILE_SIZE, &mut chunk)
                 .map(|obs| matches!(obs, ReadOutcome::NotRegular))
         });
         assert!(is_not_regular?, "a FIFO is not a candidate");
@@ -943,9 +956,9 @@ mod tests {
 
     #[test]
     fn worker_releases_lock_and_respects_abort() {
-        let (job_tx, job_rx) = sync_channel(1);
+        let (job_tx, job_rx) = channel();
         let jobs = Mutex::new(job_rx);
-        let (results, results_rx) = sync_channel::<SeqSlot>(1);
+        let (results, results_rx) = channel::<SeqSlot>();
         let path = crate::core::normalized_path("test.txt");
         assert!(
             job_tx
@@ -957,7 +970,7 @@ mod tests {
                 .is_ok()
         );
         drop(job_tx);
-        run_worker(&jobs, &AtomicBool::new(false), &results, |_| {
+        run_worker(&jobs, &AtomicBool::new(false), &results, |_, _| {
             assert!(jobs.try_lock().is_ok());
             Ok(ReadOutcome::NotRegular)
         });
@@ -972,9 +985,9 @@ mod tests {
             })
         ));
 
-        let (abort_tx, abort_rx) = sync_channel(1);
+        let (abort_tx, abort_rx) = channel();
         let abort_jobs = Mutex::new(abort_rx);
-        let (abort_results, _abort_results_rx) = sync_channel::<SeqSlot>(1);
+        let (abort_results, _abort_results_rx) = channel::<SeqSlot>();
         assert!(
             abort_tx
                 .send(Job {
@@ -985,14 +998,19 @@ mod tests {
                 .is_ok()
         );
         drop(abort_tx);
-        run_worker(&abort_jobs, &AtomicBool::new(true), &abort_results, |_| {
-            panic!("must not read after abort");
-        });
+        run_worker(
+            &abort_jobs,
+            &AtomicBool::new(true),
+            &abort_results,
+            |_, _| {
+                panic!("must not read after abort");
+            },
+        );
     }
 
     #[test]
     fn dispatch_and_settle_handle_errors_and_disconnections() {
-        let (job_tx, job_rx) = sync_channel(1);
+        let (job_tx, job_rx) = channel();
         drop(job_rx);
 
         let walk_err = IngestError::Io(io::Error::other("walk failed"));

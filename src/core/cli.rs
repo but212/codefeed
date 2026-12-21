@@ -1,9 +1,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
-use crate::core::config::{
-    DEFAULT_OUTPUT_FILE, DigestFormat, IngestReport, OutputTarget, RunConfig,
-};
+use crate::core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
 use crate::core::error::{DomainError, sanitize_single_line};
 use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::source::{Source, Subpath};
@@ -14,6 +12,7 @@ pub(crate) const HELP: &str = "Usage: codefeed <SOURCE> [--output <PATH|->] [--r
 pub(crate) const VERSION: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 const STDOUT_ARG: &str = "-";
+const DEFAULT_OUTPUT_FILE: &str = "digest.txt";
 
 /// Action determined by parsing command-line arguments.
 #[derive(Debug, PartialEq, Eq)]
@@ -156,7 +155,7 @@ fn classify_arg(arg: &OsStr) -> Arg {
         _ => return Arg::Positional,
     }
 
-    let separator = bytes.iter().position(|&byte| byte == b'=');
+    let separator = memchr::memchr(b'=', bytes);
     let prefix = &bytes[..separator.unwrap_or(bytes.len())];
     let flag = match prefix {
         b"-o" | b"--output" => Flag::Output,

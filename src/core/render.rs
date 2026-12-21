@@ -78,68 +78,8 @@ pub(crate) fn collection(
     Ok((buf, estimated_tokens))
 }
 
-const REPO_PREFIX: &str = "Repository: ";
-const REVISION_PREFIX: &str = "Revision: ";
-const SUBPATH_PREFIX: &str = "Subpath: ";
-const FILES_PREFIX: &str = "Files: ";
-const SKIPPED_PREFIX: &str = "\nSkipped: ";
-const DIR_HEADER: &str = "Directory structure:\n";
-const FILES_HEADER: &str = "\nFiles:\n\n";
-const FILE_BLOCK_PREFIX: &str = "==================================================\nFILE: ";
-const FILE_BLOCK_SUFFIX: &str = "\n==================================================\n\n";
 const NEWLINE: &str = "\n";
-const METADATA_SUFFIX: &str = "\n\n";
-
-const XML_REPO_START: &str = "<repository name=\"";
-const XML_REVISION_ATTR: &str = "\" revision=\"";
-const XML_SUBPATH_ATTR: &str = "\" subpath=\"";
 const XML_TAG_CLOSE: &str = "\">\n";
-const XML_DIR_START: &str = "<directory_structure>\n";
-const XML_DIR_END: &str = "</directory_structure>\n";
-const XML_FILES_START: &str = "<files>\n";
-const XML_FILES_END: &str = "</files>\n";
-const XML_REPO_END: &str = "</repository>\n";
-const XML_FILE_START: &str = "<file path=\"";
-const XML_FILE_END: &str = "</file>\n";
-
-fn render_files(
-    buf: &mut Vec<u8>,
-    limit: u64,
-    collection: &Collection,
-    format: DigestFormat,
-) -> Option<()> {
-    match format {
-        DigestFormat::Text => {
-            for file in collection.iter() {
-                push_bounded(buf, limit, FILE_BLOCK_PREFIX)?;
-                write_escaped(buf, limit, file.path, &HEADER_ESCAPE)?;
-                push_bounded(buf, limit, FILE_BLOCK_SUFFIX)?;
-                if !file.content.is_empty() {
-                    push_bounded(buf, limit, file.content.as_bytes())?;
-                    if !file.content.ends_with('\n') {
-                        push_bounded(buf, limit, NEWLINE)?;
-                    }
-                    push_bounded(buf, limit, NEWLINE)?;
-                }
-            }
-        }
-        DigestFormat::Xml => {
-            for file in collection.iter() {
-                push_bounded(buf, limit, XML_FILE_START)?;
-                write_escaped(buf, limit, file.path, &XML_SINGLE_LINE_ESCAPE)?;
-                push_bounded(buf, limit, XML_TAG_CLOSE)?;
-                if !file.content.is_empty() {
-                    write_escaped(buf, limit, file.content, &XML_BODY_ESCAPE)?;
-                    if !file.content.ends_with('\n') {
-                        push_bounded(buf, limit, NEWLINE)?;
-                    }
-                }
-                push_bounded(buf, limit, XML_FILE_END)?;
-            }
-        }
-    }
-    Some(())
-}
 
 fn render_digest(
     buf: &mut Vec<u8>,
@@ -150,12 +90,12 @@ fn render_digest(
     let subpath = collection.subpath.as_deref();
     match format {
         DigestFormat::Text => {
-            push_bounded(buf, limit, REPO_PREFIX)?;
+            push_bounded(buf, limit, "Repository: ")?;
             write_escaped(buf, limit, &collection.label, &HEADER_ESCAPE)?;
             push_bounded(buf, limit, NEWLINE)?;
             for (prefix, value) in [
-                (REVISION_PREFIX, collection.revision.as_deref()),
-                (SUBPATH_PREFIX, subpath),
+                ("Revision: ", collection.revision.as_deref()),
+                ("Subpath: ", subpath),
             ] {
                 if let Some(val) = value {
                     push_bounded(buf, limit, prefix)?;
@@ -163,22 +103,42 @@ fn render_digest(
                     push_bounded(buf, limit, NEWLINE)?;
                 }
             }
-            push_bounded(buf, limit, FILES_PREFIX)?;
+            push_bounded(buf, limit, "Files: ")?;
             push_bounded(buf, limit, collection.len().to_string())?;
-            push_bounded(buf, limit, SKIPPED_PREFIX)?;
+            push_bounded(buf, limit, "\nSkipped: ")?;
             push_bounded(buf, limit, collection.skipped().to_string())?;
-            push_bounded(buf, limit, METADATA_SUFFIX)?;
-            push_bounded(buf, limit, DIR_HEADER)?;
+            push_bounded(buf, limit, "\n\n")?;
+            push_bounded(buf, limit, "Directory structure:\n")?;
             render_tree(buf, limit, collection, &HEADER_ESCAPE)?;
-            push_bounded(buf, limit, FILES_HEADER)?;
-            render_files(buf, limit, collection, DigestFormat::Text)
+            push_bounded(buf, limit, "\nFiles:\n\n")?;
+            for file in collection.iter() {
+                push_bounded(
+                    buf,
+                    limit,
+                    "==================================================\nFILE: ",
+                )?;
+                write_escaped(buf, limit, file.path, &HEADER_ESCAPE)?;
+                push_bounded(
+                    buf,
+                    limit,
+                    "\n==================================================\n\n",
+                )?;
+                if !file.content.is_empty() {
+                    push_bounded(buf, limit, file.content.as_bytes())?;
+                    if !file.content.ends_with('\n') {
+                        push_bounded(buf, limit, NEWLINE)?;
+                    }
+                    push_bounded(buf, limit, NEWLINE)?;
+                }
+            }
+            Some(())
         }
         DigestFormat::Xml => {
-            push_bounded(buf, limit, XML_REPO_START)?;
+            push_bounded(buf, limit, "<repository name=\"")?;
             write_escaped(buf, limit, &collection.label, &XML_SINGLE_LINE_ESCAPE)?;
             for (attr, value) in [
-                (XML_REVISION_ATTR, collection.revision.as_deref()),
-                (XML_SUBPATH_ATTR, subpath),
+                ("\" revision=\"", collection.revision.as_deref()),
+                ("\" subpath=\"", subpath),
             ] {
                 if let Some(val) = value {
                     push_bounded(buf, limit, attr)?;
@@ -186,13 +146,24 @@ fn render_digest(
                 }
             }
             push_bounded(buf, limit, XML_TAG_CLOSE)?;
-            push_bounded(buf, limit, XML_DIR_START)?;
+            push_bounded(buf, limit, "<directory_structure>\n")?;
             render_tree(buf, limit, collection, &XML_SINGLE_LINE_ESCAPE)?;
-            push_bounded(buf, limit, XML_DIR_END)?;
-            push_bounded(buf, limit, XML_FILES_START)?;
-            render_files(buf, limit, collection, DigestFormat::Xml)?;
-            push_bounded(buf, limit, XML_FILES_END)?;
-            push_bounded(buf, limit, XML_REPO_END)
+            push_bounded(buf, limit, "</directory_structure>\n")?;
+            push_bounded(buf, limit, "<files>\n")?;
+            for file in collection.iter() {
+                push_bounded(buf, limit, "<file path=\"")?;
+                write_escaped(buf, limit, file.path, &XML_SINGLE_LINE_ESCAPE)?;
+                push_bounded(buf, limit, XML_TAG_CLOSE)?;
+                if !file.content.is_empty() {
+                    write_escaped(buf, limit, file.content, &XML_BODY_ESCAPE)?;
+                    if !file.content.ends_with('\n') {
+                        push_bounded(buf, limit, NEWLINE)?;
+                    }
+                }
+                push_bounded(buf, limit, "</file>\n")?;
+            }
+            push_bounded(buf, limit, "</files>\n")?;
+            push_bounded(buf, limit, "</repository>\n")
         }
     }
 }
@@ -354,16 +325,16 @@ fn render_tree(
     collection: &Collection,
     escape_table: &[Escape; 256],
 ) -> Option<()> {
+    let mut prefix = String::new();
     render_level(
         buf,
         limit,
         collection,
         0..collection.len(),
         0,
-        String::new(),
+        &mut prefix,
         escape_table,
     )
-    .map(|_| ())
 }
 
 fn render_level(
@@ -372,9 +343,9 @@ fn render_level(
     collection: &Collection,
     range: Range<usize>,
     offset: usize,
-    mut prefix: String,
+    prefix: &mut String,
     escape_table: &[Escape; 256],
-) -> Option<String> {
+) -> Option<()> {
     let mut i = range.start;
     while i < range.end {
         let first_path = collection.path_at(i);
@@ -391,7 +362,7 @@ fn render_level(
         let end = i;
         let is_last = end == range.end;
 
-        push_bounded(buf, limit, &prefix)?;
+        push_bounded(buf, limit, prefix.as_str())?;
         push_bounded(buf, limit, if is_last { TREE_LAST } else { TREE_BRANCH })?;
         write_escaped(buf, limit, name, escape_table)?;
 
@@ -399,7 +370,7 @@ fn render_level(
             push_bounded(buf, limit, b"/\n")?;
             let saved_len = prefix.len();
             prefix.push_str(if is_last { TREE_SPACE } else { TREE_VERTICAL });
-            prefix = render_level(
+            render_level(
                 buf,
                 limit,
                 collection,
@@ -414,7 +385,7 @@ fn render_level(
         }
     }
 
-    Some(prefix)
+    Some(())
 }
 
 /// Returns the path component at `offset` and whether `/` follows it.
@@ -438,6 +409,7 @@ fn component_at_offset(path: &str, offset: usize) -> (&str, bool) {
 mod tests {
     use super::*;
 
+    use crate::ErrorDetail;
     use crate::core::normalized_path;
     use crate::core::policy::{
         ASCII_BYTES_PER_TOKEN, Limits, MAX_FILE_SIZE_USIZE, MAX_OUTPUT_SIZE, MAX_OUTPUT_SIZE_USIZE,
@@ -529,7 +501,7 @@ mod tests {
         let collection = selector.finish("repo".into(), None, None)?;
         match super::collection(&collection, DigestFormat::Text, MAX_OUTPUT_SIZE) {
             Err(DomainError::OutputTooLarge(err)) => {
-                assert!(!err.largest.is_empty());
+                assert_ne!(err.largest, [] as [(ErrorDetail, usize); 0]);
             }
             other => panic!("expected OutputTooLarge, got {other:?}"),
         }

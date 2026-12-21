@@ -108,12 +108,11 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
 /// A file target is written atomically via temporary file and rename;
 /// stdout target streams the buffer directly.
 pub(super) fn deliver(resolved_target: &ResolvedOutput, bytes: &[u8]) -> Result<(), IngestError> {
-    match &resolved_target.0 {
-        Some(path) => write_atomic(path, bytes),
-        None => {
-            let stdout = io::stdout();
-            render_stdout_to(&mut stdout.lock(), bytes)
-        }
+    if let Some(path) = &resolved_target.0 {
+        write_atomic(path, bytes)
+    } else {
+        let stdout = io::stdout();
+        render_stdout_to(&mut stdout.lock(), bytes)
     }
 }
 
