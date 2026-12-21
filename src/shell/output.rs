@@ -103,9 +103,9 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
                     parent.display()
                 ))));
             }
-            let mut canonical_path = canonical_parent.join(file_name);
-            if let Ok(meta) = fs::symlink_metadata(&canonical_path) {
-                if meta.is_dir() {
+            let candidate_path = canonical_parent.join(file_name);
+            let canonical_path = match fs::symlink_metadata(&candidate_path) {
+                Ok(meta) if meta.is_dir() => {
                     return Err(IngestError::Domain(DomainError::usage(
                         "output path is a directory",
                     )));
@@ -113,12 +113,11 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
                 // Canonicalize an existing regular file so case-insensitive matches
                 // (e.g. Windows/macOS) align with on-disk paths during exclusion checks.
                 #[cfg(any(windows, target_os = "macos"))]
-                if !meta.is_symlink()
-                    && let Ok(canonical) = fs::canonicalize(&canonical_path)
-                {
-                    canonical_path = canonical;
+                Ok(meta) if !meta.is_symlink() => {
+                    fs::canonicalize(&candidate_path).unwrap_or(candidate_path)
                 }
-            }
+                _ => candidate_path,
+            };
             Ok(ResolvedOutput::File(ResolvedFile {
                 canonical_parent,
                 canonical_path,
