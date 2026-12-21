@@ -1,18 +1,21 @@
 //! Remote HTTP API protocol: URL/token helpers, retry policy, and metadata parsing.
 
-pub(crate) mod archive;
+mod archive;
 mod metadata;
 mod retry;
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
+pub(crate) use archive::{
+    ARCHIVE_PAX_GLOBAL_BYTES, MeterState, Overrun, ScopedEntryKind, TarEntry, TarEntryScope,
+    classify_tar_entry, parse_pax_comment,
+};
 pub(crate) use metadata::parse_default_branch;
 pub use retry::RemoteApiError;
 #[cfg(test)]
 pub(crate) use retry::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS};
-pub(crate) use retry::{
-    RateLimitHeaders, RequestOutcome, api_error, next_retry_delay, retry_warning,
-};
+use retry::{RateLimitHeaders, RequestOutcome, api_error, next_retry_delay, retry_warning};
 
 use zeroize::Zeroizing;
 
@@ -56,7 +59,7 @@ const fn provider_spec(provider: RemoteProvider) -> &'static ProviderSpec {
 
 /// Display name used in warnings and diagnostics.
 #[must_use]
-pub(crate) const fn provider_label(provider: RemoteProvider) -> &'static str {
+const fn provider_label(provider: RemoteProvider) -> &'static str {
     provider_spec(provider).label
 }
 
@@ -138,17 +141,34 @@ impl FetchPlan {
     }
 }
 
+/// Decision returned after evaluating a failed HTTP status response.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RetryDecision {
+    /// Wait `delay`, emit `warning`, and retry the request.
+    Retry {
+        /// Backoff delay before the next attempt.
+        delay: Duration,
+        /// Sanitized single-line warning message for stderr.
+        warning: String,
+    },
+    /// Do not retry; read the response body and format the API error with `retry_after`.
+    Abort {
+        /// Parsed server retry delay from rate-limit headers, if any.
+        retry_after: Option<Duration>,
+    },
+}
+
 /// Origin-bound authentication state pairing permitted headers with whether a token was sent (I-06).
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct RequestAuth(RequestAuthInner);
+pub(crate) struct RequestAuth {
+    provider: RemoteProvider,
+    inner: RequestAuthInner,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum RequestAuthInner {
     /// Request targets the provider's trusted API origin, optionally carrying a bearer token.
-    Api {
-        provider: RemoteProvider,
-        token: Option<Zeroizing<String>>,
-    },
+    Api { token: Option<Zeroizing<String>> },
     /// Request targets an external/untrusted origin; no provider headers or tokens are sent.
     External,
 }
@@ -161,27 +181,28 @@ impl RequestAuth {
     where
         F: FnMut(&str) -> Option<Zeroizing<String>>,
     {
-        if is_api_url(provider, url) {
+        let inner = if is_api_url(provider, url) {
             let token = provider_token_env_vars(provider)
                 .iter()
                 .find_map(|key| format_bearer_token(lookup(key)?.as_str()));
-            Self(RequestAuthInner::Api { provider, token })
+            RequestAuthInner::Api { token }
         } else {
-            Self(RequestAuthInner::External)
-        }
+            RequestAuthInner::External
+        };
+        Self { provider, inner }
     }
 
     /// Returns `true` only when a bearer token is actually attached to a trusted API request.
     #[must_use]
-    pub(crate) const fn is_authenticated(&self) -> bool {
-        matches!(self.0, RequestAuthInner::Api { token: Some(_), .. })
+    const fn is_authenticated(&self) -> bool {
+        matches!(self.inner, RequestAuthInner::Api { token: Some(_) })
     }
 
     /// Headers permitted for this request origin (I-06).
     pub(crate) fn headers(&self) -> impl Iterator<Item = (&'static str, &str)> {
-        let (api_headers, token) = match &self.0 {
-            RequestAuthInner::Api { provider, token } => (
-                provider_spec(*provider).api_headers,
+        let (api_headers, token) = match &self.inner {
+            RequestAuthInner::Api { token } => (
+                provider_spec(self.provider).api_headers,
                 token.as_deref().map(String::as_str),
             ),
             RequestAuthInner::External => (&[][..], None),
@@ -190,6 +211,72 @@ impl RequestAuth {
             .iter()
             .copied()
             .chain(token.map(|value| ("Authorization", value)))
+    }
+
+    /// Evaluates a non-success HTTP status response without performing body I/O.
+    #[must_use]
+    pub(crate) fn decide_http_failure<'a>(
+        &self,
+        url: &str,
+        attempt: u32,
+        status: u16,
+        header_lookup: impl Fn(&str) -> Option<&'a [u8]>,
+        now_secs: u64,
+    ) -> RetryDecision {
+        let rate_limit = RateLimitHeaders::from_response(header_lookup, now_secs);
+        let outcome = RequestOutcome::HttpStatus { status, rate_limit };
+        if let Some(delay) = next_retry_delay(attempt, &outcome) {
+            let warning = retry_warning(
+                provider_label(self.provider),
+                format_args!("HTTP status {status}"),
+                attempt + 1,
+                url,
+                delay,
+            );
+            RetryDecision::Retry { delay, warning }
+        } else {
+            RetryDecision::Abort {
+                retry_after: rate_limit.retry_after(),
+            }
+        }
+    }
+
+    /// Formats a sanitized [`RemoteApiError`] using this request's provider and auth state.
+    #[must_use]
+    pub(crate) fn api_error(
+        &self,
+        status: u16,
+        body: &[u8],
+        retry_after: Option<Duration>,
+    ) -> RemoteApiError {
+        api_error(
+            provider_token_env_vars(self.provider),
+            status,
+            body,
+            retry_after,
+            self.is_authenticated(),
+        )
+    }
+
+    /// Evaluates a transport error for retry, returning `(delay, warning)` when retrying.
+    #[must_use]
+    pub(crate) fn decide_transport_retry(
+        &self,
+        url: &str,
+        attempt: u32,
+        retryable: bool,
+        detail: &str,
+    ) -> Option<(Duration, String)> {
+        let outcome = RequestOutcome::TransportError { retryable };
+        let delay = next_retry_delay(attempt, &outcome)?;
+        let warning = retry_warning(
+            provider_label(self.provider),
+            format_args!("transport error: {detail}"),
+            attempt + 1,
+            url,
+            delay,
+        );
+        Some((delay, warning))
     }
 }
 
@@ -305,7 +392,7 @@ fn is_api_url(provider: RemoteProvider, url: &str) -> bool {
 
 /// Returns `true` when a `Content-Type` header value has media type `text/html`.
 #[must_use]
-pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
+fn is_html_content_type(content_type: Option<&str>) -> bool {
     content_type.is_some_and(|ct| {
         let media_type = ct
             .split_once(';')
@@ -313,6 +400,20 @@ pub(crate) fn is_html_content_type(content_type: Option<&str>) -> bool {
             .trim_ascii();
         media_type.eq_ignore_ascii_case("text/html")
     })
+}
+
+/// Rejects unexpected `text/html` success responses with a provider-labeled message.
+pub(crate) fn check_response_content_type(
+    provider: RemoteProvider,
+    content_type: Option<&str>,
+) -> Result<(), String> {
+    if is_html_content_type(content_type) {
+        return Err(format!(
+            "{} returned an HTML page instead of expected content (authentication may be required)",
+            provider_label(provider)
+        ));
+    }
+    Ok(())
 }
 
 /// Normalizes a raw token string into a `Bearer <token>` header value, returning `None` if blank.
@@ -715,6 +816,61 @@ mod tests {
         assert!(!is_html_content_type(Some("application/json")));
         assert!(!is_html_content_type(Some("text/plain")));
         assert!(!is_html_content_type(None));
+    }
+
+    #[test]
+    fn request_auth_decisions_and_content_type_check_match_contract() {
+        let external = RequestAuth::resolve(
+            RemoteProvider::Github,
+            "https://codeload.github.com/o/r/tar.gz/main",
+            |_| panic!("external origin must not look up tokens"),
+        );
+        let retry = external.decide_http_failure(
+            "https://codeload.github.com/o/r/tar.gz/main",
+            0,
+            503,
+            |_| None,
+            0,
+        );
+        assert!(matches!(
+            retry,
+            RetryDecision::Retry { warning, .. } if warning.contains("GitHub") && warning.contains("503")
+        ));
+
+        let abort = external.decide_http_failure(
+            "https://codeload.github.com/o/r/tar.gz/main",
+            0,
+            403,
+            |name| (name == "retry-after").then_some(&b"9999"[..]),
+            0,
+        );
+        assert_eq!(
+            abort,
+            RetryDecision::Abort {
+                retry_after: Some(Duration::from_secs(9999))
+            }
+        );
+
+        let err = external.api_error(403, b"forbidden", Some(Duration::from_secs(12)));
+        assert!(err.to_string().contains("GITHUB_TOKEN or GH_TOKEN"));
+        assert!(
+            external
+                .decide_transport_retry("https://codeload.github.com/", 0, true, "reset")
+                .is_some()
+        );
+        assert_eq!(
+            external.decide_transport_retry("https://codeload.github.com/", 0, false, "bad url"),
+            None
+        );
+
+        assert!(
+            check_response_content_type(RemoteProvider::Gitlab, Some("application/gzip")).is_ok()
+        );
+        assert!(
+            check_response_content_type(RemoteProvider::Gitlab, Some("text/html; charset=utf-8"))
+                .unwrap_err()
+                .contains("GitLab")
+        );
     }
 
     mod properties {

@@ -32,12 +32,11 @@
 pub(crate) mod core;
 pub(crate) mod shell;
 
-pub use core::config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
-pub use core::error::{DomainError, ErrorDetail, LimitExceededError};
-pub use core::path::Subpath;
-pub use core::policy::{ExcludePatterns, Limits};
-pub use core::remote::RemoteApiError;
-pub use core::source::{GitRef, GitlabNamespace, RemoteHost, RemoteSource, Source, UrlSegment};
+pub use core::{
+    DigestFormat, DomainError, ErrorDetail, ExcludePatterns, GitRef, GitlabNamespace, IngestReport,
+    LimitExceededError, Limits, OutputTarget, RemoteApiError, RemoteHost, RemoteSource, RunConfig,
+    Source, Subpath, UrlSegment,
+};
 pub use shell::error::{IngestError, IoError};
 pub use shell::ingest;
 

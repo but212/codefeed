@@ -6,13 +6,11 @@ use std::io::{self, BufReader, Read};
 use flate2::bufread::MultiGzDecoder;
 use tar::{Archive, Entry, EntryType};
 
-use crate::core::path::{Candidate, Subpath};
-use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::remote::archive::{
-    ARCHIVE_PAX_GLOBAL_BYTES, MeterState, Overrun, ScopedEntryKind, TarEntry,
-    classify_regular_entry, classify_scoped_entry, parse_pax_comment,
+use crate::core::{
+    ARCHIVE_PAX_GLOBAL_BYTES, Candidate, Collection, ExcludePatterns, Limits, MeterState, Overrun,
+    ScopedEntryKind, Selector, Subpath, TarEntry, TarEntryScope, classify_tar_entry,
+    parse_pax_comment,
 };
-use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
 
 /// Capacity in bytes for buffering incoming archive decompression streams.
@@ -174,38 +172,34 @@ pub(super) fn collect<R: Read>(
             }
             entry_type => {
                 // Skip non-regular entries (and directories/symlinks without `--path`) before path decoding.
-                let outcome = match (entry_type, subpath) {
+                let scope = match (entry_type, subpath) {
                     (EntryType::Regular | EntryType::Continuous, None) => {
-                        match classify_regular_entry(
-                            &entry.path_bytes(),
-                            exclude,
-                            limits.max_path_depth,
-                        )? {
-                            Some(candidate) => TarEntry::Candidate(candidate),
-                            None => TarEntry::Outside,
-                        }
+                        Some(TarEntryScope::Regular)
                     }
-                    (kind, Some(subpath)) => {
-                        let scoped_kind = match kind {
-                            EntryType::Regular | EntryType::Continuous => {
-                                Some(ScopedEntryKind::Regular)
-                            }
-                            EntryType::Directory => Some(ScopedEntryKind::Directory),
-                            EntryType::Symlink => Some(ScopedEntryKind::Symlink),
-                            _ => None,
-                        };
-                        match scoped_kind {
-                            Some(scoped_kind) => classify_scoped_entry(
-                                &entry.path_bytes(),
-                                scoped_kind,
-                                subpath,
-                                exclude,
-                                limits.max_path_depth,
-                            )?,
-                            None => TarEntry::Outside,
-                        }
+                    (EntryType::Regular | EntryType::Continuous, Some(subpath)) => {
+                        Some(TarEntryScope::Scoped {
+                            kind: ScopedEntryKind::Regular,
+                            subpath,
+                        })
                     }
-                    _ => TarEntry::Outside,
+                    (EntryType::Directory, Some(subpath)) => Some(TarEntryScope::Scoped {
+                        kind: ScopedEntryKind::Directory,
+                        subpath,
+                    }),
+                    (EntryType::Symlink, Some(subpath)) => Some(TarEntryScope::Scoped {
+                        kind: ScopedEntryKind::Symlink,
+                        subpath,
+                    }),
+                    _ => None,
+                };
+                let outcome = match scope {
+                    Some(scope) => classify_tar_entry(
+                        &entry.path_bytes(),
+                        scope,
+                        exclude,
+                        limits.max_path_depth,
+                    )?,
+                    None => TarEntry::Outside,
                 };
                 match outcome {
                     TarEntry::Candidate(Candidate::Unstorable) => {
@@ -252,10 +246,9 @@ pub(super) fn collect<R: Read>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::DomainError;
-
-    use crate::core::policy::{
-        MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE,
+    use crate::core::{
+        DomainError, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_FILE_SIZE,
+        MAX_FILE_SIZE_USIZE,
     };
     use crate::shell::testing::{PAX_COMMENT, append_entry, gzip_archive, gzip_tarball};
 
@@ -538,7 +531,7 @@ mod tests {
 
     #[test]
     fn archive_rejects_candidates_before_reading_their_bodies() {
-        use crate::core::policy::MAX_FILE_COUNT;
+        let max_file_count = Limits::default().max_file_count;
 
         struct UnavailableBody;
         impl Read for UnavailableBody {
@@ -547,7 +540,7 @@ mod tests {
             }
         }
 
-        for (admitted, next) in [(1, 0), (MAX_FILE_COUNT, MAX_FILE_COUNT)] {
+        for (admitted, next) in [(1, 0), (max_file_count, max_file_count)] {
             let mut tar = tar::Builder::new(Vec::new());
             for i in 0..admitted {
                 append_regular(&mut tar, format!("repo-root/{i}.txt"), &[]);
@@ -564,7 +557,7 @@ mod tests {
                 Limits::default(),
             );
             let err = result.unwrap_err();
-            if admitted == MAX_FILE_COUNT {
+            if admitted == max_file_count {
                 assert!(
                     matches!(
                         err,
@@ -697,7 +690,7 @@ mod tests {
 
     #[test]
     fn archive_enforces_path_byte_skip_and_depth_limit() {
-        use crate::core::policy::MAX_PATH_DEPTH;
+        let max_path_depth = Limits::default().max_path_depth;
 
         // A 5 000-byte path needs a `L` header that fits the budget, so it is skipped rather than failed.
         let long_name = format!("repo-root/{}", "a".repeat(5_000));
@@ -715,7 +708,7 @@ mod tests {
 
         let deep_path = format!(
             "repo-root/{}/file.txt",
-            vec!["d"; MAX_PATH_DEPTH + 1].join("/")
+            vec!["d"; max_path_depth + 1].join("/")
         );
         let deep_data = gzip_tarball(&[(deep_path.as_str(), b"content", EntryType::Regular)]);
 

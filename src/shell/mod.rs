@@ -9,10 +9,7 @@ mod remote;
 #[cfg(test)]
 mod testing;
 
-use crate::core::config::{IngestReport, RunConfig};
-use crate::core::remote::provider_api_base_url;
-use crate::core::render;
-use crate::core::source::Source;
+use crate::core::{IngestReport, RunConfig, Source, provider_api_base_url, render_collection};
 use crate::shell::error::IngestError;
 
 /// Executes the end-to-end repository ingestion pipeline (collect, render, deliver).
@@ -53,7 +50,7 @@ fn ingest_from(
     let included_files = collection.len();
     let skipped_files = collection.skipped();
     let (rendered_bytes, estimated_tokens) =
-        render::collection(&collection, config.format, config.limits.max_output_size)?;
+        render_collection(&collection, config.format, config.limits.max_output_size)?;
     output::deliver(&resolved_output, &rendered_bytes)?;
 
     Ok(IngestReport {
@@ -71,10 +68,10 @@ mod tests {
 
     use tar::EntryType;
 
-    use crate::core::config::OutputTarget;
-    use crate::core::error::DomainError;
-    use crate::core::policy::{ExcludePatterns, Limits, MAX_FILE_SIZE_USIZE};
-    use crate::core::source::{GitRef, RemoteHost, RemoteSource, UrlSegment};
+    use crate::core::{
+        DomainError, ExcludePatterns, GitRef, Limits, MAX_FILE_SIZE_USIZE, OutputTarget,
+        RemoteHost, RemoteSource, UrlSegment,
+    };
     use crate::shell::testing::{MockServer, TempDirGuard, gzip_tarball, tarball_response};
 
     #[test]

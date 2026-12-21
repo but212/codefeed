@@ -11,11 +11,10 @@ use ureq::http::HeaderValue;
 use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
-use crate::core::remote::{
-    REMOTE_ERROR_BODY_BYTES, RateLimitHeaders, RequestAuth, RequestOutcome, api_error,
-    is_html_content_type, next_retry_delay, provider_label, provider_token_env_vars, retry_warning,
+use crate::core::{
+    REMOTE_ERROR_BODY_BYTES, RemoteProvider, RequestAuth, RetryDecision,
+    check_response_content_type,
 };
-use crate::core::source::RemoteProvider;
 use crate::shell::error::IngestError;
 use crate::shell::io::{read_capped, write_stderr_line};
 
@@ -89,81 +88,63 @@ fn stream_url_with(
         for (name, value) in auth.headers() {
             req = req.header(name, value);
         }
-        let attempt = match req.call() {
+        match req.call() {
             Ok(resp) if resp.status().is_success() => {
                 let content_type = resp
                     .headers()
                     .get("content-type")
                     .and_then(|v| v.to_str().ok());
-                if is_html_content_type(content_type) {
-                    return Err(IngestError::http(format!(
-                        "{} returned an HTML page instead of expected content (authentication may be required)",
-                        provider_label(provider)
-                    )));
+                if let Err(message) = check_response_content_type(provider, content_type) {
+                    return Err(IngestError::http(message));
                 }
                 return Ok(resp.into_body().into_reader());
             }
             Ok(resp) => {
-                let headers = resp.headers();
-                let rate_limit = RateLimitHeaders::from_response(
-                    |name| headers.get(name).map(HeaderValue::as_bytes),
+                let (parts, body) = resp.into_parts();
+                let status = parts.status.as_u16();
+                let decision = auth.decide_http_failure(
+                    url,
+                    attempt_count,
+                    status,
+                    |name| parts.headers.get(name).map(HeaderValue::as_bytes),
                     unix_now_secs(),
                 );
-                Ok((resp, rate_limit))
-            }
-            Err(err) => Err(err),
-        };
-        let outcome = match &attempt {
-            Ok((resp, rate_limit)) => RequestOutcome::HttpStatus {
-                status: resp.status().as_u16(),
-                rate_limit: *rate_limit,
-            },
-            Err(err) => RequestOutcome::TransportError {
-                retryable: is_retryable_transport(err),
-            },
-        };
-
-        if let Some(delay) = next_retry_delay(attempt_count, &outcome) {
-            attempt_count += 1;
-            let message = match &attempt {
-                Ok((resp, _)) => retry_warning(
-                    provider_label(provider),
-                    format_args!("HTTP status {}", resp.status().as_u16()),
-                    attempt_count,
-                    url,
-                    delay,
-                ),
-                Err(err) => retry_warning(
-                    provider_label(provider),
-                    format_args!("transport error: {err}"),
-                    attempt_count,
-                    url,
-                    delay,
-                ),
-            };
-            on_warning(&message);
-            drop(attempt);
-            sleep(delay);
-        } else {
-            return Err(match attempt {
-                Ok((resp, rate_limit)) => {
-                    let status = resp.status();
-                    let mut body_bytes = Zeroizing::new(Vec::new());
-                    let _ = resp
-                        .into_body()
-                        .into_reader()
-                        .take(REMOTE_ERROR_BODY_BYTES)
-                        .read_to_end(&mut body_bytes);
-                    IngestError::Api(Box::new(api_error(
-                        provider_token_env_vars(provider),
-                        status.as_u16(),
-                        &body_bytes,
-                        rate_limit.retry_after(),
-                        auth.is_authenticated(),
-                    )))
+                match decision {
+                    RetryDecision::Retry { delay, warning } => {
+                        attempt_count += 1;
+                        on_warning(&warning);
+                        drop(body);
+                        sleep(delay);
+                    }
+                    RetryDecision::Abort { retry_after } => {
+                        let mut body_bytes = Zeroizing::new(Vec::new());
+                        let _ = body
+                            .into_reader()
+                            .take(REMOTE_ERROR_BODY_BYTES)
+                            .read_to_end(&mut body_bytes);
+                        return Err(IngestError::Api(Box::new(auth.api_error(
+                            status,
+                            &body_bytes,
+                            retry_after,
+                        ))));
+                    }
                 }
-                Err(err) => IngestError::http(err.to_string()),
-            });
+            }
+            Err(err) => {
+                let detail = err.to_string();
+                if let Some((delay, warning)) = auth.decide_transport_retry(
+                    url,
+                    attempt_count,
+                    is_retryable_transport(&err),
+                    &detail,
+                ) {
+                    attempt_count += 1;
+                    on_warning(&warning);
+                    sleep(delay);
+                } else {
+                    return Err(IngestError::http(detail));
+                }
+            }
         }
     }
 }
@@ -186,9 +167,9 @@ fn unix_now_secs() -> u64 {
 mod tests {
     use super::*;
 
-    use ureq::http::{HeaderMap, StatusCode};
+    use ureq::http::StatusCode;
 
-    use crate::core::remote::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RemoteApiError};
+    use crate::core::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RemoteApiError, provider_token_env_vars};
     use crate::shell::testing::{MockServer, http_response};
 
     fn stream(
@@ -203,21 +184,6 @@ mod tests {
             panic!("{context}: expected Api error, got {err}");
         };
         api
-    }
-
-    #[test]
-    fn reads_rate_limit_headers_from_response() {
-        let mut headers = ureq::http::HeaderMap::new();
-        headers.insert("retry-after", "30".parse().expect("header value"));
-        headers.insert("x-ratelimit-remaining", "0".parse().expect("header value"));
-        headers.insert("x-ratelimit-reset", "123".parse().expect("header value"));
-        let parsed =
-            RateLimitHeaders::from_response(|name| headers.get(name).map(HeaderValue::as_bytes), 0);
-        assert_eq!(
-            parsed,
-            RateLimitHeaders::parse(Some(b"30"), Some(b"0"), Some(b"123"), 0)
-        );
-        assert_eq!(parsed.retry_after(), Some(Duration::from_secs(30)));
     }
 
     #[test]
@@ -431,23 +397,6 @@ mod tests {
         assert!(matches!(err, IngestError::Http(_)), "{err}");
         assert!(err.to_string().contains("HTML page"), "{err}");
         assert_eq!(server.join().len(), 1);
-    }
-
-    #[test]
-    fn reads_gitlab_unprefixed_rate_limit_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert("ratelimit-remaining", HeaderValue::from_static("0"));
-        headers.insert("ratelimit-reset", HeaderValue::from_static("1042"));
-        let parsed = RateLimitHeaders::from_response(
-            |name| headers.get(name).map(HeaderValue::as_bytes),
-            1000,
-        );
-        assert_eq!(
-            parsed,
-            RateLimitHeaders::Limited {
-                retry_after: Some(Duration::from_secs(42))
-            }
-        );
     }
 
     #[test]

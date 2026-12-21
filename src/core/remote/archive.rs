@@ -69,6 +69,18 @@ pub(crate) enum ScopedEntryKind {
     Symlink,
 }
 
+/// Classification scope for one tar entry, keeping directory/symlink probing exclusive to `--path`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TarEntryScope<'a> {
+    /// Regular entry when `--path` scoping is inactive.
+    Regular,
+    /// Regular, directory, or symlink entry when `--path` scoping is active.
+    Scoped {
+        kind: ScopedEntryKind,
+        subpath: &'a Subpath,
+    },
+}
+
 /// Outcome of normalizing and classifying one tar entry path under `--path` scoping.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TarEntry {
@@ -133,7 +145,7 @@ fn strip_subpath_prefix<'a, 'b>(
 ///
 /// Returns `Ok(None)` for ignored entries or the archive root itself, and `Err(DomainError)` on
 /// root escape (`..` past root) or embedded NUL.
-pub(crate) fn classify_regular_entry(
+fn classify_regular_entry(
     raw_bytes: &[u8],
     exclude: &ExcludePatterns,
     max_path_depth: usize,
@@ -149,7 +161,7 @@ pub(crate) fn classify_regular_entry(
 /// User exclusions and `max_path_depth` apply relative to `subpath` (for regular entries only).
 /// Returns `Err(DomainError)` on root escape (`..` past root), NUL, or when `subpath` matches a
 /// regular file or symlink entry.
-pub(crate) fn classify_scoped_entry(
+fn classify_scoped_entry(
     raw_bytes: &[u8],
     kind: ScopedEntryKind,
     subpath: &Subpath,
@@ -176,6 +188,26 @@ pub(crate) fn classify_scoped_entry(
         ),
         ScopedEntryKind::Directory => Ok(TarEntry::SubpathPresent),
         ScopedEntryKind::Symlink => Ok(TarEntry::Outside),
+    }
+}
+
+/// Normalizes and classifies one tar entry path for the given [`TarEntryScope`].
+pub(crate) fn classify_tar_entry(
+    raw_bytes: &[u8],
+    scope: TarEntryScope<'_>,
+    exclude: &ExcludePatterns,
+    max_path_depth: usize,
+) -> Result<TarEntry, DomainError> {
+    match scope {
+        TarEntryScope::Regular => {
+            match classify_regular_entry(raw_bytes, exclude, max_path_depth)? {
+                Some(candidate) => Ok(TarEntry::Candidate(candidate)),
+                None => Ok(TarEntry::Outside),
+            }
+        }
+        TarEntryScope::Scoped { kind, subpath } => {
+            classify_scoped_entry(raw_bytes, kind, subpath, exclude, max_path_depth)
+        }
     }
 }
 
@@ -630,5 +662,45 @@ mod tests {
         assert_eq!(budget.check_sparse(0).1, Ok(()));
         assert_eq!(budget.check_sparse(1).1, Err(Overrun::Decompressed));
         assert_eq!(budget.record(1).1, Err(Overrun::Decompressed));
+    }
+
+    #[test]
+    fn classify_tar_entry_dispatches_regular_and_scoped_scopes() {
+        let exclude = ExcludePatterns::default();
+        assert!(matches!(
+            classify_tar_entry(
+                b"repo-root/src/lib.rs",
+                TarEntryScope::Regular,
+                &exclude,
+                MAX_PATH_DEPTH,
+            )
+            .unwrap(),
+            TarEntry::Candidate(Candidate::Valid(_))
+        ));
+        assert_eq!(
+            classify_tar_entry(
+                b"repo-root/",
+                TarEntryScope::Regular,
+                &exclude,
+                MAX_PATH_DEPTH,
+            )
+            .unwrap(),
+            TarEntry::Outside
+        );
+
+        let subpath = Subpath::new("src").unwrap();
+        assert_eq!(
+            classify_tar_entry(
+                b"repo-root/src/",
+                TarEntryScope::Scoped {
+                    kind: ScopedEntryKind::Directory,
+                    subpath: &subpath,
+                },
+                &exclude,
+                MAX_PATH_DEPTH,
+            )
+            .unwrap(),
+            TarEntry::SubpathPresent
+        );
     }
 }

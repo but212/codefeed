@@ -85,7 +85,7 @@ pub(crate) struct FileRecord<'a> {
 }
 
 #[must_use]
-pub(crate) fn output_too_large_error<'a>(
+pub(super) fn output_too_large_error<'a>(
     max_output_size: u64,
     files: impl IntoIterator<Item = FileRecord<'a>>,
 ) -> DomainError {

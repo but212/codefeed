@@ -4,8 +4,7 @@ use std::ffi::OsString;
 use std::fmt::Display;
 use std::io::Write as _;
 
-use crate::core::cli::{CliAction, HELP, VERSION, completion_message, parse};
-use crate::core::config::OutputTarget;
+use crate::core::{CliAction, HELP, OutputTarget, VERSION, completion_message, parse};
 use crate::shell::ingest;
 use crate::shell::io::write_stderr_line;
 

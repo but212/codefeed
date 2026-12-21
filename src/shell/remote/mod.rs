@@ -5,11 +5,10 @@ mod client;
 
 use std::borrow::Cow;
 
-use crate::core::path::Subpath;
-use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::remote::{FetchPlan, REMOTE_METADATA_BODY_BYTES, parse_default_branch};
-use crate::core::selector::Collection;
-use crate::core::source::RemoteSource;
+use crate::core::{
+    Collection, ExcludePatterns, FetchPlan, Limits, REMOTE_METADATA_BODY_BYTES, RemoteSource,
+    Subpath, parse_default_branch,
+};
 use crate::shell::error::IngestError;
 
 /// Collects files from a remote repository via streaming tarball download.
@@ -60,7 +59,7 @@ mod tests {
 
     #[test]
     fn collect_handles_remote_tarball_errors_and_stream_drops() {
-        use crate::core::source::{GitRef, RemoteHost, UrlSegment};
+        use crate::core::{GitRef, RemoteHost, UrlSegment};
 
         let gz_basic = gzip_tarball(&[("repo-root/file.txt", b"hello github", EntryType::Regular)]);
         let gz_pax = gzip_tarball(&[
@@ -132,7 +131,7 @@ mod tests {
 
     #[test]
     fn collect_handles_gitlab_tarball() {
-        use crate::core::source::{GitRef, GitlabNamespace, RemoteHost, UrlSegment};
+        use crate::core::{GitRef, GitlabNamespace, RemoteHost, UrlSegment};
 
         let gz_pax_gl = gzip_tarball(&[
             ("pax_global_header", PAX_COMMENT, EntryType::XGlobalHeader),
@@ -165,7 +164,7 @@ mod tests {
 
     #[test]
     fn collect_handles_codeberg_with_explicit_and_default_ref() {
-        use crate::core::source::{GitRef, RemoteHost, UrlSegment};
+        use crate::core::{GitRef, RemoteHost, UrlSegment};
 
         let gz_cb = gzip_tarball(&[(
             "repo-trunk/src/lib.rs",

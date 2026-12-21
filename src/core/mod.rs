@@ -36,12 +36,39 @@ pub(crate) fn normalized_path(raw: &str) -> path::NormalizedPath {
     }
 }
 
-pub(crate) mod cli;
-pub(crate) mod config;
-pub(crate) mod error;
-pub(crate) mod path;
-pub(crate) mod policy;
-pub(crate) mod remote;
-pub(crate) mod render;
-pub(crate) mod selector;
-pub(crate) mod source;
+mod cli;
+mod config;
+mod error;
+mod path;
+mod policy;
+mod remote;
+mod render;
+mod selector;
+mod source;
+
+// Public library API (re-exported by crate root).
+pub use config::{DigestFormat, IngestReport, OutputTarget, RunConfig};
+pub use error::{DomainError, ErrorDetail, LimitExceededError};
+pub use path::Subpath;
+pub use policy::{ExcludePatterns, Limits};
+pub use remote::RemoteApiError;
+pub use source::{GitRef, GitlabNamespace, RemoteHost, RemoteSource, Source, UrlSegment};
+
+// Minimal runtime facade for `crate::shell`.
+pub(crate) use cli::{CliAction, HELP, VERSION, completion_message, parse};
+pub(crate) use error::sanitize_single_line;
+pub(crate) use path::{AdmittedDir, Candidate, NormalizedPath, admit_dir, classify_leaf};
+#[cfg(test)]
+pub(crate) use policy::{MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_FILE_SIZE_USIZE};
+pub(crate) use policy::{MAX_FILE_SIZE, compile_gitignore, is_ignored_by_layers};
+pub(crate) use remote::{
+    ARCHIVE_PAX_GLOBAL_BYTES, FetchPlan, MeterState, Overrun, REMOTE_ERROR_BODY_BYTES,
+    REMOTE_METADATA_BODY_BYTES, RequestAuth, RetryDecision, ScopedEntryKind, TarEntry,
+    TarEntryScope, check_response_content_type, classify_tar_entry, parse_default_branch,
+    parse_pax_comment, provider_api_base_url,
+};
+#[cfg(test)]
+pub(crate) use remote::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, provider_token_env_vars};
+pub(crate) use render::collection as render_collection;
+pub(crate) use selector::{Collection, NulFreeBuf, Selector};
+pub(crate) use source::RemoteProvider;

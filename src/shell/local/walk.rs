@@ -11,11 +11,9 @@ use std::vec;
 
 use ignore::gitignore::Gitignore;
 
-use crate::core::path::{
-    AdmittedDir, Candidate, NormalizedPath, Subpath, admit_dir, classify_leaf,
-};
-use crate::core::policy::{
-    ExcludePatterns, Limits, MAX_FILE_SIZE, compile_gitignore, is_ignored_by_layers,
+use crate::core::{
+    AdmittedDir, Candidate, ExcludePatterns, Limits, MAX_FILE_SIZE, NormalizedPath, Subpath,
+    admit_dir, classify_leaf, compile_gitignore, is_ignored_by_layers,
 };
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
@@ -39,7 +37,7 @@ fn validate_local_subpath(subpath: &Subpath) -> Result<(), IngestError> {
     Ok(())
 }
 
-/// Resolves `root` to a canonical directory path, failing with [`crate::core::error::DomainError::InvalidSource`]
+/// Resolves `root` to a canonical directory path, failing with [`crate::core::DomainError::InvalidSource`]
 /// when it cannot be resolved or is not a directory.
 pub(super) fn validate_root(root: &Path) -> Result<PathBuf, IngestError> {
     let root_display = root.display();
@@ -283,8 +281,7 @@ fn read_rules(dir: &Path) -> Result<Gitignore, IngestError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::error::DomainError;
-    use crate::core::policy::{MAX_FILE_SIZE_USIZE, MAX_PATH_DEPTH};
+    use crate::core::{DomainError, MAX_FILE_SIZE_USIZE};
     use crate::shell::testing::{TempDirGuard, symlink_file};
     use ignore::WalkBuilder;
 
@@ -498,7 +495,7 @@ mod tests {
     fn walk_enforces_depth_limit() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempDirGuard::new("walk_depth_limit")?;
         let mut deepest = root.to_path_buf();
-        for _ in 0..MAX_PATH_DEPTH {
+        for _ in 0..Limits::default().max_path_depth {
             deepest.push("d");
             fs::create_dir(&deepest)?;
         }
@@ -526,7 +523,7 @@ mod tests {
 
         let leaf = deepest.join("file.txt");
         fs::write(&leaf, "at the depth limit")?;
-        let relative = format!("{}file.txt", "d/".repeat(MAX_PATH_DEPTH));
+        let relative = format!("{}file.txt", "d/".repeat(Limits::default().max_path_depth));
         let item = walk_with(&root, None, &prune)?.next();
         assert!(matches!(
             item,
@@ -581,11 +578,10 @@ mod tests {
     #[test]
     fn directory_with_more_entries_than_the_limit_fails_before_listing_all()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::core::policy::MAX_DIR_ENTRIES;
-
+        let max_dir_entries = Limits::default().max_dir_entries;
         let root = TempDirGuard::new("walk_dir_entry_limit")?;
         // Hidden entries never become candidates, so only the listing limit can stop them.
-        for index in 0..=MAX_DIR_ENTRIES {
+        for index in 0..=max_dir_entries {
             fs::write(root.join(format!(".h{index}")), "")?;
         }
         let exclude = ExcludePatterns::default();

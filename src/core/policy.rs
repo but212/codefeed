@@ -26,7 +26,7 @@ const SENSITIVE_PREFIXES: &[&str] = &[
 
 /// Returns `true` if `file_name` matches a sensitive credentials pattern (T1).
 #[must_use]
-pub(crate) fn is_sensitive_filename(file_name: &[u8]) -> bool {
+pub(super) fn is_sensitive_filename(file_name: &[u8]) -> bool {
     let has_sensitive_prefix = SENSITIVE_PREFIXES.iter().any(|&prefix| {
         let prefix_bytes = prefix.as_bytes();
         file_name
@@ -57,22 +57,22 @@ pub(crate) const MAX_FILE_SIZE: u64 = 1024 * 1024;
 )]
 pub(crate) const MAX_FILE_SIZE_USIZE: usize = MAX_FILE_SIZE as usize;
 /// Maximum rendered digest size. Overflows return [`DomainError::OutputTooLarge`](crate::core::error::DomainError::OutputTooLarge).
-pub(crate) const MAX_OUTPUT_SIZE: u64 = 20 * 1024 * 1024;
+pub(super) const MAX_OUTPUT_SIZE: u64 = 20 * 1024 * 1024;
 /// Companion `usize` constant for [`MAX_OUTPUT_SIZE`] used in tests.
 #[cfg(test)]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "MAX_OUTPUT_SIZE fits in usize on all supported targets"
 )]
-pub(crate) const MAX_OUTPUT_SIZE_USIZE: usize = MAX_OUTPUT_SIZE as usize;
+pub(super) const MAX_OUTPUT_SIZE_USIZE: usize = MAX_OUTPUT_SIZE as usize;
 /// Maximum candidate files evaluated before candidate budget overflows.
-pub(crate) const MAX_FILE_COUNT: usize = 10_000;
+pub(super) const MAX_FILE_COUNT: usize = 10_000;
 /// Maximum directory nesting depth for local descent and classified archive files.
-pub(crate) const MAX_PATH_DEPTH: usize = 256;
+pub(super) const MAX_PATH_DEPTH: usize = 256;
 /// Maximum allowable path length in bytes. Paths exceeding this limit are skipped.
-pub(crate) const MAX_PATH_BYTES: usize = 4096;
+pub(super) const MAX_PATH_BYTES: usize = 4096;
 /// Maximum entries one local directory may list, hidden and ignored ones included. Overflow fails the run.
-pub(crate) const MAX_DIR_ENTRIES: usize = 20_000;
+pub(super) const MAX_DIR_ENTRIES: usize = 20_000;
 /// Maximum decompressed archive stream length, entry bodies included. Overflow fails the run.
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 /// Bytes one tar entry-header read may consume from the decompressed archive stream. Covers the

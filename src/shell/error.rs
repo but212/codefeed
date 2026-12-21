@@ -4,8 +4,7 @@ use std::fmt::{self, Display, Formatter};
 use std::io;
 use std::path::Path;
 
-use crate::core::error::{DomainError, ErrorDetail, sanitize_single_line};
-use crate::core::remote::RemoteApiError;
+use crate::core::{DomainError, ErrorDetail, RemoteApiError, sanitize_single_line};
 
 /// Sanitized filesystem or OS I/O failure carried by [`IngestError::Io`].
 ///
@@ -127,11 +126,14 @@ impl std::error::Error for IngestError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::remote::api_error;
+    use crate::core::{RemoteProvider, RequestAuth};
     use std::error::Error as _;
 
     #[test]
     fn display_matches_each_variant() {
+        let auth =
+            RequestAuth::resolve(RemoteProvider::Github, "https://example.invalid/", |_| None);
+        let api_err = auth.api_error(500, b"boom", None);
         let wrapped = IngestError::Domain(DomainError::usage("bad flag"));
         assert!(
             matches!(&wrapped, IngestError::Domain(DomainError::Usage(message)) if message == "bad flag"),
@@ -139,13 +141,7 @@ mod tests {
         );
         let cases: [(IngestError, String); 5] = [
             (
-                IngestError::Api(Box::new(api_error(
-                    &["GITHUB_TOKEN", "GH_TOKEN"],
-                    500,
-                    b"boom",
-                    None,
-                    false,
-                ))),
+                IngestError::Api(Box::new(api_err)),
                 "remote API error: HTTP 500: boom".into(),
             ),
             (wrapped, "bad flag".into()),

@@ -196,7 +196,7 @@ pub(crate) fn classify_leaf(
 ///
 /// Returns [`DomainError::InvalidMetadata`] when a non-ignored leaf lies beneath more than
 /// `max_path_depth` ancestor directories.
-pub(crate) fn classify_segments<'a>(
+pub(super) fn classify_segments<'a>(
     segments: impl Iterator<Item = &'a [u8]>,
     exclude: &ExcludePatterns,
     max_path_depth: usize,

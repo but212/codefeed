@@ -19,10 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use crate::core::path::NormalizedPath;
-use crate::core::path::Subpath;
-use crate::core::policy::{ExcludePatterns, Limits};
-use crate::core::selector::{Collection, NulFreeBuf, Selector};
+use crate::core::{
+    Collection, ExcludePatterns, Limits, NormalizedPath, NulFreeBuf, Selector, Subpath,
+};
 use crate::shell::error::IngestError;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
 use crate::shell::output::ResolvedFile;
@@ -445,12 +444,9 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use crate::core::{DomainError, MAX_FILE_SIZE_USIZE, normalized_path};
     #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::config::{OutputTarget, RunConfig};
-    use crate::core::error::DomainError;
-    use crate::core::policy::MAX_FILE_SIZE_USIZE;
-    #[cfg(any(windows, target_os = "macos"))]
-    use crate::core::source::Source;
+    use crate::core::{OutputTarget, RunConfig, Source};
     use crate::shell::error::IngestError;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::shell::ingest;
@@ -500,12 +496,12 @@ mod tests {
 
     fn read_candidate_default(path: &Path) -> Result<ReadOutcome, IngestError> {
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-        read_candidate(path, crate::core::policy::MAX_FILE_SIZE, &mut chunk)
+        read_candidate(path, Limits::default().max_file_size, &mut chunk)
     }
 
     fn observe_text(buf: &NulFreeBuf) -> String {
         let collection = Selector::with_limits(Limits::default())
-            .admit(crate::core::normalized_path("f.txt"))
+            .admit(normalized_path("f.txt"))
             .unwrap()
             .observe_nul_free(Some(buf))
             .unwrap()
@@ -840,7 +836,7 @@ mod tests {
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         let complete = read_body_checked(
             &mut counting,
-            crate::core::policy::MAX_FILE_SIZE,
+            Limits::default().max_file_size,
             &mut buf,
             &mut chunk,
         )?;
@@ -870,7 +866,7 @@ mod tests {
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
         assert!(read_body_checked(
             file,
-            crate::core::policy::MAX_FILE_SIZE,
+            Limits::default().max_file_size,
             &mut buf,
             &mut chunk,
         )?);
@@ -1008,7 +1004,7 @@ mod tests {
         let (job_tx, job_rx) = channel();
         let jobs = Mutex::new(job_rx);
         let (results, results_rx) = channel::<SeqSlot>();
-        let path = crate::core::normalized_path("test.txt");
+        let path = normalized_path("test.txt");
         assert!(
             job_tx
                 .send(Job {
@@ -1068,7 +1064,7 @@ mod tests {
         let res = settle(Selector::with_limits(Limits::default()), slot.kind);
         assert!(res.is_err());
 
-        let valid_path = crate::core::normalized_path("test.txt");
+        let valid_path = normalized_path("test.txt");
         let entry = WalkEntry::Valid {
             path: valid_path.clone(),
             entry_path: PathBuf::from("test.txt"),

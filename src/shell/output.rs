@@ -7,10 +7,9 @@ use std::path::{self, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::config::OutputTarget;
-use crate::core::error::DomainError;
 #[cfg(unix)]
-use crate::core::error::sanitize_single_line;
+use crate::core::sanitize_single_line;
+use crate::core::{DomainError, OutputTarget};
 use crate::shell::error::IngestError;
 #[cfg(unix)]
 use crate::shell::io::write_stderr_line;
@@ -263,7 +262,7 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
 mod tests {
     use super::*;
 
-    use crate::core::error::DomainError;
+    use crate::core::DomainError;
     use crate::shell::error::IngestError;
     use crate::shell::testing::{TempDirGuard, symlink_file};
 

@@ -50,7 +50,7 @@ impl std::error::Error for RemoteApiError {}
 /// Error for a non-success response. The message names `status`, so the code is the only source.
 /// The token hint appears only for an anonymous 403 or 429: a token that was sent is not the fix.
 #[must_use]
-pub(crate) fn api_error(
+pub(super) fn api_error(
     token_env_vars: &[&str],
     status: u16,
     body: &[u8],
@@ -79,7 +79,7 @@ pub(crate) fn api_error(
 
 /// Warning printed before retrying a transient remote failure.
 #[must_use]
-pub(crate) fn retry_warning(
+pub(super) fn retry_warning(
     provider_label: &str,
     reason: impl Display,
     attempt: u32,
@@ -122,7 +122,7 @@ const _: () = assert!(
 
 /// Rate-limit facts from one response's headers. The shell reads the raw values; this type decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RateLimitHeaders {
+pub(super) enum RateLimitHeaders {
     /// No `Retry-After` header and quota is not exhausted.
     NotLimited,
     /// `Retry-After` was present or quota was exhausted, with an optional resolved wait.
@@ -147,7 +147,7 @@ impl RateLimitHeaders {
     /// Parses raw header bytes against `now_secs`, where `None` means the header was absent.
     /// A present but non-UTF-8 `Retry-After` still marks the response rate-limited with no delay.
     #[must_use]
-    pub(crate) fn parse(
+    fn parse(
         retry_after: Option<&[u8]>,
         remaining: Option<&[u8]>,
         reset: Option<&[u8]>,
@@ -187,7 +187,7 @@ impl RateLimitHeaders {
 
     /// Delay before retrying. `Retry-After` wins; otherwise the reset epoch counts only once quota is exhausted.
     #[must_use]
-    pub(crate) const fn retry_after(self) -> Option<Duration> {
+    pub(super) const fn retry_after(self) -> Option<Duration> {
         match self {
             Self::Limited { retry_after } => retry_after,
             Self::NotLimited => None,
@@ -197,7 +197,7 @@ impl RateLimitHeaders {
     /// Resolves rate-limit headers from an HTTP response header lookup, preferring `x-ratelimit-*`
     /// over GitLab's unprefixed `ratelimit-*`.
     #[must_use]
-    pub(crate) fn from_response<'a>(
+    pub(super) fn from_response<'a>(
         lookup: impl Fn(&str) -> Option<&'a [u8]>,
         now_secs: u64,
     ) -> Self {
@@ -211,7 +211,7 @@ impl RateLimitHeaders {
 
 /// Outcome of a single HTTP attempt used to decide whether to retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequestOutcome {
+pub(super) enum RequestOutcome {
     /// Server responded with an HTTP status code and parsed rate-limit headers.
     HttpStatus {
         status: u16,
@@ -223,7 +223,7 @@ pub(crate) enum RequestOutcome {
 
 /// Returns the backoff delay if `outcome` at zero-based `attempt` should be retried, or `None` to fail.
 #[must_use]
-pub(crate) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> Option<Duration> {
+pub(super) const fn next_retry_delay(attempt: u32, outcome: &RequestOutcome) -> Option<Duration> {
     let (retryable, server_delay) = match outcome {
         RequestOutcome::HttpStatus { status, rate_limit } => (
             is_retryable_status(*status, !matches!(rate_limit, RateLimitHeaders::NotLimited)),
