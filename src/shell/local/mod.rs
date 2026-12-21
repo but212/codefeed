@@ -25,6 +25,7 @@ use crate::core::policy::{ExcludePatterns, Limits};
 use crate::core::selector::{Collection, NulFreeBuf, Selector};
 use crate::shell::error::IngestError;
 use crate::shell::local::walk::{Walk, WalkEntry, validate_root};
+use crate::shell::output::ResolvedFile;
 
 /// Maximum in-flight sequence span `[next_seq, next_seq + limit)` in the local pipeline.
 const LOCAL_CHANNEL_CAPACITY: usize = 64;
@@ -72,7 +73,7 @@ impl SequenceWindow {
     fn advance(&self, next_seq: usize) {
         let mut guard = self.next_seq.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = next_seq;
-        self.changed.notify_all();
+        self.changed.notify_one();
     }
 
     /// Closes the window on abort or completion so a blocked producer wakes immediately.
@@ -98,14 +99,14 @@ fn repo_name(root: &Path) -> &str {
 pub(super) fn collect(
     root: &Path,
     subpath: Option<&Subpath>,
-    output: Option<&Path>,
+    output: Option<&ResolvedFile>,
     exclude: &ExcludePatterns,
     limits: Limits,
 ) -> Result<Collection, IngestError> {
     let canonical_root = validate_root(root)?;
     let label = repo_name(&canonical_root).to_string();
     let window = SequenceWindow::new(LOCAL_CHANNEL_CAPACITY);
-    let walker = Walk::new(
+    let mut walker = Walk::new(
         &canonical_root,
         subpath,
         output,
@@ -113,64 +114,89 @@ pub(super) fn collect(
         &window.closed,
         limits,
     )?;
-    let (job_tx, job_rx) = channel::<Job>();
-    let jobs = Mutex::new(job_rx);
-    let (result_tx, result_rx) = channel::<SeqSlot>();
     let max_file_size = limits.max_file_size;
     let worker_count =
         std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_LOCAL_WORKERS));
-    let selector = std::thread::scope(|s| {
-        let jobs = &jobs;
-        let window = &window;
-        for _ in 0..worker_count {
-            let results = result_tx.clone();
+    let selector = if worker_count <= 1 {
+        let mut chunk = Vec::new();
+        walker.try_fold(
+            Selector::with_limits(limits),
+            |selector, entry| -> Result<Selector, IngestError> {
+                match entry? {
+                    WalkEntry::Unstorable => Ok(selector.admit_unstorable()),
+                    WalkEntry::Valid { path, entry_path } => {
+                        if chunk.is_empty() {
+                            chunk.resize(READ_CHUNK_BYTES, 0);
+                        }
+                        let outcome = read_candidate(&entry_path, max_file_size, &mut chunk)?;
+                        apply_read(selector, path, outcome)
+                    }
+                }
+            },
+        )?
+    } else {
+        let (job_tx, job_rx) = channel::<Job>();
+        let jobs = Mutex::new(job_rx);
+        let (result_tx, result_rx) = channel::<SeqSlot>();
+        std::thread::scope(|s| {
+            struct CloseOnDrop<'a>(&'a SequenceWindow);
+            impl Drop for CloseOnDrop<'_> {
+                fn drop(&mut self) {
+                    self.0.close();
+                }
+            }
+            let _close_window = CloseOnDrop(&window);
+            let jobs = &jobs;
+            let window = &window;
+            for _ in 0..worker_count {
+                let results = result_tx.clone();
+                s.spawn(move || {
+                    struct CloseOnPanic<'a>(&'a SequenceWindow);
+                    impl Drop for CloseOnPanic<'_> {
+                        fn drop(&mut self) {
+                            if std::thread::panicking() {
+                                self.0.close();
+                            }
+                        }
+                    }
+                    let _guard = CloseOnPanic(window);
+                    run_worker(jobs, &window.closed, &results, |path, chunk| {
+                        read_candidate(path, max_file_size, chunk)
+                    });
+                });
+            }
+            // Senders move into the producer, so they drop before the workers are joined.
             s.spawn(move || {
-                struct CloseOnPanic<'a>(&'a SequenceWindow);
-                impl Drop for CloseOnPanic<'_> {
-                    fn drop(&mut self) {
-                        if std::thread::panicking() {
-                            self.0.close();
+                let jobs = job_tx;
+                let results = result_tx;
+                for (seq, entry) in walker.enumerate() {
+                    if !window.acquire(seq) {
+                        break;
+                    }
+                    if let Some(slot) = dispatch(entry, &jobs, seq) {
+                        let fatal = matches!(slot.kind, SlotKind::Failed(_));
+                        if results.send(slot).is_err() || fatal {
+                            break;
                         }
                     }
                 }
-                let _guard = CloseOnPanic(window);
-                run_worker(jobs, &window.closed, &results, |path, chunk| {
-                    read_candidate(path, max_file_size, chunk)
-                });
             });
-        }
-        // Senders move into the producer, so they drop before the workers are joined.
-        s.spawn(move || {
-            let jobs = job_tx;
-            let results = result_tx;
-            for (seq, entry) in walker.enumerate() {
-                if !window.acquire(seq) {
-                    break;
-                }
-                if let Some(slot) = dispatch(entry, &jobs, seq) {
-                    let fatal = matches!(slot.kind, SlotKind::Failed(_));
-                    if results.send(slot).is_err() || fatal {
-                        break;
-                    }
-                }
-            }
-        });
 
-        // Consuming `result_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
-        // disconnecting the result channel on early error and unblocking the producer/workers.
-        let mut next_seq = 0;
-        let mut pending = std::collections::BTreeMap::new();
-        let result: Result<Selector, IngestError> =
-            result_rx
-                .into_iter()
-                .try_fold(Selector::with_limits(limits), |selector, slot| {
-                    let updated = settle_ordered(selector, slot, &mut next_seq, &mut pending)?;
-                    window.advance(next_seq);
-                    Ok(updated)
-                });
-        window.close();
-        result
-    })?;
+            // Consuming `result_rx` via `into_iter` drops the receiver as soon as `try_fold` exits,
+            // disconnecting the result channel on early error and unblocking the producer/workers.
+            let mut next_seq = 0;
+            let mut pending = std::collections::BTreeMap::new();
+            let result: Result<Selector, IngestError> =
+                result_rx
+                    .into_iter()
+                    .try_fold(Selector::with_limits(limits), |selector, slot| {
+                        let updated = settle_ordered(selector, slot, &mut next_seq, &mut pending)?;
+                        window.advance(next_seq);
+                        Ok(updated)
+                    });
+            result
+        })?
+    };
 
     Ok(selector.finish(label, None, subpath.cloned())?)
 }
@@ -205,8 +231,8 @@ enum SlotKind {
     Unstorable,
     /// Fatal walk, dispatch, or worker error.
     Failed(IngestError),
-    /// Successful worker outcome for `seq`.
-    Outcome {
+    /// Regular-file read outcome for `seq`.
+    Read {
         path: NormalizedPath,
         outcome: ReadOutcome,
     },
@@ -237,9 +263,10 @@ fn dispatch(
             if jobs.send(job).is_err() {
                 return Some(SeqSlot {
                     seq,
-                    kind: SlotKind::Failed(IngestError::Io(io::Error::other(
-                        "local read worker stopped",
-                    ))),
+                    kind: SlotKind::Failed(IngestError::sanitized_io(
+                        io::ErrorKind::Other,
+                        "local read worker stopped".into(),
+                    )),
                 });
             }
             None
@@ -256,8 +283,8 @@ fn run_worker(
     results: &Sender<SeqSlot>,
     read: impl Fn(&Path, &mut [u8]) -> Result<ReadOutcome, IngestError>,
 ) {
-    // Reused across every job on this worker thread to avoid per-file heap allocations and large stack frames.
-    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    // Reused across every job on this worker thread; allocated lazily on the first non-aborted job.
+    let mut chunk = Vec::new();
     loop {
         // The statement drops the receiver lock before any file I/O.
         let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
@@ -265,8 +292,11 @@ fn run_worker(
         if aborted.load(Ordering::Relaxed) {
             continue;
         }
+        if chunk.is_empty() {
+            chunk.resize(READ_CHUNK_BYTES, 0);
+        }
         let kind = match read(&job.entry_path, &mut chunk) {
-            Ok(outcome) => SlotKind::Outcome {
+            Ok(outcome) => SlotKind::Read {
                 path: job.path,
                 outcome,
             },
@@ -297,18 +327,25 @@ fn settle_ordered(
     Ok(selector)
 }
 
+/// Applies one candidate's read outcome to `selector`.
+fn apply_read(
+    selector: Selector,
+    path: NormalizedPath,
+    outcome: ReadOutcome,
+) -> Result<Selector, IngestError> {
+    match outcome {
+        ReadOutcome::NotRegular => Ok(selector),
+        ReadOutcome::Skipped => Ok(selector.admit(path)?.observe(None)?),
+        ReadOutcome::Bytes(bytes) => Ok(selector.admit(path)?.observe_nul_free(Some(&bytes))?),
+    }
+}
+
 /// Settles one in-order slot's candidate into `selector`.
 fn settle(selector: Selector, kind: SlotKind) -> Result<Selector, IngestError> {
     match kind {
         SlotKind::Failed(error) => Err(error),
         SlotKind::Unstorable => Ok(selector.admit_unstorable()),
-        SlotKind::Outcome { path, outcome } => match outcome {
-            ReadOutcome::NotRegular => Ok(selector),
-            ReadOutcome::Skipped => Ok(selector.admit(path)?.observe(None)?),
-            ReadOutcome::Bytes(bytes) => {
-                Ok(selector.admit(path)?.observe_nul_free(Some(&bytes))?)
-            }
-        },
+        SlotKind::Read { path, outcome } => apply_read(selector, path, outcome),
     }
 }
 
@@ -337,19 +374,22 @@ fn read_candidate(
     if meta.len() > max_file_size {
         return Ok(ReadOutcome::Skipped);
     }
-    let capacity = usize::try_from(meta.len()).unwrap_or(0);
+
+    let map_body_io_err = |err: &io::Error| match err {
+        err if err.kind() == io::ErrorKind::IsADirectory => Ok(ReadOutcome::NotRegular),
+        err if is_unavailable_file(err) => Ok(ReadOutcome::Skipped),
+        err => Err(IngestError::io_at(entry_path, err)),
+    };
 
     let mut file = match fs::File::open(entry_path) {
         Ok(f) => f,
-        Err(err) if is_unavailable_file(&err) => return Ok(ReadOutcome::Skipped),
-        Err(err) => return Err(IngestError::io_at(entry_path, &err)),
+        Err(err) => return map_body_io_err(&err),
     };
-    let mut buf = NulFreeBuf::with_capacity(capacity);
+    let mut buf = NulFreeBuf::with_capacity(0);
     match read_body_checked(&mut file, max_file_size, &mut buf, chunk) {
         Ok(true) => Ok(ReadOutcome::Bytes(buf)),
         Ok(false) => Ok(ReadOutcome::Skipped),
-        Err(err) if is_unavailable_file(&err) => Ok(ReadOutcome::Skipped),
-        Err(err) => Err(IngestError::io_at(entry_path, &err)),
+        Err(err) => map_body_io_err(&err),
     }
 }
 
@@ -408,7 +448,6 @@ mod tests {
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::config::{OutputTarget, RunConfig};
     use crate::core::error::DomainError;
-    use crate::core::path::{AdmittedDir, Candidate, classify_leaf};
     use crate::core::policy::MAX_FILE_SIZE_USIZE;
     #[cfg(any(windows, target_os = "macos"))]
     use crate::core::source::Source;
@@ -668,8 +707,8 @@ mod tests {
         let dir = root.to_path_buf();
         let err = run_with_timeout(move || collect_default(&dir)).unwrap_err();
         assert!(
-            matches!(&err, IngestError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidInput),
-            "expected IngestError::Io with ErrorKind::InvalidInput, got: {err:?}"
+            matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(_))),
+            "expected DomainError::InvalidMetadata, got: {err:?}"
         );
         assert!(err.to_string().contains(".gitignore"), "got: {err}");
         Ok(())
@@ -931,9 +970,10 @@ mod tests {
             };
             collect(&root, None, None, &ExcludePatterns::default(), limits)
         };
-        assert!(
-            matches!(run(false), Err(IngestError::Io(err)) if err.kind() == io::ErrorKind::InvalidData)
-        );
+        assert!(matches!(
+            run(false),
+            Err(IngestError::Domain(DomainError::InvalidMetadata(_)))
+        ));
         assert!(matches!(
             run(true),
             Err(IngestError::Domain(DomainError::CandidateLimitExceeded(_)))
@@ -987,7 +1027,7 @@ mod tests {
             results_rx.recv(),
             Ok(SeqSlot {
                 seq: 0,
-                kind: SlotKind::Outcome {
+                kind: SlotKind::Read {
                     outcome: ReadOutcome::NotRegular,
                     ..
                 },
@@ -1022,20 +1062,13 @@ mod tests {
         let (job_tx, job_rx) = channel();
         drop(job_rx);
 
-        let walk_err = IngestError::Io(io::Error::other("walk failed"));
+        let walk_err = IngestError::sanitized_io(io::ErrorKind::Other, "walk failed".into());
         let slot = dispatch(Err(walk_err), &job_tx, 0).expect("error entry has a slot");
         assert!(matches!(slot.kind, SlotKind::Failed(_)));
         let res = settle(Selector::with_limits(Limits::default()), slot.kind);
         assert!(res.is_err());
 
-        let Ok(Some(Candidate::Valid(valid_path))) = classify_leaf(
-            &AdmittedDir::root(),
-            b"test.txt",
-            &ExcludePatterns::default(),
-            crate::core::policy::MAX_PATH_DEPTH,
-        ) else {
-            unreachable!();
-        };
+        let valid_path = crate::core::normalized_path("test.txt");
         let entry = WalkEntry::Valid {
             path: valid_path.clone(),
             entry_path: PathBuf::from("test.txt"),
@@ -1054,7 +1087,7 @@ mod tests {
             selector,
             SeqSlot {
                 seq: 2,
-                kind: SlotKind::Outcome {
+                kind: SlotKind::Read {
                     path: valid_path.clone(),
                     outcome: ReadOutcome::Skipped,
                 },
@@ -1080,8 +1113,8 @@ mod tests {
             selector,
             SeqSlot {
                 seq: 1,
-                kind: SlotKind::Outcome {
-                    path: valid_path.clone(),
+                kind: SlotKind::Read {
+                    path: valid_path,
                     outcome: ReadOutcome::NotRegular,
                 },
             },
@@ -1102,7 +1135,10 @@ mod tests {
             Selector::with_limits(Limits::default()),
             SeqSlot {
                 seq: 0,
-                kind: SlotKind::Failed(IngestError::Io(io::Error::other("boom"))),
+                kind: SlotKind::Failed(IngestError::sanitized_io(
+                    io::ErrorKind::Other,
+                    "boom".into(),
+                )),
             },
             &mut next_seq,
             &mut pending,

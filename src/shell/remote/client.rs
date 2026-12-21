@@ -28,7 +28,7 @@ const MAX_ARCHIVE_SECS: u64 = 300;
 
 const _: () = assert!(REMOTE_TIMEOUT_SECS <= MAX_ARCHIVE_SECS);
 
-fn build_agent() -> Agent {
+pub(super) fn build_agent() -> Agent {
     let tls = TlsConfig::builder().root_certs(RootCerts::WebPki).build();
     let config = Agent::config_builder()
         .user_agent(REMOTE_USER_AGENT)
@@ -45,28 +45,43 @@ fn build_agent() -> Agent {
 }
 
 /// Downloads up to `max_bytes` from `url` using the same retry and origin policy as [`stream_url`].
-/// Returns `Ok(None)` when the response body exceeds `max_bytes`.
 pub(super) fn fetch_bytes(
+    agent: &Agent,
     provider: RemoteProvider,
     url: &str,
     max_bytes: u64,
-) -> Result<Option<Vec<u8>>, IngestError> {
-    let reader = stream_url(provider, url)?;
+) -> Result<Vec<u8>, IngestError> {
+    let reader = stream_url(agent, provider, url)?;
     let mut buf = Vec::new();
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     read_capped(reader, max_bytes, &mut buf).map_err(|err| IngestError::http(err.to_string()))?;
     if buf.len() > cap {
-        return Ok(None);
+        return Err(IngestError::invalid_metadata(
+            "remote repository metadata exceeds size limit",
+        ));
     }
-    Ok(Some(buf))
+    Ok(buf)
 }
 
 /// Opens a response stream for `url`, retrying request failures according to the core policy.
 pub(super) fn stream_url(
+    agent: &Agent,
     provider: RemoteProvider,
     url: &str,
 ) -> Result<impl Read + Send + use<>, IngestError> {
-    let agent = build_agent();
+    stream_url_with(agent, provider, url, &mut thread::sleep, &mut |msg| {
+        write_stderr_line(msg)
+    })
+}
+
+/// Opens a response stream for `url` with injectable sleep and warning sink.
+fn stream_url_with(
+    agent: &Agent,
+    provider: RemoteProvider,
+    url: &str,
+    sleep: &mut dyn FnMut(Duration),
+    on_warning: &mut dyn FnMut(&str),
+) -> Result<impl Read + Send + use<>, IngestError> {
     let mut attempt_count = 0_u32;
     let auth = RequestAuth::resolve(provider, url, |k| env::var(k).ok().map(Zeroizing::new));
     loop {
@@ -126,9 +141,9 @@ pub(super) fn stream_url(
                     delay,
                 ),
             };
-            write_stderr_line(&message);
+            on_warning(&message);
             drop(attempt);
-            thread::sleep(delay);
+            sleep(delay);
         } else {
             return Err(match attempt {
                 Ok((resp, rate_limit)) => {
@@ -176,6 +191,13 @@ mod tests {
     use crate::core::remote::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, RemoteApiError};
     use crate::shell::testing::{MockServer, http_response};
 
+    fn stream(
+        provider: RemoteProvider,
+        url: &str,
+    ) -> Result<impl Read + Send + use<>, IngestError> {
+        stream_url(&build_agent(), provider, url)
+    }
+
     fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
         let IngestError::Api(api) = err else {
             panic!("{context}: expected Api error, got {err}");
@@ -219,7 +241,7 @@ mod tests {
                     body.as_bytes(),
                 )
             });
-            let Err(err) = stream_url(RemoteProvider::Github, &server.url("/test")) else {
+            let Err(err) = stream(RemoteProvider::Github, &server.url("/test")) else {
                 panic!("{value}: expected the original rate-limit error");
             };
             let api = expect_api_error(&err, value);
@@ -272,11 +294,21 @@ mod tests {
             });
 
             let url = server.url("/test");
-            let mut reader = stream_url(RemoteProvider::Github, &url)
-                .unwrap_or_else(|err| panic!("{case}: stream_url should succeed on retry: {err}"));
+            let mut sleeps = Vec::new();
+            let mut warnings = Vec::new();
+            let mut reader = stream_url_with(
+                &build_agent(),
+                RemoteProvider::Github,
+                &url,
+                &mut |delay| sleeps.push(delay),
+                &mut |warning| warnings.push(warning.to_string()),
+            )
+            .unwrap_or_else(|err| panic!("{case}: stream_url should succeed on retry: {err}"));
             let mut body = String::new();
             reader.read_to_string(&mut body).expect("read body");
             assert_eq!(body, "success", "{case}");
+            assert_eq!(sleeps.len(), 1, "{case}");
+            assert_eq!(warnings.len(), 1, "{case}");
 
             assert_eq!(server.join().len(), 2, "{case}");
         }
@@ -321,7 +353,7 @@ mod tests {
             let server = MockServer::spawn(1, move |_index, _req, _port| response.clone());
 
             let url = server.url("/test");
-            let Err(err) = stream_url(RemoteProvider::Github, &url) else {
+            let Err(err) = stream(RemoteProvider::Github, &url) else {
                 panic!("{case}: expected error");
             };
             let api = expect_api_error(&err, case);
@@ -353,7 +385,7 @@ mod tests {
         });
 
         let url = server.url("/test");
-        let Err(err) = stream_url(RemoteProvider::Github, &url) else {
+        let Err(err) = stream(RemoteProvider::Github, &url) else {
             panic!("expected error");
         };
         let api = expect_api_error(&err, "max budget");
@@ -379,7 +411,7 @@ mod tests {
         let server = MockServer::spawn(1, |_index, _req, _port| b"NOT_HTTP/1.1\r\n\r\n".to_vec());
 
         let url = server.url("/test");
-        assert!(stream_url(RemoteProvider::Github, &url).is_err());
+        assert!(stream(RemoteProvider::Github, &url).is_err());
 
         assert_eq!(server.join().len(), 1);
     }
@@ -393,7 +425,7 @@ mod tests {
                 b"<html>Sign in</html>",
             )
         });
-        let Err(err) = stream_url(RemoteProvider::Gitlab, &server.url("/archive.tar.gz")) else {
+        let Err(err) = stream(RemoteProvider::Gitlab, &server.url("/archive.tar.gz")) else {
             panic!("expected HTML response to fail");
         };
         assert!(matches!(err, IngestError::Http(_)), "{err}");

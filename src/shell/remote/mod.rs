@@ -22,24 +22,23 @@ pub(super) fn collect(
 ) -> Result<Collection, IngestError> {
     let provider = target.provider();
     let reference = target.reference.as_deref();
+    let agent = client::build_agent();
     let (url, effective_ref): (String, Option<Cow<'_, str>>) =
         match FetchPlan::for_source(target, api_base, subpath) {
             FetchPlan::Archive(url) => (url, reference.map(Cow::Borrowed)),
             FetchPlan::ResolveDefaultBranch(pending) => {
                 let bytes = client::fetch_bytes(
+                    &agent,
                     provider,
                     pending.metadata_url(),
                     REMOTE_METADATA_BODY_BYTES,
-                )?
-                .ok_or_else(|| {
-                    IngestError::invalid_metadata("remote repository metadata exceeds size limit")
-                })?;
+                )?;
                 let branch = (*parse_default_branch(&bytes)?).to_owned();
                 let url = pending.into_archive_url(&branch);
                 (url, Some(Cow::Owned(branch)))
             }
         };
-    let reader = client::stream_url(provider, &url)?;
+    let reader = client::stream_url(&agent, provider, &url)?;
     let label = target.repo_url();
     archive::collect(
         reader,
@@ -54,7 +53,9 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell::testing::{MockServer, gzip_tarball, http_response, tarball_response};
+    use crate::shell::testing::{
+        MockServer, PAX_COMMENT, gzip_tarball, http_response, tarball_response,
+    };
     use tar::EntryType;
 
     #[test]
@@ -63,11 +64,7 @@ mod tests {
 
         let gz_basic = gzip_tarball(&[("repo-root/file.txt", b"hello github", EntryType::Regular)]);
         let gz_pax = gzip_tarball(&[
-            (
-                "pax_global_header",
-                b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n",
-                EntryType::XGlobalHeader,
-            ),
+            ("pax_global_header", PAX_COMMENT, EntryType::XGlobalHeader),
             ("repo-root/src/main.rs", b"fn main() {}", EntryType::Regular),
             ("repo-root/app.log", b"ignored log", EntryType::Regular),
         ]);
@@ -114,10 +111,14 @@ mod tests {
         };
         assert!(matches!(api_err, IngestError::Api(_)), "{api_err}");
 
-        let Err(http_err) = collect_remote(&server, &gh(None), &ExcludePatterns::default()) else {
+        let Err(archive_err) = collect_remote(&server, &gh(None), &ExcludePatterns::default())
+        else {
             panic!("expected mid-body stream drop to fail");
         };
-        assert!(matches!(http_err, IngestError::Http(_)), "{http_err}");
+        assert!(
+            matches!(archive_err, IngestError::Archive(_)),
+            "{archive_err}"
+        );
 
         let requests = server.join();
         assert_eq!(requests.len(), 4);
@@ -134,11 +135,7 @@ mod tests {
         use crate::core::source::{GitRef, GitlabNamespace, RemoteHost, UrlSegment};
 
         let gz_pax_gl = gzip_tarball(&[
-            (
-                "pax_global_header",
-                b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n",
-                EntryType::XGlobalHeader,
-            ),
+            ("pax_global_header", PAX_COMMENT, EntryType::XGlobalHeader),
             ("repo-root/src/main.rs", b"fn main() {}", EntryType::Regular),
             ("repo-root/app.log", b"ignored log", EntryType::Regular),
         ]);

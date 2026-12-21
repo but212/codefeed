@@ -159,7 +159,7 @@ mod tests {
                 let server = MockServer::spawn(1, move |_index, _req, _port| tarball_response(&gz));
                 let result = ingest_from(&config, Some(&server.url("")));
                 server.join();
-                assert!(matches!(result, Err(IngestError::Http(_))), "{result:?}");
+                assert!(matches!(result, Err(IngestError::Archive(_))), "{result:?}");
                 if let Some(contents) = previous {
                     assert_eq!(fs::read_to_string(&output)?, contents);
                     fs::remove_file(&output)?;

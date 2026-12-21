@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -25,6 +25,9 @@ pub(super) fn symlink_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Sample PAX global header record encoding a 40-hex commit SHA.
+pub(super) const PAX_COMMENT: &[u8] = b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
+
 /// Builds a gzipped tarball by letting `fill` append entries, for cases that need raw entry headers.
 pub(super) fn gzip_archive(fill: impl FnOnce(&mut Builder<&mut GzEncoder<Vec<u8>>>)) -> Vec<u8> {
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
@@ -36,16 +39,26 @@ pub(super) fn gzip_archive(fill: impl FnOnce(&mut Builder<&mut GzEncoder<Vec<u8>
     gz.finish().unwrap()
 }
 
+/// Appends one tar entry with default mode `0o644` and a computed GNU header checksum.
+pub(super) fn append_entry<W: Write>(
+    tar: &mut Builder<W>,
+    path: impl AsRef<Path>,
+    body: &[u8],
+    entry_type: EntryType,
+) {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(entry_type);
+    header.set_size(body.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar.append_data(&mut header, path, body).unwrap();
+}
+
 /// Builds a gzipped tarball from `(path, content, entry type)` triples.
 pub(super) fn gzip_tarball(entries: &[(&str, &[u8], EntryType)]) -> Vec<u8> {
     gzip_archive(|tar| {
         for &(name, content, entry_type) in entries {
-            let mut header = tar::Header::new_gnu();
-            header.set_entry_type(entry_type);
-            header.set_size(content.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            tar.append_data(&mut header, name, content).unwrap();
+            append_entry(tar, name, content, entry_type);
         }
     })
 }
@@ -84,14 +97,27 @@ impl MockServer {
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
         let port = listener.local_addr().expect("local addr").port();
+        listener.set_nonblocking(true).expect("set nonblocking");
 
         let handle = thread::spawn(move || {
             let mut recorded = Vec::new();
+            let accept_timeout = Duration::from_secs(5);
 
             for index in 0..expected_connections {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    break;
+                let deadline = Instant::now() + accept_timeout;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return recorded;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => return recorded,
+                    }
                 };
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
 
                 let mut req_buf = Vec::new();

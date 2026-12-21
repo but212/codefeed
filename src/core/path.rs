@@ -14,22 +14,23 @@ use crate::core::policy::{ExcludePatterns, MAX_PATH_BYTES, is_sensitive_filename
 pub struct Subpath(String);
 
 impl Subpath {
-    /// Creates a validated relative subpath, collapsing empty and `.` segments (including trailing `/`).
+    /// Creates a validated relative subpath, normalizing `\` separators to `/` and collapsing empty
+    /// and `.` segments (including trailing `/` or `\`).
     ///
     /// # Errors
     ///
-    /// Returns [`DomainError::InvalidSource`] if `value` is empty, absolute (starts with `/`),
-    /// contains `\`, NUL, or ASCII control characters, or contains `..` segments.
+    /// Returns [`DomainError::InvalidSource`] if `value` is empty, absolute (starts with `/` or
+    /// `\`), contains NUL or ASCII control characters, or contains `..` segments.
     pub fn new(value: impl Into<String>) -> Result<Self, DomainError> {
         let raw = value.into();
-        if raw.starts_with('/') || raw.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7F) {
+        if raw.starts_with(['/', '\\']) || raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
             return Err(DomainError::invalid_source(
-                "--path must be a relative slash-separated path without control characters",
+                "--path must be a relative path without control characters",
             ));
         }
         let mut segments = Vec::new();
         let mut needs_normalize = false;
-        for seg in raw.split('/') {
+        for seg in raw.split(['/', '\\']) {
             if seg == ".." {
                 return Err(DomainError::invalid_source("invalid --path subpath"));
             }
@@ -42,7 +43,7 @@ impl Subpath {
         if segments.is_empty() {
             return Err(DomainError::invalid_source("invalid --path subpath"));
         }
-        if needs_normalize {
+        if needs_normalize || raw.contains('\\') {
             Ok(Self(segments.join("/")))
         } else {
             Ok(Self(raw))
@@ -224,6 +225,12 @@ mod tests {
         assert_eq!(&*Subpath::new("crates/core").unwrap(), "crates/core");
         assert_eq!(&*Subpath::new("crates/core/").unwrap(), "crates/core");
         assert_eq!(&*Subpath::new("./crates//./core/").unwrap(), "crates/core");
+        assert_eq!(&*Subpath::new(r".\src\shell").unwrap(), "src/shell");
+        assert_eq!(&*Subpath::new(r"crates\\core\").unwrap(), "crates/core");
+        assert_eq!(
+            &*Subpath::new(r"crates/sub\core").unwrap(),
+            "crates/sub/core"
+        );
         assert_eq!(&*Subpath::new("my dir/sub").unwrap(), "my dir/sub");
         assert_eq!(
             Subpath::new("a/b/c")
@@ -251,8 +258,11 @@ mod tests {
             "crates/../core",
             "crates/..",
             "a/../../b",
+            r"crates\..\core",
             "/crates/core",
-            "crates\\core",
+            r"\crates\core",
+            r"\",
+            r".\.",
             "crates\0core",
             "crates\ncore",
             "crates\x7fcore",

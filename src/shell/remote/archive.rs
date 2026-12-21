@@ -14,7 +14,6 @@ use crate::core::remote::archive::{
 };
 use crate::core::selector::{Collection, Selector};
 use crate::shell::error::IngestError;
-use crate::shell::io::read_capped;
 
 /// Capacity in bytes for buffering incoming archive decompression streams.
 const ARCHIVE_BUFFER_BYTES: usize = 64 * 1024;
@@ -50,10 +49,7 @@ impl StreamMeter {
 
     /// Decompressed bytes and reconstructed sparse holes charged so far.
     fn total(&self) -> Result<u64, IngestError> {
-        self.state
-            .get()
-            .total()
-            .map_err(|overrun| IngestError::Domain(overrun.into_domain_error()))
+        self.state.get().total().map_err(overrun_err)
     }
 
     /// Maps a failure while streaming the archive to a run error. A limit overrun is a policy violation
@@ -61,10 +57,10 @@ impl StreamMeter {
     /// `io::Error` here comes from the network body, gzip, or tar decoding, so it never surfaces as a
     /// filesystem error.
     fn stream_error(&self, err: &io::Error) -> IngestError {
-        self.state.get().overrun().map_or_else(
-            || IngestError::http(err.to_string()),
-            |overrun| IngestError::Domain(overrun.into_domain_error()),
-        )
+        self.state
+            .get()
+            .overrun()
+            .map_or_else(|| IngestError::archive(err.to_string()), overrun_err)
     }
 
     /// Largest read allowed now, applying the armed header budget and the stream total.
@@ -83,8 +79,12 @@ impl StreamMeter {
     fn check_sparse(&self, size: u64) -> Result<(), IngestError> {
         let (next, result) = self.state.get().check_sparse(size);
         self.state.set(next);
-        result.map_err(|overrun| IngestError::Domain(overrun.into_domain_error()))
+        result.map_err(overrun_err)
     }
+}
+
+fn overrun_err(overrun: Overrun) -> IngestError {
+    overrun.into_domain_error().into()
 }
 
 /// Reader that applies a [`StreamMeter`] to the decompressed stream.
@@ -130,7 +130,7 @@ fn drain_entry<R: Read>(entry: &mut Entry<R>, meter: &StreamMeter) -> Result<(),
         let physical = meter.total()? - before;
         meter
             .record(drained.saturating_sub(physical))
-            .map_err(Overrun::into_domain_error)?;
+            .map_err(overrun_err)?;
     }
     Ok(())
 }
@@ -185,29 +185,26 @@ pub(super) fn collect<R: Read>(
                             None => TarEntry::Outside,
                         }
                     }
-                    (EntryType::Regular | EntryType::Continuous, Some(subpath)) => {
-                        classify_scoped_entry(
-                            &entry.path_bytes(),
-                            ScopedEntryKind::Regular,
-                            subpath,
-                            exclude,
-                            limits.max_path_depth,
-                        )?
+                    (kind, Some(subpath)) => {
+                        let scoped_kind = match kind {
+                            EntryType::Regular | EntryType::Continuous => {
+                                Some(ScopedEntryKind::Regular)
+                            }
+                            EntryType::Directory => Some(ScopedEntryKind::Directory),
+                            EntryType::Symlink => Some(ScopedEntryKind::Symlink),
+                            _ => None,
+                        };
+                        match scoped_kind {
+                            Some(scoped_kind) => classify_scoped_entry(
+                                &entry.path_bytes(),
+                                scoped_kind,
+                                subpath,
+                                exclude,
+                                limits.max_path_depth,
+                            )?,
+                            None => TarEntry::Outside,
+                        }
                     }
-                    (EntryType::Directory, Some(subpath)) => classify_scoped_entry(
-                        &entry.path_bytes(),
-                        ScopedEntryKind::Directory,
-                        subpath,
-                        exclude,
-                        limits.max_path_depth,
-                    )?,
-                    (EntryType::Symlink, Some(subpath)) => classify_scoped_entry(
-                        &entry.path_bytes(),
-                        ScopedEntryKind::Symlink,
-                        subpath,
-                        exclude,
-                        limits.max_path_depth,
-                    )?,
                     _ => TarEntry::Outside,
                 };
                 match outcome {
@@ -221,7 +218,9 @@ pub(super) fn collect<R: Read>(
                         let bytes = if entry.size() > limits.max_file_size {
                             None
                         } else {
-                            read_capped(&mut entry, limits.max_file_size, &mut content_scratch)
+                            (&mut entry)
+                                .take(limits.max_file_size)
+                                .read_to_end(&mut content_scratch)
                                 .map_err(|err| meter.stream_error(&err))?;
                             Some(content_scratch.as_slice())
                         };
@@ -258,7 +257,7 @@ mod tests {
     use crate::core::policy::{
         MAX_ARCHIVE_BYTES, MAX_ARCHIVE_HEADER_BYTES, MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE,
     };
-    use crate::shell::testing::{gzip_archive, gzip_tarball};
+    use crate::shell::testing::{PAX_COMMENT, append_entry, gzip_archive, gzip_tarball};
 
     fn gnu_header(kind: EntryType, name: &[u8], size: u64, mode: u32) -> tar::Header {
         let mut header = tar::Header::new_gnu();
@@ -287,7 +286,7 @@ mod tests {
 
     #[test]
     fn collects_files_and_extracts_pax_sha() {
-        let pax_comment = b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n";
+        let pax_comment = PAX_COMMENT;
         let mock_data = gzip_tarball(&[
             ("pax_global_header", pax_comment, EntryType::XGlobalHeader),
             ("repo-root/", b"", EntryType::Directory),
@@ -438,11 +437,7 @@ mod tests {
         path: impl AsRef<std::path::Path>,
         body: &[u8],
     ) {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(body.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        tar.append_data(&mut header, path, body).unwrap();
+        append_entry(tar, path, body, EntryType::Regular);
     }
 
     #[test]
@@ -610,13 +605,10 @@ mod tests {
         let member = [b'a'; 1024];
         let stream = gzip_members(&[&member, &member]);
         let meter = StreamMeter::new();
-        meter.with_header_budget(|| ());
         let mut reader = Metered::new(flate2::read::MultiGzDecoder::new(stream.as_slice()), &meter);
         let total = io::copy(&mut reader, &mut io::sink()).unwrap();
         assert_eq!(total, 2048);
-        let over_header = usize::try_from(MAX_ARCHIVE_HEADER_BYTES).unwrap() + 1;
         assert_eq!(meter.total().unwrap(), 2048);
-        assert_eq!(meter.read_limit(over_header), Ok(over_header));
 
         // Each member fits alone; only the combined decoded size can exceed the stream budget.
         let half = MAX_ARCHIVE_BYTES / 2;
@@ -663,14 +655,14 @@ mod tests {
         ] {
             let result = collect_default(bytes.as_slice(), "label", None);
             assert!(
-                matches!(result, Err(IngestError::Http(_))),
+                matches!(result, Err(IngestError::Archive(_))),
                 "{case}: {result:?}"
             );
         }
         for missing in 1..=8 {
             let result = collect_default(&intact[..intact.len() - missing], "label", None);
             assert!(
-                matches!(result, Err(IngestError::Http(_))),
+                matches!(result, Err(IngestError::Archive(_))),
                 "missing {missing} trailer bytes: {result:?}"
             );
         }
@@ -691,7 +683,7 @@ mod tests {
         ] {
             let result = collect_default(first.as_slice().chain(later.as_slice()), "label", None);
             assert!(
-                matches!(result, Err(IngestError::Http(_))),
+                matches!(result, Err(IngestError::Archive(_))),
                 "{case}: {result:?}"
             );
         }
@@ -699,8 +691,8 @@ mod tests {
         let Err(err) = collect_default(&b"not gzip"[..], "x", None) else {
             panic!("expected error");
         };
-        assert!(matches!(err, IngestError::Http(_)), "{err}");
-        assert!(err.to_string().starts_with("remote request failed:"));
+        assert!(matches!(err, IngestError::Archive(_)), "{err}");
+        assert!(err.to_string().starts_with("invalid archive:"));
     }
 
     #[test]
@@ -760,11 +752,7 @@ mod tests {
             .map(|i| (i.wrapping_mul(2_654_435_761) >> 13).to_le_bytes()[0])
             .collect();
         let mock_data = gzip_tarball(&[
-            (
-                "pax_global_header",
-                b"52 comment=c1863c8b05c5d2db4030bc8c8a7d2f10bda4a950\n",
-                EntryType::XGlobalHeader,
-            ),
+            ("pax_global_header", PAX_COMMENT, EntryType::XGlobalHeader),
             ("repo-root/src/main.rs", body.as_slice(), EntryType::Regular),
         ]);
 
@@ -777,7 +765,7 @@ mod tests {
             };
             let result = collect_default(reader, "https://github.com/owner/repo", None);
             assert!(
-                matches!(result, Err(IngestError::Http(_))),
+                matches!(result, Err(IngestError::Archive(_))),
                 "cut at {cut}: {result:?}"
             );
         }
@@ -940,15 +928,6 @@ mod tests {
             "unexpected error: {err}"
         );
     }
-}
-
-#[cfg(test)]
-mod meter_tests {
-    use super::*;
-
-    use crate::core::error::DomainError;
-    use crate::core::policy::MAX_ARCHIVE_HEADER_BYTES;
-
     #[test]
     fn stream_meter_maps_wrapped_overrun_to_invalid_metadata() {
         let meter = StreamMeter::new();

@@ -49,16 +49,36 @@ fn split_output_path(path: &Path) -> Result<(&Path, &OsStr), IngestError> {
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Canonical output file target preserving its parent directory and canonical path.
+#[derive(Debug)]
+pub(super) struct ResolvedFile {
+    canonical_parent: PathBuf,
+    canonical_path: PathBuf,
+}
+
+impl ResolvedFile {
+    /// Canonical file path used for local-walk self-exclusion and atomic rename.
+    pub(super) fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+}
+
 /// Output target resolved against the filesystem.
 /// Only [`resolve`] constructs it, so collection and delivery never receive an
 /// unresolved request.
 #[derive(Debug)]
-pub(super) struct ResolvedOutput(Option<PathBuf>);
+pub(super) enum ResolvedOutput {
+    Stdout,
+    File(ResolvedFile),
+}
 
 impl ResolvedOutput {
-    /// Canonical file path to exclude from the local walk, if any.
-    pub(super) fn file(&self) -> Option<&Path> {
-        self.0.as_deref()
+    /// Canonical file target to exclude from the local walk, if any.
+    pub(super) fn file(&self) -> Option<&ResolvedFile> {
+        match self {
+            Self::Stdout => None,
+            Self::File(file) => Some(file),
+        }
     }
 }
 
@@ -66,7 +86,7 @@ impl ResolvedOutput {
 /// file target becomes the canonical path the digest is written to.
 pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestError> {
     match target {
-        OutputTarget::Stdout => Ok(ResolvedOutput(None)),
+        OutputTarget::Stdout => Ok(ResolvedOutput::Stdout),
         OutputTarget::File(path) => {
             let (parent, file_name) = split_output_path(path)?;
             let canonical_parent = fs::canonicalize(parent).map_err(|e| {
@@ -79,26 +99,31 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
                 )
             })?;
             if !canonical_parent.is_dir() {
-                return Err(IngestError::sanitized_io(
-                    io::ErrorKind::NotADirectory,
-                    format!("output directory '{}' is not a directory", parent.display()),
-                ));
+                return Err(IngestError::Domain(DomainError::usage(format!(
+                    "output directory '{}' is not a directory",
+                    parent.display()
+                ))));
             }
-            let mut resolved = canonical_parent.join(file_name);
-            if resolved.is_dir() {
-                return Err(IngestError::Io(io::Error::new(
-                    io::ErrorKind::IsADirectory,
-                    "output path is a directory",
-                )));
+            let mut canonical_path = canonical_parent.join(file_name);
+            if let Ok(meta) = fs::symlink_metadata(&canonical_path) {
+                if meta.is_dir() {
+                    return Err(IngestError::Domain(DomainError::usage(
+                        "output path is a directory",
+                    )));
+                }
+                // Canonicalize an existing regular file so case-insensitive matches
+                // (e.g. Windows/macOS) align with on-disk paths during exclusion checks.
+                #[cfg(any(windows, target_os = "macos"))]
+                if !meta.is_symlink()
+                    && let Ok(canonical) = fs::canonicalize(&canonical_path)
+                {
+                    canonical_path = canonical;
+                }
             }
-            // Canonicalize an existing regular file so case-insensitive matches
-            // (e.g. Windows/macOS) align with on-disk paths during exclusion checks.
-            if fs::symlink_metadata(&resolved).is_ok_and(|m| !m.is_symlink())
-                && let Ok(canonical) = fs::canonicalize(&resolved)
-            {
-                resolved = canonical;
-            }
-            Ok(ResolvedOutput(Some(resolved)))
+            Ok(ResolvedOutput::File(ResolvedFile {
+                canonical_parent,
+                canonical_path,
+            }))
         }
     }
 }
@@ -108,11 +133,14 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
 /// A file target is written atomically via temporary file and rename;
 /// stdout target streams the buffer directly.
 pub(super) fn deliver(resolved_target: &ResolvedOutput, bytes: &[u8]) -> Result<(), IngestError> {
-    if let Some(path) = &resolved_target.0 {
-        write_atomic(path, bytes)
-    } else {
-        let stdout = io::stdout();
-        render_stdout_to(&mut stdout.lock(), bytes)
+    match resolved_target {
+        ResolvedOutput::File(file) => {
+            write_atomic_with(&file.canonical_parent, file.canonical_path(), bytes)
+        }
+        ResolvedOutput::Stdout => {
+            let stdout = io::stdout();
+            render_stdout_to(&mut stdout.lock(), bytes)
+        }
     }
 }
 
@@ -120,12 +148,15 @@ fn render_stdout_to<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), IngestErr
     match out.write_all(bytes).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(e) => Err(IngestError::Io(e)),
+        Err(e) => Err(IngestError::sanitized_io(e.kind(), e.to_string())),
     }
 }
 
 /// Path of a temporary file, unlinked on drop unless persisted.
-struct TempPath(Option<PathBuf>);
+struct TempPath {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl TempPath {
     /// Creates `.codefeed.{nanos}.{counter}.tmp` in `parent`. The name does not depend on the target,
@@ -146,7 +177,7 @@ impl TempPath {
             let counter = next_counter.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".codefeed.{timestamp}.{counter}.tmp"));
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((Self(Some(path)), file)),
+                Ok(file) => return Ok((Self { path, armed: true }, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(IngestError::io_at(&path, &error)),
             }
@@ -154,25 +185,23 @@ impl TempPath {
     }
 
     fn path(&self) -> &Path {
-        self.0
-            .as_deref()
-            .expect("TempPath is only cleared on persist")
+        &self.path
     }
 
     /// Closes `file` and renames the temporary file over `target`. If the rename fails, the file
     /// stays armed and is unlinked on drop; on success, `Drop` becomes a no-op.
     fn persist(mut self, file: fs::File, target: &Path) -> Result<(), IngestError> {
         drop(file);
-        fs::rename(self.path(), target).map_err(|err| IngestError::io_at(target, &err))?;
-        self.0 = None;
+        fs::rename(&self.path, target).map_err(|err| IngestError::io_at(target, &err))?;
+        self.armed = false;
         Ok(())
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_file(path);
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -191,22 +220,25 @@ fn sync_warning(parent: &Path, synced: io::Result<()>) -> Option<String> {
 ///
 /// Returns [`IngestError::Io`] on create, write, sync, or rename failure; a post-rename
 /// parent-directory sync failure logs a warning to stderr and succeeds.
-fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
-    let parent = output_parent_dir(output);
+fn write_atomic_with(parent: &Path, output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    #[cfg(unix)]
+    let existing_permissions = match fs::symlink_metadata(output) {
+        Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
+        Ok(_) => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(IngestError::io_at(output, &error)),
+    };
+
     let (temp, mut file) = TempPath::create(parent)?;
 
     #[cfg(unix)]
-    match fs::metadata(output) {
-        Ok(metadata) => {
-            file.set_permissions(metadata.permissions())
-                .map_err(|error| IngestError::io_at(temp.path(), &error))?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(IngestError::io_at(output, &error)),
+    if let Some(permissions) = existing_permissions {
+        file.set_permissions(permissions)
+            .map_err(|error| IngestError::io_at(temp.path(), &error))?;
     }
 
     file.write_all(bytes)
-        .map_err(|err| IngestError::io_at(output, &err))?;
+        .map_err(|err| IngestError::io_at(temp.path(), &err))?;
     file.sync_all()
         .map_err(|err| IngestError::io_at(temp.path(), &err))?;
     temp.persist(file, output)?;
@@ -220,6 +252,11 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    write_atomic_with(output_parent_dir(output), output, bytes)
 }
 
 #[cfg(test)]
@@ -255,7 +292,7 @@ mod tests {
         let resolved = resolve(&OutputTarget::File(path))?;
         resolved.file().map_or_else(
             || unreachable!("a file target resolves to a file"),
-            |file| Ok(file.to_path_buf()),
+            |file| Ok(file.canonical_path().to_path_buf()),
         )
     }
 
@@ -267,32 +304,33 @@ mod tests {
         let file_parent = root.join("file.txt");
         fs::write(&file_parent, "not a directory")?;
 
-        let cases = [
-            (
-                root.join("missing_dir").join("out.txt"),
-                io::ErrorKind::NotFound,
-                Some("missing_dir"),
-            ),
-            (existing_dir, io::ErrorKind::IsADirectory, None),
-            (
-                file_parent.join("out.txt"),
-                io::ErrorKind::NotADirectory,
-                Some("file.txt"),
-            ),
-        ];
+        match resolve(&OutputTarget::File(
+            root.join("missing_dir").join("out.txt"),
+        )) {
+            Err(IngestError::Io(err)) => {
+                assert_eq!(err.kind(), io::ErrorKind::NotFound);
+                assert!(
+                    err.to_string().contains("missing_dir"),
+                    "unexpected message: {err}"
+                );
+            }
+            other => panic!("expected IngestError::Io(NotFound), got {other:?}"),
+        }
 
-        for (path, expected_kind, expected_fragment) in cases {
+        for (path, expected_fragment) in [
+            (existing_dir, "output path is a directory"),
+            (file_parent.join("out.txt"), "is not a directory"),
+        ] {
             match resolve(&OutputTarget::File(path)) {
-                Err(IngestError::Io(err)) => {
-                    assert_eq!(err.kind(), expected_kind);
-                    if let Some(fragment) = expected_fragment {
-                        assert!(
-                            err.to_string().contains(fragment),
-                            "unexpected message: {err}"
-                        );
-                    }
+                Err(IngestError::Domain(DomainError::Usage(msg))) => {
+                    assert!(
+                        msg.contains(expected_fragment),
+                        "expected {expected_fragment:?}, got: {msg}"
+                    );
                 }
-                other => panic!("expected IngestError::Io({expected_kind:?}), got {other:?}"),
+                other => {
+                    panic!("expected DomainError::Usage({expected_fragment:?}), got {other:?}")
+                }
             }
         }
 
@@ -330,12 +368,15 @@ mod tests {
 
     #[test]
     fn resolve_output_target_handles_stdout_and_file() -> Result<(), Box<dyn std::error::Error>> {
-        assert_eq!(resolve(&OutputTarget::Stdout)?.file(), None);
+        assert!(resolve(&OutputTarget::Stdout)?.file().is_none());
 
         let root = TempDirGuard::new("output_target_test")?;
         let output = root.join("digest.txt");
         let resolved = resolve(&OutputTarget::File(output.clone()))?;
-        assert_eq!(resolved.file(), Some(output.as_path()));
+        assert_eq!(
+            resolved.file().map(ResolvedFile::canonical_path),
+            Some(output.as_path())
+        );
 
         fs::create_dir_all(root.join("subdir"))?;
         fs::write(&output, "output")?;
@@ -490,13 +531,12 @@ mod tests {
             symlink(&loop_b, &loop_a)?;
             symlink(&loop_a, &loop_b)?;
 
-            let result = write_atomic(&loop_a, b"");
-            assert!(result.is_err(), "write_atomic on symlink loop must fail");
-
+            write_atomic(&loop_a, b"replaced")?;
+            assert_eq!(fs::read_to_string(&loop_a)?, "replaced");
             assert_eq!(
                 temp_file_count(&root)?,
                 0,
-                "temporary file must be unlinked when write_atomic fails during metadata check"
+                "temporary file must be removed after replacing symlink loop"
             );
 
             let ro_root = TempDirGuard::new("atomic_failure")?;

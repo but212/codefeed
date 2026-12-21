@@ -19,6 +19,7 @@ use crate::core::policy::{
 };
 use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
+use crate::shell::output::ResolvedFile;
 
 /// Validates that every subpath segment is a single normal path component on Windows
 /// (rejecting drive prefixes such as `C:`).
@@ -67,7 +68,7 @@ pub(super) enum WalkEntry {
 /// Depth-first walk in file-name order. The frames are the directories on the current path, innermost last.
 /// Excluded directories are pruned here, so neither their children nor their `.gitignore` is ever read.
 pub(super) struct Walk<'a> {
-    output: Option<&'a Path>,
+    output: Option<&'a ResolvedFile>,
     exclude: &'a ExcludePatterns,
     aborted: &'a AtomicBool,
     limits: Limits,
@@ -89,7 +90,7 @@ impl<'a> Walk<'a> {
     pub(super) fn new(
         root: &Path,
         subpath: Option<&Subpath>,
-        output: Option<&'a Path>,
+        output: Option<&'a ResolvedFile>,
         exclude: &'a ExcludePatterns,
         aborted: &'a AtomicBool,
         limits: Limits,
@@ -102,7 +103,7 @@ impl<'a> Walk<'a> {
             validate_local_subpath(subpath)?;
             for seg in subpath.split('/') {
                 if !ignored_by_ancestor {
-                    ancestor_rules.push(read_rules(&target, MAX_FILE_SIZE)?);
+                    ancestor_rules.push(read_rules(&target)?);
                 }
                 target.push(seg);
                 let meta = match fs::symlink_metadata(&target) {
@@ -173,7 +174,7 @@ impl Iterator for Walk<'_> {
                     };
                     self.frames.push(frame);
                 }
-            } else if self.output != Some(path.as_path()) {
+            } else if self.output.map(ResolvedFile::canonical_path) != Some(path.as_path()) {
                 let candidate =
                     match classify_leaf(parent, name, self.exclude, self.limits.max_path_depth) {
                         Ok(Some(candidate)) => candidate,
@@ -196,7 +197,7 @@ impl Iterator for Walk<'_> {
 impl Frame {
     /// Reads `dir`'s `.gitignore`, then lists `dir` with children in file-name order.
     fn enter(dir: &Path, admitted: AdmittedDir, limits: Limits) -> Result<Self, IngestError> {
-        let rules = read_rules(dir, MAX_FILE_SIZE)?;
+        let rules = read_rules(dir)?;
         let mut entries = list_dir(dir, limits.max_dir_entries)?;
         entries.sort_by_cached_key(fs::DirEntry::file_name);
         Ok(Self {
@@ -234,9 +235,9 @@ fn is_ignored(ancestor_rules: &[Gitignore], frames: &[Frame], path: &Path, is_di
 }
 
 /// Reads `dir`'s `.gitignore`. A missing file, or a directory, contributes no rules. A symlink, a path
-/// that is neither a regular file nor a directory (such as a FIFO), a file over `max_file_size`, or
+/// that is neither a regular file nor a directory (such as a FIFO), a file over `MAX_FILE_SIZE`, or
 /// content rejected by [`compile_gitignore`] fails the run.
-fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> {
+fn read_rules(dir: &Path) -> Result<Gitignore, IngestError> {
     let gitignore = dir.join(".gitignore");
     let meta = match fs::symlink_metadata(&gitignore) {
         Ok(meta) => meta,
@@ -244,44 +245,46 @@ fn read_rules(dir: &Path, max_file_size: u64) -> Result<Gitignore, IngestError> 
         Err(err) => return Err(IngestError::io_at(&gitignore, &err)),
     };
     if meta.is_symlink() {
-        return Err(IngestError::sanitized_io(
-            io::ErrorKind::InvalidInput,
-            format!("{}: symbolic link is not followed", gitignore.display()),
-        ));
+        return Err(IngestError::invalid_metadata(format!(
+            "{}: symbolic link is not followed",
+            gitignore.display()
+        )));
     }
     if meta.is_dir() {
         return Ok(Gitignore::empty());
     }
     if !meta.is_file() {
-        return Err(IngestError::sanitized_io(
-            io::ErrorKind::InvalidInput,
-            format!("{}: not a regular file", gitignore.display()),
-        ));
+        return Err(IngestError::invalid_metadata(format!(
+            "{}: not a regular file",
+            gitignore.display()
+        )));
     }
-    let capacity = usize::try_from(meta.len().min(max_file_size)).unwrap_or(0);
+    if meta.len() > MAX_FILE_SIZE {
+        return Err(IngestError::invalid_metadata(format!(
+            "{}: file exceeds the size limit",
+            gitignore.display()
+        )));
+    }
+    let capacity = usize::try_from(meta.len()).unwrap_or(0);
     let file = fs::File::open(&gitignore).map_err(|err| IngestError::io_at(&gitignore, &err))?;
     let mut bytes = Vec::with_capacity(capacity);
-    read_capped(file, max_file_size, &mut bytes)
+    read_capped(file, MAX_FILE_SIZE, &mut bytes)
         .map_err(|err| IngestError::io_at(&gitignore, &err))?;
-    if (bytes.len() as u64) > max_file_size {
-        return Err(IngestError::sanitized_io(
-            io::ErrorKind::FileTooLarge,
-            format!("{}: file exceeds the size limit", gitignore.display()),
-        ));
+    if (bytes.len() as u64) > MAX_FILE_SIZE {
+        return Err(IngestError::invalid_metadata(format!(
+            "{}: file exceeds the size limit",
+            gitignore.display()
+        )));
     }
-    compile_gitignore(dir, bytes.as_slice()).map_err(|msg| {
-        IngestError::sanitized_io(
-            io::ErrorKind::InvalidData,
-            format!("{}: {msg}", gitignore.display()),
-        )
-    })
+    compile_gitignore(dir, bytes.as_slice())
+        .map_err(|msg| IngestError::invalid_metadata(format!("{}: {msg}", gitignore.display())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::error::DomainError;
-    use crate::core::policy::{MAX_FILE_SIZE, MAX_FILE_SIZE_USIZE, MAX_PATH_DEPTH};
+    use crate::core::policy::{MAX_FILE_SIZE_USIZE, MAX_PATH_DEPTH};
     use crate::shell::testing::{TempDirGuard, symlink_file};
     use ignore::WalkBuilder;
 
@@ -604,7 +607,7 @@ mod tests {
         fs::write(&gitignore, "secret.txt\n")?;
         fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0000))?;
 
-        let res = read_rules(&root, MAX_FILE_SIZE);
+        let res = read_rules(&root);
         let _ = fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o0644));
 
         let err = res.unwrap_err();
@@ -618,26 +621,18 @@ mod tests {
     #[test]
     fn read_rules_handles_content_size_directory_and_metadata_boundaries()
     -> Result<(), Box<dyn std::error::Error>> {
-        let cases: [(&str, Vec<u8>, io::ErrorKind); 2] = [
-            (
-                "non_utf8_gitignore",
-                b"# caf\xe9\nsecret.txt\n".to_vec(),
-                io::ErrorKind::InvalidData,
-            ),
-            (
-                "oversized_gitignore",
-                vec![b'#'; MAX_FILE_SIZE_USIZE + 1],
-                io::ErrorKind::FileTooLarge,
-            ),
+        let cases: [(&str, Vec<u8>); 2] = [
+            ("non_utf8_gitignore", b"# caf\xe9\nsecret.txt\n".to_vec()),
+            ("oversized_gitignore", vec![b'#'; MAX_FILE_SIZE_USIZE + 1]),
         ];
-        for (name, content, kind) in cases {
+        for (name, content) in cases {
             let root = TempDirGuard::new(name)?;
             fs::write(root.join(".gitignore"), content)?;
 
-            let err = read_rules(&root, MAX_FILE_SIZE).unwrap_err();
+            let err = read_rules(&root).unwrap_err();
             assert!(
-                matches!(&err, IngestError::Io(io_err) if io_err.kind() == kind),
-                "{name}: expected IngestError::Io with {kind:?}, got: {err:?}"
+                matches!(&err, IngestError::Domain(DomainError::InvalidMetadata(_))),
+                "{name}: expected DomainError::InvalidMetadata, got: {err:?}"
             );
             assert!(err.to_string().contains(".gitignore"), "{name}: {err}");
         }
@@ -647,7 +642,7 @@ mod tests {
         let mut content = vec![b'#'; MAX_FILE_SIZE_USIZE - b"\nsecret.txt".len()];
         content.extend_from_slice(b"\nsecret.txt");
         fs::write(limit_root.join(".gitignore"), content)?;
-        let rules = read_rules(&limit_root, MAX_FILE_SIZE)?;
+        let rules = read_rules(&limit_root)?;
         assert!(is_ignored_by_layers(
             std::iter::once(&rules),
             &limit_root.join("secret.txt"),
@@ -656,7 +651,7 @@ mod tests {
 
         let dir_root = TempDirGuard::new("gitignore_directory")?;
         fs::create_dir(dir_root.join(".gitignore"))?;
-        let dir_rules = read_rules(&dir_root, MAX_FILE_SIZE)?;
+        let dir_rules = read_rules(&dir_root)?;
         assert!(!is_ignored_by_layers(
             std::iter::once(&dir_rules),
             &dir_root.join("a.txt"),
@@ -664,8 +659,7 @@ mod tests {
         ));
 
         // A NUL byte makes std reject the path before the syscall, on every platform.
-        let err = read_rules(Path::new("dir\0name"), MAX_FILE_SIZE)
-            .expect_err("only NotFound means no rules");
+        let err = read_rules(Path::new("dir\0name")).expect_err("only NotFound means no rules");
         match err {
             IngestError::Io(err) => {
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -688,8 +682,11 @@ mod tests {
         fs::write(&rules, "secret.txt\n")?;
         symlink_file(&rules, &root.join(".gitignore"))?;
 
-        let err = read_rules(&root, MAX_FILE_SIZE).unwrap_err();
-        assert!(matches!(err, IngestError::Io(_)), "got: {err:?}");
+        let err = read_rules(&root).unwrap_err();
+        assert!(
+            matches!(err, IngestError::Domain(DomainError::InvalidMetadata(_))),
+            "got: {err:?}"
+        );
         assert!(err.to_string().contains(".gitignore"), "got: {err}");
         Ok(())
     }

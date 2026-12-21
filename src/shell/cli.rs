@@ -25,11 +25,11 @@ where
 
     let config = match action {
         CliAction::Help => {
-            let _ = writeln!(std::io::stdout().lock(), "{HELP}");
+            write_stdout_line(HELP);
             return 0;
         }
         CliAction::Version => {
-            let _ = writeln!(std::io::stdout().lock(), "{VERSION}");
+            write_stdout_line(VERSION);
             return 0;
         }
         CliAction::Run(config) => config,
@@ -41,12 +41,15 @@ where
     };
     let message = completion_message(&report, &config.output);
     match &config.output {
-        OutputTarget::File(_) => {
-            let _ = writeln!(std::io::stdout().lock(), "{message}");
-        }
+        OutputTarget::File(_) => write_stdout_line(&message),
         OutputTarget::Stdout => write_stderr_line(&message),
     }
     0
+}
+
+/// Writes one line to stdout. A closed stdout is not an error, so the failure is dropped.
+fn write_stdout_line(line: impl Display) {
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
 /// Writes one `error:` line to stderr and returns the failure exit code.

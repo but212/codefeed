@@ -20,6 +20,7 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 - **`RunConfig::new` drops `format`**: Signature is now `RunConfig::new(source, output)`, defaulting to `DigestFormat::Text` (`src/core/config.rs`); use struct-update syntax for other formats.
 - **`IngestReport.output` removed**: Report now holds only `included_files`, `skipped_files`, and `estimated_tokens` (`src/core/config.rs`, `src/shell/mod.rs`); CLI summary reads destination from `RunConfig` (`src/core/cli.rs`, `src/shell/cli.rs`).
 - **Minimal XML escaping**: Element content escapes `&`, `<`, `>` (disallowed chars → `\u{FFFD}`); attributes additionally escape `"` and `\t`/`\n`/`\r` (`&#9;`/`&#10;`/`&#13;`); tree labels additionally escape `\n`/`\r`. Quotes stay literal in element content, `'`/`>` in attributes, and `\t` in tree labels (`src/core/render.rs`).
+- **`IngestError` boundary realignment**: Wrapped `IngestError::Io` in `IoError` (re-exported from `src/lib.rs`, private `io::Error` enforcing I-04 sanitization at construction), added `IngestError::Archive(ErrorDetail)` (`invalid archive: ...`) for gzip/tar decoding errors, implemented `Error::source()` for `IngestError`, classified `.gitignore` policy/size/compile rejections as `DomainError::InvalidMetadata`, and classified directory output destinations as `DomainError::Usage` (`src/shell/error.rs`, `src/shell/local/walk.rs`, `src/shell/output.rs`, `src/shell/remote/archive.rs`).
 - **`Source::with_reference` takes `Option<GitRef>`**: Accepts a pre-validated `Option<GitRef>` instead of `Option<impl Into<String>>`; `GitRef::new` runs at the call site (`src/core/source.rs`, `src/core/cli.rs`). Domain errors drop `--ref` (`reference cannot be empty`, `reference is only valid for remote sources`); empty `--ref` on a local source now reports `reference cannot be empty`.
 
 #### Added
@@ -40,6 +41,7 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 - **Overflow diagnostics aligned**: `MAX_OUTPUT_SIZE` ranks by `path.len() + content.len()`; `MAX_FILE_COUNT` breaks directory ties with `cmp_path` instead of raw byte order (`src/core/selector.rs`).
 - **Remote URL parsing**: `git@…` requires `:` (`git@host:path`) so paths like `git@notes` or `GIT@backup/repo` parse as `Source::Local`; trailing root-label host dots (e.g. `https://github.com./owner/repo`) are accepted (`src/core/source.rs`).
 - **Size gate before NUL scan**: `PendingFile::observe` checks `max_file_size` before scanning for NUL bytes (`src/core/selector.rs`).
+- **Output symlink consistency**: `output::resolve` and `output::write_atomic` now use `symlink_metadata` consistently (atomic replacement of leaf symlinks, including loops, without copying target permissions; Unix `canonicalize` skipped outside Windows/macOS); `write_atomic` reports `temp.path()` for all temp-file write/permission/sync errors (`src/shell/output.rs`, `src/shell/local/mod.rs`).
 
 #### Changed
 
@@ -48,14 +50,14 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 - **Selection storage**: Replaced `SortedFiles`/`FileSpan`/dual arenas and later `Vec`/`HashSet` storage with `entries: HashMap<NormalizedPath, Option<String>>` (`I-02`), sizing initial capacity to `limits.max_file_count.min(512)` and deriving skipped count from `None` entries + `unstorable_skipped`; `Selector::finish` sorts component-wise and enforces `I-01` (`src/core/selector.rs`).
 - **Render simplification**: Replaced `BoundedBuffer`/`RenderedDigest`/`push_bounded_str` with `push_bounded(buf, limit, impl AsRef<[u8]>)`; `render::collection` returns `(Vec<u8>, usize)` (`src/core/render.rs`).
 - **Exclude rule normalization**: Exact duplicate `--exclude` rules collapse to their last occurrence and leading UTF-8 BOMs are stripped, matching `.gitignore` (`ExcludePatterns::new`, `ExcludePatterns::try_combine`, `src/core/policy.rs`).
-- **`Subpath` whitespace segments**: Accepts whitespace-only segments (e.g. `"   "`, `"   /   "`); rejects structurally empty paths (`""`, `"."`, `"./."`) and leading `/` (`src/core/path.rs`).
-- **Remote & shell cleanup**: Removed opaque `IgnoreRules` (uses `ignore::gitignore::Gitignore` directly); merged `shell/pipeline.rs` → `shell/mod.rs`, `shell/remote/meter.rs` → `shell/remote/archive.rs`, `shell/stdio.rs` → `shell/io.rs`, `core/policy/{mod,exclude}.rs` → `core/policy.rs`, and `core/remote/provider.rs` → `core/source.rs`; replaced `File`/`Stdout` resolved enum with `ResolvedOutput(Option<PathBuf>)` (`src/shell/output.rs`); inlined `write_stdout_line` (`src/shell/cli.rs`); removed `TarEntryKind`'s `tar::EntryType` dep (`src/core/remote/archive.rs`).
+- **`Subpath` separator and whitespace normalization**: Normalizes `\` separators to `/` (e.g. `.\src\shell` → `src/shell`; leading `\`, `..`, and control characters remain rejected), accepts whitespace-only segments (e.g. `"   "`, `"   /   "`), and rejects structurally empty paths (`""`, `"."`, `"./."`) and leading `/` (`src/core/path.rs`).
+- **Remote & shell cleanup**: Removed opaque `IgnoreRules` (uses `ignore::gitignore::Gitignore` directly); merged `shell/pipeline.rs` → `shell/mod.rs`, `shell/remote/meter.rs` → `shell/remote/archive.rs`, `shell/stdio.rs` → `shell/io.rs`, `core/policy/{mod,exclude}.rs` → `core/policy.rs`, and `core/remote/provider.rs` → `core/source.rs`; removed `TarEntryKind`'s `tar::EntryType` dep (`src/core/remote/archive.rs`).
 
 ### Contributors
 
 - **Module & constant ownership**: Kept `Subpath` in `src/core/path.rs` (`I-07`), `NOISE` beside `ExcludePatterns` in `src/core/policy.rs`, HTTP provider spec (`label`, `token_env_vars`, `api_base_url`, `api_headers`) + `REMOTE_ERROR_BODY_BYTES`/`REMOTE_METADATA_BODY_BYTES` in `src/core/remote/mod.rs`, `RemoteProvider` as web-host identity only in `src/core/source.rs`, and single-module constants/assertions with their owners (`ASCII_BYTES_PER_TOKEN`, `OVERFLOW_LARGEST_*`, `ARCHIVE_PAX_GLOBAL_BYTES`, `MAX_ATTEMPTS`/`RETRY_INITIAL_DELAY_MS`/`MAX_RETRY_DELAY_MS`, shell tunables). Moved `local_repository_name` → `src/shell/local/mod.rs`, `validate_local_subpath` → `src/shell/local/walk.rs`, `output_parent_dir`/`split_output_path` → `src/shell/output.rs`, `DEFAULT_OUTPUT_FILE` → `src/core/cli.rs`, `core/archive.rs` → `core/remote/archive.rs`.
 - **Core boundary & type hardening**:
-  - `compile_gitignore` returns `Result<Gitignore, ErrorDetail>` (`I-04`); `ExcludePatterns::default()` fails closed with `.expect(...)`; `shell::remote::client::fetch_bytes` returns `Result<Option<Vec<u8>>, IngestError>`.
+  - `compile_gitignore` returns `Result<Gitignore, ErrorDetail>` (`I-04`); `ExcludePatterns::default()` fails closed with `.expect(...)`; `shell::remote::client::fetch_bytes` takes `&Agent` and returns `Result<Vec<u8>, IngestError>`.
   - `RequestAuth::resolve(provider, url, lookup)` binds auth/headers directly to `is_api_url` (`I-06`) and requires `Option<Zeroizing<String>>` (`src/core/remote/mod.rs`); `FetchPlan::ResolveDefaultBranch(PendingCodebergUrl)` removes `archive_url`'s `.expect`; `is_html_content_type` lives in `src/core/remote/mod.rs` and `retry.rs` stays acyclic.
   - Split `classify_tar_entry` into `classify_regular_entry` (`Option<Candidate>`) and `classify_scoped_entry` (`ScopedEntryKind` → `TarEntry`, single `subpath` strip); `Candidate` is non-generic; `Collection::{label, revision, subpath, skipped}` are behind getters; `render.rs` capacity math uses saturating ops.
   - `MeterState::header_remaining` widened to `Option<u64>` (drops `HEADER_BUDGET_U32`/16-byte layout assert); `read_limit` is a pure query using the same one-byte probe and `record` latch as the decompressed total, so exact header boundaries at EOF no longer overrun.
@@ -176,5 +178,6 @@ Internal change. No consumer action required. Output is unchanged.
 
 Earlier releases (`0.1.0`–`0.9.0`) are archived in [`docs/archive/changelog/0.1.0-0.9.0.md`](docs/archive/changelog/0.1.0-0.9.0.md).
 
+[Unreleased]: https://github.com/but212/codefeed/compare/v0.11.0...HEAD
 [0.11.0]: https://github.com/but212/codefeed/compare/v0.10.0...v0.11.0
-[0.10.0]: https://github.com/but212/codefeed/compare/v0.9.0...0.10.0
+[0.10.0]: https://github.com/but212/codefeed/compare/v0.9.0...v0.10.0
