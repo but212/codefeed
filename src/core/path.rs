@@ -29,15 +29,6 @@ impl Subpath {
                 "--path must be a relative path without control characters",
             ));
         }
-        #[cfg(windows)]
-        if matches!(
-            std::path::Path::new(&raw).components().next(),
-            Some(std::path::Component::Prefix(_))
-        ) {
-            return Err(DomainError::invalid_source(
-                "--path must be a relative path without control characters",
-            ));
-        }
         let mut segments = Vec::new();
         let mut needs_normalize = false;
         for seg in raw.split(['/', '\\']) {
@@ -52,6 +43,17 @@ impl Subpath {
         }
         if segments.is_empty() {
             return Err(DomainError::invalid_source("invalid --path subpath"));
+        }
+        #[cfg(windows)]
+        if segments.iter().any(|seg| {
+            matches!(
+                std::path::Path::new(seg).components().next(),
+                Some(std::path::Component::Prefix(_))
+            )
+        }) {
+            return Err(DomainError::invalid_source(
+                "--path must be a relative path without control characters",
+            ));
         }
         if needs_normalize || raw.contains('\\') {
             Ok(Self(segments.join("/")))
@@ -281,7 +283,18 @@ mod tests {
         }
 
         #[cfg(windows)]
-        for rejected in ["C:", "C:foo", "C:/Windows", r"C:\Windows"] {
+        for rejected in [
+            "C:",
+            "C:foo",
+            "C:/Windows",
+            r"C:\Windows",
+            "./C:",
+            r".\C:foo",
+            "././C:/Windows",
+            "a/C:",
+            "a/C:foo",
+            "a/C:/Windows",
+        ] {
             assert!(Subpath::new(rejected).is_err(), "{rejected:?}");
         }
     }

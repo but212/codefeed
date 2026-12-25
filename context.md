@@ -34,7 +34,7 @@ Converts a local directory or public/authenticated GitHub, GitLab (`gitlab.com`)
 
 ### Rendering and Results
 
-- Rendering: `render::collection_with` streams rendered bytes through a pure callback sink (`FnMut(&[u8]) -> Result<(), E>`) with an associative `TokenCounter`, returning `estimated_tokens` or `RenderError<E>` (`Domain(DomainError) | Sink(E)`), enforcing `max_output_size` via `BoundedSink`. `render::collection` wraps `collection_with` into a `Vec<u8>` buffer for stdout delivery.
+- Rendering: `render::collection_with` streams rendered bytes through a callback sink (`FnMut(&[u8]) -> Result<(), E>`) with a chunk-split-invariant `TokenCounter`, returning `estimated_tokens` or `RenderError<E>` (`Domain(DomainError) | Sink(E)`), enforcing `max_output_size` via `BoundedSink`. `render::collection` shares the same rendering core into a `Vec<u8>` buffer for stdout delivery.
 - `IngestReport`: `included_files`, `skipped_files`, `estimated_tokens` (`#[non_exhaustive]`).
 
 ### Errors

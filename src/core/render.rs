@@ -32,9 +32,9 @@ struct TokenCounter {
 }
 
 impl TokenCounter {
-    fn push(&mut self, bytes: &[u8]) {
+    fn push(mut self, bytes: &[u8]) -> Self {
         if bytes.is_empty() {
-            return;
+            return self;
         }
         self.saw_any = true;
         for &b in bytes {
@@ -44,6 +44,7 @@ impl TokenCounter {
                 self.non_ascii_chars += 1;
             }
         }
+        self
     }
 
     const fn finish(self) -> usize {
@@ -76,27 +77,60 @@ where
             tokens: TokenCounter::default(),
         }
     }
+}
 
-    fn push(&mut self, slice: impl AsRef<[u8]>) -> Result<(), SinkErr<E>> {
-        let bytes = slice.as_ref();
-        let remaining = self.limit.saturating_sub(self.written);
-        if (bytes.len() as u64) > remaining {
-            return Err(SinkErr::Overflow);
-        }
-        (self.sink)(bytes).map_err(SinkErr::Sink)?;
-        self.written += bytes.len() as u64;
-        self.tokens.push(bytes);
-        Ok(())
+fn push_sink<F, E>(out: &mut BoundedSink<F>, slice: impl AsRef<[u8]>) -> Result<(), SinkErr<E>>
+where
+    F: FnMut(&[u8]) -> Result<(), E>,
+{
+    let bytes = slice.as_ref();
+    let remaining = out.limit.saturating_sub(out.written);
+    if (bytes.len() as u64) > remaining {
+        return Err(SinkErr::Overflow);
     }
+    (out.sink)(bytes).map_err(SinkErr::Sink)?;
+    out.written += bytes.len() as u64;
+    out.tokens = out.tokens.push(bytes);
+    Ok(())
 }
 
 /// Token estimation heuristic calculating ASCII bytes and non-ASCII character counts.
 #[cfg(test)]
 #[must_use]
 fn estimate_tokens(bytes: &[u8]) -> usize {
-    let mut counter = TokenCounter::default();
-    counter.push(bytes);
-    counter.finish()
+    TokenCounter::default().push(bytes).finish()
+}
+
+/// Fails fast when raw collected bytes already exceed `max_output_size` (rendering can only grow
+/// bytes), allowing callers to abort before allocating buffers or creating temporary output files.
+///
+/// # Errors
+///
+/// Returns [`DomainError::OutputTooLarge`] if `collection.total_bytes() > max_output_size`.
+pub(crate) fn check_budget(
+    collection: &Collection,
+    max_output_size: u64,
+) -> Result<(), DomainError> {
+    if u64::try_from(collection.total_bytes()).unwrap_or(u64::MAX) > max_output_size {
+        return Err(output_too_large_error(max_output_size, collection.iter()));
+    }
+    Ok(())
+}
+
+fn render_unchecked<E>(
+    collection: &Collection,
+    format: DigestFormat,
+    max_output_size: u64,
+    sink: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<usize, RenderError<E>> {
+    let mut out = BoundedSink::new(max_output_size, sink);
+    render_digest(&mut out, collection, format).map_err(|err| match err {
+        SinkErr::Overflow => {
+            RenderError::Domain(output_too_large_error(max_output_size, collection.iter()))
+        }
+        SinkErr::Sink(e) => RenderError::Sink(e),
+    })?;
+    Ok(out.tokens.finish())
 }
 
 /// Streams collected files into `sink`, enforcing `max_output_size` and returning the estimated
@@ -121,20 +155,8 @@ pub(crate) fn collection_with<E>(
     max_output_size: u64,
     sink: impl FnMut(&[u8]) -> Result<(), E>,
 ) -> Result<usize, RenderError<E>> {
-    if u64::try_from(collection.total_bytes()).unwrap_or(u64::MAX) > max_output_size {
-        return Err(RenderError::Domain(output_too_large_error(
-            max_output_size,
-            collection.iter(),
-        )));
-    }
-    let mut out = BoundedSink::new(max_output_size, sink);
-    render_digest(&mut out, collection, format).map_err(|err| match err {
-        SinkErr::Overflow => {
-            RenderError::Domain(output_too_large_error(max_output_size, collection.iter()))
-        }
-        SinkErr::Sink(e) => RenderError::Sink(e),
-    })?;
-    Ok(out.tokens.finish())
+    check_budget(collection, max_output_size).map_err(RenderError::Domain)?;
+    render_unchecked(collection, format, max_output_size, sink)
 }
 
 /// Renders collected files into an in-memory buffer `(bytes, estimated_tokens)`, enforcing
@@ -148,9 +170,7 @@ pub(crate) fn collection(
     format: DigestFormat,
     max_output_size: u64,
 ) -> Result<(Vec<u8>, usize), DomainError> {
-    if u64::try_from(collection.total_bytes()).unwrap_or(u64::MAX) > max_output_size {
-        return Err(output_too_large_error(max_output_size, collection.iter()));
-    }
+    check_budget(collection, max_output_size)?;
     let extra = match format {
         DigestFormat::Text => collection.len().saturating_mul(128).saturating_add(4096),
         DigestFormat::Xml => (collection.total_bytes() / 16)
@@ -163,7 +183,7 @@ pub(crate) fn collection(
         .saturating_add(extra)
         .min(max_capacity);
     let mut buf = Vec::with_capacity(capacity);
-    let estimated_tokens = collection_with(collection, format, max_output_size, |chunk| {
+    let estimated_tokens = render_unchecked(collection, format, max_output_size, |chunk| {
         buf.extend_from_slice(chunk);
         Ok::<(), Infallible>(())
     })
@@ -185,68 +205,74 @@ where
     let subpath = collection.subpath().map(std::ops::Deref::deref);
     match format {
         DigestFormat::Text => {
-            out.push("Repository: ")?;
+            push_sink(out, "Repository: ")?;
             write_escaped(out, collection.label(), &HEADER_ESCAPE)?;
-            out.push("\n")?;
+            push_sink(out, "\n")?;
             for (prefix, value) in [
                 ("Revision: ", collection.revision()),
                 ("Subpath: ", subpath),
             ] {
                 if let Some(val) = value {
-                    out.push(prefix)?;
+                    push_sink(out, prefix)?;
                     write_escaped(out, val, &HEADER_ESCAPE)?;
-                    out.push("\n")?;
+                    push_sink(out, "\n")?;
                 }
             }
-            out.push("Files: ")?;
-            out.push(collection.len().to_string())?;
-            out.push("\nSkipped: ")?;
-            out.push(collection.skipped().to_string())?;
-            out.push("\n\nDirectory structure:\n")?;
+            push_sink(out, "Files: ")?;
+            push_sink(out, collection.len().to_string())?;
+            push_sink(out, "\nSkipped: ")?;
+            push_sink(out, collection.skipped().to_string())?;
+            push_sink(out, "\n\nDirectory structure:\n")?;
             render_tree(out, collection, &HEADER_ESCAPE)?;
-            out.push("\nFiles:\n\n")?;
+            push_sink(out, "\nFiles:\n\n")?;
             for file in collection.iter() {
-                out.push("==================================================\nFILE: ")?;
+                push_sink(
+                    out,
+                    "==================================================\nFILE: ",
+                )?;
                 write_escaped(out, file.path, &HEADER_ESCAPE)?;
-                out.push("\n==================================================\n\n")?;
+                push_sink(
+                    out,
+                    "\n==================================================\n\n",
+                )?;
                 if !file.content.is_empty() {
-                    out.push(file.content.as_bytes())?;
+                    push_sink(out, file.content.as_bytes())?;
                     if !file.content.ends_with('\n') {
-                        out.push("\n")?;
+                        push_sink(out, "\n")?;
                     }
-                    out.push("\n")?;
+                    push_sink(out, "\n")?;
                 }
             }
             Ok(())
         }
         DigestFormat::Xml => {
-            out.push("<repository name=\"")?;
+            push_sink(out, "<repository name=\"")?;
             write_escaped(out, collection.label(), &XML_SINGLE_LINE_ESCAPE)?;
             for (attr, value) in [
                 ("\" revision=\"", collection.revision()),
                 ("\" subpath=\"", subpath),
             ] {
                 if let Some(val) = value {
-                    out.push(attr)?;
+                    push_sink(out, attr)?;
                     write_escaped(out, val, &XML_SINGLE_LINE_ESCAPE)?;
                 }
             }
-            out.push("\">\n<directory_structure>\n")?;
+            push_sink(out, "\">\n<directory_structure>\n")?;
             render_tree(out, collection, &XML_TREE_ESCAPE)?;
-            out.push("</directory_structure>\n<files>\n")?;
+            push_sink(out, "</directory_structure>\n<files>\n")?;
             for file in collection.iter() {
-                out.push("<file path=\"")?;
+                push_sink(out, "<file path=\"")?;
                 write_escaped(out, file.path, &XML_SINGLE_LINE_ESCAPE)?;
-                out.push("\">\n")?;
+                push_sink(out, "\">\n")?;
                 if !file.content.is_empty() {
                     write_escaped(out, file.content, &XML_BODY_ESCAPE)?;
                     if !file.content.ends_with('\n') {
-                        out.push("\n")?;
+                        push_sink(out, "\n")?;
                     }
                 }
-                out.push("</file>\n")?;
+                push_sink(out, "</file>\n")?;
             }
-            out.push("</files>\n</repository>\n")
+            push_sink(out, "</files>\n</repository>\n")
         }
     }
 }
@@ -399,12 +425,12 @@ where
         } else {
             (tag.replacement(), 1)
         };
-        out.push(&bytes[last..i])?;
-        out.push(repl)?;
+        push_sink(out, &bytes[last..i])?;
+        push_sink(out, repl)?;
         i += width;
         last = i;
     }
-    out.push(&bytes[last..])
+    push_sink(out, &bytes[last..])
 }
 
 const TREE_BRANCH: &str = "├── ";
@@ -459,12 +485,12 @@ where
         let end = i;
         let is_last = end == range.end;
 
-        out.push(prefix.as_str())?;
-        out.push(if is_last { TREE_LAST } else { TREE_BRANCH })?;
+        push_sink(out, prefix.as_str())?;
+        push_sink(out, if is_last { TREE_LAST } else { TREE_BRANCH })?;
         write_escaped(out, name, escape_table)?;
 
         if is_dir {
-            out.push(b"/\n")?;
+            push_sink(out, b"/\n")?;
             let saved_len = prefix.len();
             prefix.push_str(if is_last { TREE_SPACE } else { TREE_VERTICAL });
             render_level(
@@ -477,7 +503,7 @@ where
             )?;
             prefix.truncate(saved_len);
         } else {
-            out.push(b"\n")?;
+            push_sink(out, b"\n")?;
         }
     }
 
@@ -1242,14 +1268,12 @@ FILE: newline.txt
         let sample = "Hello 안녕하세요! 1234\n🦀rust".as_bytes();
         let expected = estimate_tokens(sample);
         for split in 0..=sample.len() {
-            let mut counter = TokenCounter::default();
-            counter.push(&sample[..split]);
-            counter.push(&sample[split..]);
+            let counter = TokenCounter::default()
+                .push(&sample[..split])
+                .push(&sample[split..]);
             assert_eq!(counter.finish(), expected, "split {split}");
         }
-        let mut empty = TokenCounter::default();
-        empty.push(b"");
-        empty.push(b"");
+        let empty = TokenCounter::default().push(b"").push(b"");
         assert_eq!(empty.finish(), 0);
     }
 

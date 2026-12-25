@@ -18,24 +18,6 @@ use crate::shell::error::IngestError;
 use crate::shell::io::read_capped;
 use crate::shell::output::ResolvedFile;
 
-/// Validates that every subpath segment is a single normal path component on Windows
-/// (rejecting drive prefixes such as `C:`).
-#[cfg(windows)]
-fn validate_local_subpath(subpath: &Subpath) -> Result<(), IngestError> {
-    for segment in subpath.split('/') {
-        let mut components = Path::new(segment).components();
-        if !matches!(
-            (components.next(), components.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        ) {
-            return Err(IngestError::invalid_source(format!(
-                "invalid --path subpath: {subpath}"
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Resolves `root` to a canonical directory path, failing with [`crate::core::DomainError::InvalidSource`]
 /// when it cannot be resolved or is not a directory.
 pub(super) fn validate_root(root: &Path) -> Result<PathBuf, IngestError> {
@@ -94,8 +76,6 @@ impl<'a> Walk<'a> {
         let mut target = root.to_path_buf();
         let mut ignored_by_ancestor = false;
         if let Some(subpath) = subpath {
-            #[cfg(windows)]
-            validate_local_subpath(subpath)?;
             for seg in subpath.split('/') {
                 if !ignored_by_ancestor {
                     ancestor_rules.push(read_rules(&target)?);
@@ -708,8 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn subpath_respects_ancestor_dir_gitignore_and_rejects_drive_prefix()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn subpath_respects_ancestor_dir_gitignore() -> Result<(), Box<dyn std::error::Error>> {
         let root = TempDirGuard::new("walk_subpath_ignored_dir")?;
         fs::write(root.join(".gitignore"), "ignored_dir/\n")?;
         fs::create_dir_all(root.join("ignored_dir/sub"))?;
@@ -724,15 +703,6 @@ mod tests {
             found.is_empty(),
             "ancestor dir gitignore must apply: {found:?}"
         );
-
-        #[cfg(windows)]
-        {
-            let nested_drive = Subpath::new("a/C:").unwrap();
-            assert!(matches!(
-                walk_with(&root, Some(&nested_drive), &exclude),
-                Err(IngestError::Domain(DomainError::InvalidSource(_)))
-            ));
-        }
         Ok(())
     }
 }

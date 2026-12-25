@@ -577,6 +577,31 @@ mod tests {
     }
 
     #[test]
+    fn write_atomic_with_cleans_up_and_preserves_target_on_render_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("atomic_render_err")?;
+        let target = root.join("out.txt");
+        fs::write(&target, b"previous")?;
+
+        let domain_err = write_atomic_with(&root, &target, |writer| {
+            writer.write_all(b"partial").map_err(RenderError::Sink)?;
+            Err::<(), _>(RenderError::Domain(DomainError::output_too_large(1, &[])))
+        });
+        assert!(matches!(domain_err, Err(IngestError::Domain(_))));
+        assert_eq!(fs::read(&target)?, b"previous");
+        assert_eq!(temp_file_count(&root)?, 0);
+
+        let sink_err = write_atomic_with(&root, &target, |writer| {
+            writer.write_all(b"partial").map_err(RenderError::Sink)?;
+            Err::<(), _>(RenderError::Sink(io::Error::other("disk full")))
+        });
+        assert!(matches!(sink_err, Err(IngestError::Io(_))));
+        assert_eq!(fs::read(&target)?, b"previous");
+        assert_eq!(temp_file_count(&root)?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn temp_path_create_retries_on_collision() -> Result<(), Box<dyn std::error::Error>> {
         let temp = TempDirGuard::new("atomic_collision")?;
         let timestamp = 999_999_999;
