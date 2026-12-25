@@ -10,6 +10,8 @@ use crate::core::selector::{Collection, output_too_large_error};
 /// Fast byte-level token heuristic constant for English text and source code.
 const ASCII_BYTES_PER_TOKEN: usize = 4;
 
+const _: () = assert!(ASCII_BYTES_PER_TOKEN > 0);
+
 /// Failure from streaming digest rendering: either the output budget overflowed or the caller's
 /// sink returned an error.
 #[derive(Debug)]
@@ -102,15 +104,12 @@ fn estimate_tokens(bytes: &[u8]) -> usize {
 }
 
 /// Fails fast when raw collected bytes already exceed `max_output_size` (rendering can only grow
-/// bytes), allowing callers to abort before allocating buffers or creating temporary output files.
+/// bytes), allowing `collection` and `collection_with` to abort before allocating or streaming.
 ///
 /// # Errors
 ///
 /// Returns [`DomainError::OutputTooLarge`] if `collection.total_bytes() > max_output_size`.
-pub(crate) fn check_budget(
-    collection: &Collection,
-    max_output_size: u64,
-) -> Result<(), DomainError> {
+fn check_budget(collection: &Collection, max_output_size: u64) -> Result<(), DomainError> {
     if u64::try_from(collection.total_bytes()).unwrap_or(u64::MAX) > max_output_size {
         return Err(output_too_large_error(max_output_size, collection.iter()));
     }

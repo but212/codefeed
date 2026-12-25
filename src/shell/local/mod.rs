@@ -84,7 +84,7 @@ fn apply_read(
     match outcome {
         ReadOutcome::NotRegular => Ok(selector),
         ReadOutcome::Skipped => Ok(selector.admit(path)?.observe(None)?),
-        ReadOutcome::Bytes(bytes) => Ok(selector.admit(path)?.observe_nul_free(Some(&bytes))?),
+        ReadOutcome::Bytes(bytes) => Ok(selector.admit(path)?.observe_nul_free(&bytes)?),
     }
 }
 
@@ -124,18 +124,17 @@ fn read_candidate(
         Ok(f) => f,
         Err(err) => return map_body_io_err(&err),
     };
-    let mut buf = NulFreeBuf::with_capacity(0);
-    match read_body_checked(&mut file, max_file_size, &mut buf, chunk) {
-        Ok(true) => Ok(ReadOutcome::Bytes(buf)),
-        Ok(false) => Ok(ReadOutcome::Skipped),
+    match read_body_checked(&mut file, max_file_size, chunk) {
+        Ok(Some(buf)) => Ok(ReadOutcome::Bytes(buf)),
+        Ok(None) => Ok(ReadOutcome::Skipped),
         Err(err) => map_body_io_err(&err),
     }
 }
 
-/// Reads at most `max_bytes + 1` bytes from `reader` into `buf` using caller-supplied `chunk`
-/// scratch space, stopping immediately at the first NUL byte. Returns `true` when the body was
-/// consumed (or the cap reached) without a NUL; `false` when a NUL was found, meaning the body is
-/// binary and should be dropped by the caller.
+/// Reads at most `max_bytes + 1` bytes from `reader` into a [`NulFreeBuf`] using caller-supplied
+/// `chunk` scratch space, stopping immediately at the first NUL byte. Returns `Ok(Some(buf))`
+/// when the body was consumed (or the cap reached) without a NUL; `Ok(None)` when a NUL was found,
+/// meaning the body is binary and was discarded.
 ///
 /// Deliberate trade-off: stopping at the first NUL means I/O errors in the unread tail are never
 /// observed, so a binary file whose tail fails to read is reported as skipped instead of aborting
@@ -143,18 +142,18 @@ fn read_candidate(
 fn read_body_checked<R: io::Read>(
     reader: R,
     max_bytes: u64,
-    buf: &mut NulFreeBuf,
     chunk: &mut [u8],
-) -> io::Result<bool> {
+) -> io::Result<Option<NulFreeBuf>> {
     let mut reader = reader.take(max_bytes.saturating_add(1));
+    let mut buf = NulFreeBuf::new();
     loop {
         match reader.read(chunk) {
-            Ok(0) => return Ok(true),
-            Ok(n) => {
-                if !buf.push_checked(&chunk[..n]) {
-                    return Ok(false);
-                }
-            }
+            Ok(0) => return Ok(Some(buf)),
+            Ok(n) => match buf.push_checked(&chunk[..n]) {
+                Some(next) => buf = next,
+                None => return Ok(None),
+            },
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
@@ -243,7 +242,7 @@ mod tests {
         let collection = Selector::with_limits(Limits::default())
             .admit(normalized_path("f.txt"))
             .unwrap()
-            .observe_nul_free(Some(buf))
+            .observe_nul_free(buf)
             .unwrap()
             .finish("f".into(), None, None)
             .unwrap();
@@ -357,6 +356,33 @@ mod tests {
         assert_eq!(report.included_files, 1);
         assert!(!digest.contains("previous output"));
         assert!(digest.contains("FILE: source.txt"));
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn subpath_case_insensitive_excludes_output_and_applies_ancestor_gitignore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("subpath_case")?;
+        fs::create_dir_all(root.join("Src"))?;
+        fs::write(root.join("Src/a.txt"), "source")?;
+        fs::write(root.join("Src/digest.txt"), "previous output")?;
+        fs::write(root.join("Src/ignored.txt"), "ignored")?;
+        fs::write(root.join(".gitignore"), "Src/ignored.txt\n")?;
+
+        let mut config = RunConfig::new(
+            Source::Local(root.to_path_buf()),
+            OutputTarget::File(root.join("src/digest.txt")),
+        );
+        config.subpath = Some(Subpath::new("src").unwrap());
+
+        let report = ingest(&config)?;
+        let digest = fs::read_to_string(root.join("Src/digest.txt"))?;
+
+        assert_eq!(report.included_files, 1);
+        assert!(digest.contains("FILE: a.txt"));
+        assert!(!digest.contains("previous output"));
+        assert!(!digest.contains("ignored"));
         Ok(())
     }
 
@@ -572,15 +598,9 @@ mod tests {
             inner: file,
             count: 0,
         };
-        let mut buf = NulFreeBuf::with_capacity(0);
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-        let complete = read_body_checked(
-            &mut counting,
-            Limits::default().max_file_size,
-            &mut buf,
-            &mut chunk,
-        )?;
-        assert!(!complete, "a NUL body must be reported as binary");
+        let buf = read_body_checked(&mut counting, Limits::default().max_file_size, &mut chunk)?;
+        assert!(buf.is_none(), "a NUL body must be reported as binary");
         assert!(
             counting.count < data.len(),
             "must not read past the first NUL (read {} of {} bytes)",
@@ -602,15 +622,40 @@ mod tests {
         let body = b"plain text, no NUL bytes";
         fs::write(&path, body)?;
         let file = fs::File::open(&path)?;
-        let mut buf = NulFreeBuf::with_capacity(0);
         let mut chunk = vec![0u8; READ_CHUNK_BYTES];
-        assert!(read_body_checked(
-            file,
-            Limits::default().max_file_size,
-            &mut buf,
-            &mut chunk,
-        )?);
+        let buf = read_body_checked(file, Limits::default().max_file_size, &mut chunk)?
+            .expect("text body must be accepted");
         assert_eq!(observe_text(&buf).as_bytes(), body);
+        Ok(())
+    }
+
+    #[test]
+    fn read_body_checked_retries_on_interrupted() -> Result<(), Box<dyn std::error::Error>> {
+        struct InterruptedOnce<'a> {
+            interrupted: bool,
+            rest: &'a [u8],
+        }
+        impl Read for InterruptedOnce<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let n = self.rest.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.rest[..n]);
+                self.rest = &self.rest[n..];
+                Ok(n)
+            }
+        }
+
+        let reader = InterruptedOnce {
+            interrupted: false,
+            rest: b"hello",
+        };
+        let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+        let buf = read_body_checked(reader, Limits::default().max_file_size, &mut chunk)?
+            .expect("interrupted read should retry and succeed");
+        assert_eq!(observe_text(&buf), "hello");
         Ok(())
     }
 

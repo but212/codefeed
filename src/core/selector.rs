@@ -152,17 +152,18 @@ pub(crate) struct NulFreeBuf(Vec<u8>);
 
 impl NulFreeBuf {
     #[must_use]
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self(Vec::with_capacity(capacity))
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
     }
 
-    /// Appends `chunk` if it contains no NUL byte; returns `false` without appending otherwise.
-    pub(crate) fn push_checked(&mut self, chunk: &[u8]) -> bool {
+    /// Appends `chunk` if it contains no NUL byte, consuming and discarding the buffer otherwise.
+    #[must_use]
+    pub(crate) fn push_checked(mut self, chunk: &[u8]) -> Option<Self> {
         if memchr(0, chunk).is_some() {
-            return false;
+            return None;
         }
         self.0.extend_from_slice(chunk);
-        true
+        Some(self)
     }
 }
 
@@ -314,14 +315,9 @@ impl PendingFile {
     }
 
     /// Like [`Self::observe`], skipping the NUL scan for bytes already verified by the caller.
-    pub(crate) fn observe_nul_free(
-        self,
-        bytes: Option<&NulFreeBuf>,
-    ) -> Result<Selector, DomainError> {
+    pub(crate) fn observe_nul_free(self, bytes: &NulFreeBuf) -> Result<Selector, DomainError> {
         let max = self.selector.limits.max_file_size;
-        let checked = bytes
-            .map(|b| b.0.as_slice())
-            .filter(|b| (b.len() as u64) <= max);
+        let checked = Some(bytes.0.as_slice()).filter(|b| (b.len() as u64) <= max);
         self.settle(checked)
     }
 
@@ -838,5 +834,48 @@ mod tests {
                 Err(other) => panic!("expected OutputTooLarge, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn nul_free_buf_pushes_by_value_and_respects_max_file_size() {
+        let buf = NulFreeBuf::new()
+            .push_checked(b"hello ")
+            .and_then(|b| b.push_checked(b"world"))
+            .expect("NUL-free chunks should accumulate");
+        assert!(
+            NulFreeBuf::new()
+                .push_checked(b"ok")
+                .unwrap()
+                .push_checked(b"\0bad")
+                .is_none()
+        );
+
+        let limits = Limits {
+            max_file_size: 11,
+            ..Limits::default()
+        };
+        let collection = Selector::with_limits(limits)
+            .admit(normalized_path("ok.txt"))
+            .unwrap()
+            .observe_nul_free(&buf)
+            .unwrap()
+            .finish("r".into(), None, None)
+            .unwrap();
+        assert_eq!(collection.len(), 1);
+        assert_eq!(collection.iter().next().unwrap().content, "hello world");
+
+        let tight = Limits {
+            max_file_size: 10,
+            ..Limits::default()
+        };
+        let skipped = Selector::with_limits(tight)
+            .admit(normalized_path("big.txt"))
+            .unwrap()
+            .observe_nul_free(&buf)
+            .unwrap()
+            .finish("r".into(), None, None)
+            .unwrap();
+        assert_eq!(skipped.len(), 0);
+        assert_eq!(skipped.skipped(), 1);
     }
 }

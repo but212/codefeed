@@ -8,6 +8,23 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 
 ---
 
+## [Unreleased]
+
+### Library consumers and CLI users
+
+#### Fixed
+
+- **Case-insensitive `--path` canonicalization**: Canonicalizes validated local `--path` directories on Windows and macOS before output self-exclusion and ancestor `.gitignore` evaluation (`src/shell/local/walk.rs`).
+- **Remote HTTP timeouts and HTTPS redirect enforcement**: Bounds `send_request` (`REMOTE_TIMEOUT_SECS`) and `global` (`MAX_ARCHIVE_SECS`) timeouts on the `ureq` agent, and enforces `https_only(true)` on `https://` requests so 3xx redirects cannot downgrade to `http://` (`src/shell/remote/client.rs`, `src/shell/remote/mod.rs`).
+- **Local `EINTR` read retry**: Retries `io::ErrorKind::Interrupted` when reading local file bodies instead of aborting (`src/shell/local/mod.rs`).
+
+### Contributors
+
+- **Core `NulFreeBuf` value transition & dead export cleanup**: Switched `NulFreeBuf::push_checked` to consume `self` by value (`mut self -> Option<Self>`), replaced `NulFreeBuf::with_capacity` with `NulFreeBuf::new`, narrowed `PendingFile::observe_nul_free` to take `&NulFreeBuf`, and removed the redundant `check_render_budget` facade export (`src/core/selector.rs`, `src/core/render.rs`, `src/core/mod.rs`, `src/shell/mod.rs`, `src/shell/local/mod.rs`).
+- **Compile-time assertion & contributor docs parity**: Added `const _: () = assert!(ASCII_BYTES_PER_TOKEN > 0);` (`src/core/render.rs`), fixed `crate::shell::testing::TempDirGuard` in `docs/coding_convention.md`, and added `cargo kani` to `.github/PULL_REQUEST_TEMPLATE.md`.
+
+---
+
 ## [0.12.0]
 
 ### Library consumers and CLI users
@@ -181,6 +198,7 @@ Internal change. No consumer action required. Output is unchanged.
 
 Earlier releases (`0.1.0`–`0.9.0`) are archived in [`docs/archive/changelog/0.1.0-0.9.0.md`](docs/archive/changelog/0.1.0-0.9.0.md).
 
+[Unreleased]: https://github.com/but212/codefeed/compare/v0.12.0...HEAD
 [0.12.0]: https://github.com/but212/codefeed/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/but212/codefeed/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/but212/codefeed/compare/v0.9.0...v0.10.0

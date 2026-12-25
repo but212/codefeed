@@ -12,7 +12,7 @@ mod testing;
 use std::io::Write;
 
 use crate::core::{
-    IngestReport, RunConfig, Source, check_render_budget, provider_api_base_url, render_collection,
+    IngestReport, RunConfig, Source, provider_api_base_url, render_collection,
     render_collection_with,
 };
 use crate::shell::error::IngestError;
@@ -56,17 +56,14 @@ fn ingest_from(
     let included_files = collection.len();
     let skipped_files = collection.skipped();
     let estimated_tokens = match &resolved_output {
-        ResolvedOutput::File(file) => {
-            check_render_budget(&collection, config.limits.max_output_size)?;
-            output::deliver_file(file, |writer| {
-                render_collection_with(
-                    &collection,
-                    config.format,
-                    config.limits.max_output_size,
-                    |chunk| writer.write_all(chunk),
-                )
-            })?
-        }
+        ResolvedOutput::File(file) => output::deliver_file(file, |writer| {
+            render_collection_with(
+                &collection,
+                config.format,
+                config.limits.max_output_size,
+                |chunk| writer.write_all(chunk),
+            )
+        })?,
         ResolvedOutput::Stdout => {
             let (rendered_bytes, tokens) =
                 render_collection(&collection, config.format, config.limits.max_output_size)?;

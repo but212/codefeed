@@ -95,6 +95,11 @@ impl<'a> Walk<'a> {
                         "subpath is not a directory: {subpath}"
                     )));
                 }
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    target = fs::canonicalize(&target)
+                        .map_err(|err| IngestError::io_at(&target, &err))?;
+                }
                 if !ignored_by_ancestor && is_ignored(&ancestor_rules, &[], &target, true) {
                     ignored_by_ancestor = true;
                 }
@@ -702,6 +707,26 @@ mod tests {
         assert!(
             found.is_empty(),
             "ancestor dir gitignore must apply: {found:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn subpath_case_insensitive_respects_ancestor_dir_gitignore()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("walk_subpath_case_ignored_dir")?;
+        fs::write(root.join(".gitignore"), "Ignored_Dir/\n")?;
+        fs::create_dir_all(root.join("Ignored_Dir/Sub"))?;
+        fs::write(root.join("Ignored_Dir/Sub/file.txt"), "hidden")?;
+
+        let subpath = Subpath::new("ignored_dir/sub").unwrap();
+        let exclude = ExcludePatterns::default();
+        let found: Vec<_> =
+            walk_with(&root, Some(&subpath), &exclude)?.collect::<Result<Vec<_>, _>>()?;
+        assert!(
+            found.is_empty(),
+            "case-insensitive subpath must respect ancestor dir gitignore: {found:?}"
         );
         Ok(())
     }

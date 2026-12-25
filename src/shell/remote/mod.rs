@@ -21,7 +21,7 @@ pub(super) fn collect(
 ) -> Result<Collection, IngestError> {
     let provider = target.provider();
     let reference = target.reference.as_deref();
-    let agent = client::build_agent();
+    let agent = client::build_agent(api_base.starts_with("https://"));
     let (url, effective_ref): (String, Option<Cow<'_, str>>) =
         match FetchPlan::for_source(target, api_base, subpath) {
             FetchPlan::Archive(url) => (url, reference.map(Cow::Borrowed)),

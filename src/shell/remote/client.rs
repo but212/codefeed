@@ -27,15 +27,18 @@ const MAX_ARCHIVE_SECS: u64 = 300;
 
 const _: () = assert!(REMOTE_TIMEOUT_SECS <= MAX_ARCHIVE_SECS);
 
-pub(super) fn build_agent() -> Agent {
+pub(super) fn build_agent(https_only: bool) -> Agent {
     let tls = TlsConfig::builder().root_certs(RootCerts::WebPki).build();
     let config = Agent::config_builder()
         .user_agent(REMOTE_USER_AGENT)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
+        .https_only(https_only)
         .timeout_resolve(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
         .timeout_connect(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
+        .timeout_send_request(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
         .timeout_recv_response(Some(Duration::from_secs(REMOTE_TIMEOUT_SECS)))
         .timeout_recv_body(Some(Duration::from_secs(MAX_ARCHIVE_SECS)))
+        .timeout_global(Some(Duration::from_secs(MAX_ARCHIVE_SECS)))
         .http_status_as_error(false)
         .tls_config(tls)
         .build();
@@ -176,7 +179,7 @@ mod tests {
         provider: RemoteProvider,
         url: &str,
     ) -> Result<impl Read + Send + use<>, IngestError> {
-        stream_url(&build_agent(), provider, url)
+        stream_url(&build_agent(url.starts_with("https://")), provider, url)
     }
 
     fn expect_api_error<'a>(err: &'a IngestError, context: &str) -> &'a RemoteApiError {
@@ -263,7 +266,7 @@ mod tests {
             let mut sleeps = Vec::new();
             let mut warnings = Vec::new();
             let mut reader = stream_url_with(
-                &build_agent(),
+                &build_agent(false),
                 RemoteProvider::Github,
                 &url,
                 &mut |delay| sleeps.push(delay),
@@ -373,6 +376,9 @@ mod tests {
         )));
         assert!(!is_retryable_transport(&ureq::Error::HostNotFound));
         assert!(!is_retryable_transport(&ureq::Error::Tls("cert error")));
+        assert!(!is_retryable_transport(&ureq::Error::RequireHttpsOnly(
+            String::new()
+        )));
 
         let server = MockServer::spawn(1, |_index, _req, _port| b"NOT_HTTP/1.1\r\n\r\n".to_vec());
 
@@ -401,14 +407,32 @@ mod tests {
 
     #[test]
     fn client_bounds_every_pre_response_phase() {
-        let timeouts = build_agent().config().timeouts();
+        let agent = build_agent(true);
+        let config = agent.config();
+        assert!(config.https_only());
+        let timeouts = config.timeouts();
         let bounded = Some(Duration::from_secs(REMOTE_TIMEOUT_SECS));
         assert_eq!(timeouts.resolve, bounded);
         assert_eq!(timeouts.connect, bounded);
+        assert_eq!(timeouts.send_request, bounded);
         assert_eq!(timeouts.recv_response, bounded);
         assert_eq!(
             timeouts.recv_body,
             Some(Duration::from_secs(MAX_ARCHIVE_SECS))
+        );
+        assert_eq!(timeouts.global, Some(Duration::from_secs(MAX_ARCHIVE_SECS)));
+    }
+
+    #[test]
+    fn https_only_rejects_cleartext_http() {
+        let agent = build_agent(true);
+        let err = agent
+            .get("http://127.0.0.1:9/dest")
+            .call()
+            .expect_err("https_only agent must reject cleartext HTTP");
+        assert!(
+            matches!(err, ureq::Error::RequireHttpsOnly(_)),
+            "expected RequireHttpsOnly, got {err:?}"
         );
     }
 
@@ -423,7 +447,7 @@ mod tests {
             _ => http_response("200 OK", &[], b"success"),
         });
 
-        let agent = build_agent();
+        let agent = build_agent(false);
         let url = server.url("/start");
         let resp = agent
             .get(&url)

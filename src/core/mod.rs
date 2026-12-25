@@ -70,8 +70,7 @@ pub(crate) use remote::{
 #[cfg(test)]
 pub(crate) use remote::{MAX_ATTEMPTS, MAX_RETRY_DELAY_MS, provider_token_env_vars};
 pub(crate) use render::{
-    RenderError, check_budget as check_render_budget, collection as render_collection,
-    collection_with as render_collection_with,
+    RenderError, collection as render_collection, collection_with as render_collection_with,
 };
 pub(crate) use selector::{Collection, NulFreeBuf, Selector};
 pub(crate) use source::RemoteProvider;

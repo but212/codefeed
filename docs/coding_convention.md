@@ -88,4 +88,4 @@ Prefer deterministic, table-driven tests (`cases = [...]`) asserting behavioral 
 - **Property Tests:** Open input spaces (escaping, sanitization, path normalization, exclude patterns) use `proptest` with `crate::core::proptest_config()` in `core` `properties` modules.
 - **Formal Verification (Kani):** Pure core invariants (e.g. retry-timing bounds in `src/core/remote/retry.rs`) are proven with `#[kani::proof]` harnesses gated on `#[cfg(kani)]`, run via `cargo kani` (`scripts/verify-kani.sh`; on Windows this runs in WSL).
 - **In-Memory Limits:** Validate `MAX_FILE_COUNT` and `MAX_OUTPUT_SIZE` via `Selector` without disk I/O.
-- **Isolation & Mocking:** Shell tests use `crate::shell::testing::temp_dir`; mock HTTP via local `TcpListener` on `127.0.0.1:0` (`MockServer`), never external network calls.
+- **Isolation & Mocking:** Shell tests use `crate::shell::testing::TempDirGuard`; mock HTTP via local `TcpListener` on `127.0.0.1:0` (`MockServer`), never external network calls.
