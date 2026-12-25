@@ -8,7 +8,7 @@ Scope: `### Library consumers and CLI users` lists observable behavior. `### Con
 
 ---
 
-## [Unreleased]
+## [0.12.0]
 
 ### Library consumers and CLI users
 
@@ -181,6 +181,6 @@ Internal change. No consumer action required. Output is unchanged.
 
 Earlier releases (`0.1.0`–`0.9.0`) are archived in [`docs/archive/changelog/0.1.0-0.9.0.md`](docs/archive/changelog/0.1.0-0.9.0.md).
 
-[Unreleased]: https://github.com/but212/codefeed/compare/v0.11.0...HEAD
+[0.12.0]: https://github.com/but212/codefeed/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/but212/codefeed/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/but212/codefeed/compare/v0.9.0...v0.10.0
