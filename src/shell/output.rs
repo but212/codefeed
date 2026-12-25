@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use crate::core::sanitize_single_line;
-use crate::core::{DomainError, OutputTarget};
+use crate::core::{DomainError, OutputTarget, RenderError};
 use crate::shell::error::IngestError;
 #[cfg(unix)]
 use crate::shell::io::write_stderr_line;
@@ -126,20 +126,19 @@ pub(super) fn resolve(target: &OutputTarget) -> Result<ResolvedOutput, IngestErr
     }
 }
 
-/// Delivers the rendered bytes to a resolved target.
-///
-/// A file target is written atomically via temporary file and rename;
-/// stdout target streams the buffer directly.
-pub(super) fn deliver(resolved_target: &ResolvedOutput, bytes: &[u8]) -> Result<(), IngestError> {
-    match resolved_target {
-        ResolvedOutput::File(file) => {
-            write_atomic_with(&file.canonical_parent, file.canonical_path(), bytes)
-        }
-        ResolvedOutput::Stdout => {
-            let stdout = io::stdout();
-            render_stdout_to(&mut stdout.lock(), bytes)
-        }
-    }
+/// Streams buffered digest bytes to stdout.
+pub(super) fn deliver_stdout(bytes: &[u8]) -> Result<(), IngestError> {
+    let stdout = io::stdout();
+    render_stdout_to(&mut stdout.lock(), bytes)
+}
+
+/// Streams a digest directly into a temporary file and atomically replaces `file` on success.
+/// Any render or I/O failure unlinks the temporary file before returning.
+pub(super) fn deliver_file<T>(
+    file: &ResolvedFile,
+    render: impl FnOnce(&mut io::BufWriter<fs::File>) -> Result<T, RenderError<io::Error>>,
+) -> Result<T, IngestError> {
+    write_atomic_with(&file.canonical_parent, file.canonical_path(), render)
 }
 
 fn render_stdout_to<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), IngestError> {
@@ -212,13 +211,19 @@ fn sync_warning(parent: &Path, synced: io::Result<()>) -> Option<String> {
         .map(|err| sanitize_single_line(format!("warning: {}: {err}", parent.display())))
 }
 
-/// Replaces `output` atomically with `bytes`, leaving the previous file intact on failure.
+/// Replaces `output` atomically with bytes streamed by `render`, leaving the previous file intact
+/// on failure.
 ///
 /// # Errors
 ///
-/// Returns [`IngestError::Io`] on create, write, sync, or rename failure; a post-rename
-/// parent-directory sync failure logs a warning to stderr and succeeds.
-fn write_atomic_with(parent: &Path, output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+/// Returns [`IngestError::Domain`] when `render` fails with a domain error, or [`IngestError::Io`]
+/// on create, write, sync, or rename failure; a post-rename parent-directory sync failure logs a
+/// warning to stderr and succeeds.
+fn write_atomic_with<T>(
+    parent: &Path,
+    output: &Path,
+    render: impl FnOnce(&mut io::BufWriter<fs::File>) -> Result<T, RenderError<io::Error>>,
+) -> Result<T, IngestError> {
     #[cfg(unix)]
     let existing_permissions = match fs::symlink_metadata(output) {
         Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
@@ -227,16 +232,30 @@ fn write_atomic_with(parent: &Path, output: &Path, bytes: &[u8]) -> Result<(), I
         Err(error) => return Err(IngestError::io_at(output, &error)),
     };
 
-    let (temp, mut file) = TempPath::create(parent)?;
+    let (temp, raw_file) = TempPath::create(parent)?;
 
     #[cfg(unix)]
     if let Some(permissions) = existing_permissions {
-        file.set_permissions(permissions)
+        raw_file
+            .set_permissions(permissions)
             .map_err(|error| IngestError::io_at(temp.path(), &error))?;
     }
 
-    file.write_all(bytes)
-        .map_err(|err| IngestError::io_at(temp.path(), &err))?;
+    let mut writer = io::BufWriter::new(raw_file);
+    let result = match render(&mut writer) {
+        Ok(value) => value,
+        Err(err) => {
+            let (raw_file, _) = writer.into_parts();
+            drop(raw_file);
+            return Err(match err {
+                RenderError::Domain(domain) => IngestError::Domain(domain),
+                RenderError::Sink(io_err) => IngestError::io_at(temp.path(), &io_err),
+            });
+        }
+    };
+    let file = writer
+        .into_inner()
+        .map_err(|err| IngestError::io_at(temp.path(), err.error()))?;
     file.sync_all()
         .map_err(|err| IngestError::io_at(temp.path(), &err))?;
     temp.persist(file, output)?;
@@ -249,12 +268,14 @@ fn write_atomic_with(parent: &Path, output: &Path, bytes: &[u8]) -> Result<(), I
         }
     }
 
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
 fn write_atomic(output: &Path, bytes: &[u8]) -> Result<(), IngestError> {
-    write_atomic_with(output_parent_dir(output), output, bytes)
+    write_atomic_with(output_parent_dir(output), output, |writer| {
+        writer.write_all(bytes).map_err(RenderError::Sink)
+    })
 }
 
 #[cfg(test)]
@@ -552,6 +573,31 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&ro_output)?, "previous");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn write_atomic_with_cleans_up_and_preserves_target_on_render_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = TempDirGuard::new("atomic_render_err")?;
+        let target = root.join("out.txt");
+        fs::write(&target, b"previous")?;
+
+        let domain_err = write_atomic_with(&root, &target, |writer| {
+            writer.write_all(b"partial").map_err(RenderError::Sink)?;
+            Err::<(), _>(RenderError::Domain(DomainError::output_too_large(1, &[])))
+        });
+        assert!(matches!(domain_err, Err(IngestError::Domain(_))));
+        assert_eq!(fs::read(&target)?, b"previous");
+        assert_eq!(temp_file_count(&root)?, 0);
+
+        let sink_err = write_atomic_with(&root, &target, |writer| {
+            writer.write_all(b"partial").map_err(RenderError::Sink)?;
+            Err::<(), _>(RenderError::Sink(io::Error::other("disk full")))
+        });
+        assert!(matches!(sink_err, Err(IngestError::Io(_))));
+        assert_eq!(fs::read(&target)?, b"previous");
+        assert_eq!(temp_file_count(&root)?, 0);
         Ok(())
     }
 

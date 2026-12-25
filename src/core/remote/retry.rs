@@ -131,7 +131,7 @@ pub(super) enum RateLimitHeaders {
 
 /// Parses a trimmed decimal integer, saturating all-digit overflow to `u64::MAX`.
 fn parse_saturating_u64(value: &str) -> Option<u64> {
-    let trimmed = value.trim();
+    let trimmed = value.trim_ascii();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -155,7 +155,7 @@ impl RateLimitHeaders {
     ) -> Self {
         let retry_text = retry_after.and_then(|b| str::from_utf8(b).ok());
         let delay = retry_text
-            .and_then(|v| parse_http_date(v.trim()).ok())
+            .and_then(|v| parse_http_date(v.trim_ascii()).ok())
             // A date before the Unix epoch (only reachable if a parser accepted one) waits 0,
             // matching the clamp already applied to due or past post-epoch timestamps.
             .map(|date| date.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO))
@@ -171,7 +171,7 @@ impl RateLimitHeaders {
 
         let quota_exhausted = remaining
             .and_then(|b| str::from_utf8(b).ok())
-            .is_some_and(|v| v.trim() == "0");
+            .is_some_and(|v| v.trim_ascii() == "0");
         if quota_exhausted {
             let retry_after = reset
                 .and_then(|b| str::from_utf8(b).ok())
@@ -440,6 +440,8 @@ mod tests {
         for value in [
             &b"soon"[..],
             &b"+5"[..],
+            "\u{00A0}5".as_bytes(),
+            "\u{00A0}Sun, 06 Nov 1994 08:49:37 GMT".as_bytes(),
             &b"18446744073709551616x"[..],
             &b"+18446744073709551616"[..],
             &b"Sun, 07 Nov 1994 08:49:37 GMT"[..],
@@ -468,10 +470,17 @@ mod tests {
             retry_after: Some(Duration::from_secs(secs)),
         };
         let limited_unknown = RateLimitHeaders::Limited { retry_after: None };
-        let cases: [Row<'_>; 15] = [
+        let cases: [Row<'_>; 16] = [
             (
                 None,
                 Some(b"59"),
+                Some(b"1002400"),
+                NOW,
+                RateLimitHeaders::NotLimited,
+            ),
+            (
+                None,
+                Some("\u{00A0}0".as_bytes()),
                 Some(b"1002400"),
                 NOW,
                 RateLimitHeaders::NotLimited,
